@@ -163,6 +163,9 @@ class PlayerProtocol(ABC):
     _attr_trusts_reported_source: bool = False
     _attr_paused_position_reliable: bool = False
     _attr_stops_on_pause: bool = False
+    # Set this on players that can drop the item handed over to play next, also once its
+    # audio was sent, and play another one in its place.
+    _attr_replaces_enqueued_media: bool = False
 
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
@@ -267,6 +270,17 @@ class PlayerProtocol(ABC):
         Set this only for a player that stops or loops the audio without one. A stream that
         is not a file (see `fetches_files`) then declares a length for it: an estimate for a
         single item, and one it never reaches for a stream that runs on.
+        """
+        return False
+
+    @property
+    def shows_stream_titles(self) -> bool:
+        """
+        Return if the player shows the titles sent inside the stream of a radio or live item.
+
+        Such a player gets them (as ICY metadata) in the stream of a radio station or live
+        source whenever it asks for them. The ICY metadata setting plays no part in that:
+        it only applies to a queue in flow mode.
         """
         return False
 
@@ -563,6 +577,16 @@ class PlayerProtocol(ABC):
         pause timeout and plays on from where it was.
         """
         return self._attr_stops_on_pause
+
+    @property
+    def replaces_enqueued_media(self) -> bool:
+        """
+        Return if the player can still replace the item handed over to play next.
+
+        The queue then keeps that item free to move until shortly before it plays or a crossfade
+        into it is prepared, and hands over the item that follows instead.
+        """
+        return self._attr_replaces_enqueued_media
 
     @property
     def group_members(self) -> list[str]:
@@ -1328,6 +1352,20 @@ class PlayerProtocol(ABC):
         :return: Whether the session plays on, led by another member.
         """
         # optional callback for group players that can hand their session over
+        return False
+
+    async def on_session_moved(self, leader: PlayerProtocol, holder: PlayerProtocol) -> bool:
+        """
+        Handle callback when the leader of the session of this group player left it by itself.
+
+        The session plays on, held by one of its members. Runs under the playback lock of
+        the group player.
+
+        :param leader: The protocol that led the session.
+        :param holder: The protocol of the member that holds the session now.
+        :return: Whether the group follows that member.
+        """
+        # optional callback for group players that can follow a session that changed hands
         return False
 
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
