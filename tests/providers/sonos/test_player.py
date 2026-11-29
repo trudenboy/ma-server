@@ -73,11 +73,15 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._woken_from_sleep = False
     player.cloud_queue_id = None
     player.group_queue_id = None
+    player._loaded_session_id = None
     player._stepping_out = False
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
+    player._loaded_session_id = None
+    player._ran_dry = (None, set())
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
@@ -822,7 +826,9 @@ def test_a_404_from_another_service_is_logged_as_a_warning(
         player._on_playback_error(event)
 
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
-    assert "could not play Long Run 11 and reported ERROR_PLAYBACK_FAILED" in caplog.text
+    assert (
+        "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_NO_RESOURCE) for Long Run 11" in caplog.text
+    )
 
 
 def test_a_playback_error_from_the_speaker_is_logged_as_a_warning(
@@ -837,8 +843,36 @@ def test_a_playback_error_from_the_speaker_is_logged_as_a_warning(
 
     assert len([record for record in caplog.records if record.levelno >= logging.WARNING]) == 1
     assert (
-        "could not play Long Run 11 and reported ERROR_PLAYBACK_FAILED (ERROR_DISALLOWED_BY_POLICY)"
+        "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_DISALLOWED_BY_POLICY) for Long Run 11"
         in caplog.text
+    )
+
+
+@pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
+def test_a_lost_connection_is_only_a_warning_on_a_stream(
+    caplog: pytest.LogCaptureFixture, served_as_file: bool
+) -> None:
+    """
+    Test a lost connection to a file is logged at debug, and one to a stream as a warning.
+
+    The speaker reports it at the end of every MP3 file that ends short of its declared
+    size, and plays that file to its end.
+    """
+    player = _make_named_player("Kantoor")
+    player.cloud_queue_id = "queue1"
+    player.cloud_queue_item_generation = 3
+    mass = cast("MagicMock", player.mass)
+    mass.streams.serves_as_file.return_value = served_as_file
+    _scheduled_tasks(mass)
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(_playback_error(reason="ERROR_LOST_CONNECTION"))
+
+    mass.player_queues.get_item.assert_called_once_with("queue1", "abc")
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if served_as_file else 1)
+    assert "Kantoor reported ERROR_PLAYBACK_FAILED (ERROR_LOST_CONNECTION) for Long Run 11" in (
+        caplog.text
     )
 
 
@@ -1044,6 +1078,21 @@ def test_a_failure_of_an_earlier_load_of_a_track_leaves_its_fresh_source_alone(
 
     cast("MagicMock", player.mass).create_task.assert_not_called()
     assert "Ignoring the failure of abc@3" in caplog.text
+
+
+def test_a_speaker_that_keeps_running_out_of_audio_is_named_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The third item in a playback session the speaker ran dry on gets one warning."""
+    player = _make_named_player("Kantoor")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for item_id in ("a@3", "a@3", "b@3", "c@3", "d@3"):
+            player._on_playback_error(_playback_error(reason="ERROR_BUFFERING", itemId=item_id))
+        player._loaded_session_id = "session-2"
+        player.note_failure("ERROR_LSE", "a@4")
+
+    assert caplog.text.count("Kantoor keeps running out of audio") == 1
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:
