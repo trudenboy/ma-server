@@ -117,7 +117,9 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player.cloud_queue_version = 1.0
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
+    player._window_open_end = None
     player._served_bindings = {}
+    player._ran_dry = (None, set())
     player._announcement_media = None
     player._woken_from_sleep = False
     player._flow_queue_id = None
@@ -1317,6 +1319,11 @@ def _player_for_error_reports() -> MagicMock:
     player.current_media.title = "A Strange Happening"
     player.display_name = "Huiskamer"
     player.reported_playback_errors = deque(maxlen=16)
+    player.served_item_id = lambda wire_item_id: SonosPlayer.bare_item_id(wire_item_id)
+    player.is_served_as_file.return_value = False
+    player.lost_connection_to_file = lambda reason, wire_item_id: (
+        SonosPlayer.lost_connection_to_file(player, reason, wire_item_id)
+    )
     return player
 
 
@@ -1340,7 +1347,36 @@ async def test_a_speaker_giving_up_on_an_item_is_reported(
 
     assert "ERROR_LSE" in caplog.text
     assert "A Strange Happening" in caplog.text
+    player.note_failure.assert_called_once_with("ERROR_LSE", "track0@3")
     player.update_elapsed_time.assert_not_called()
+
+
+@pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
+async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
+    caplog: pytest.LogCaptureFixture, served_as_file: bool
+) -> None:
+    """
+    A speaker asks the rest of a file again by itself after a lost connection.
+
+    It reports one at the end of every MP3 file that ends short of its declared size, and
+    plays that file to its end, so only a lost stream is worth a warning.
+    """
+    player = _player_for_error_reports()
+    player.is_served_as_file.return_value = served_as_file
+    cloud_queue = _make_cloud_queue()
+    lost = {**_error_report(), "error": {"type": "transport", "status": "ERROR_LOST_CONNECTION"}}
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [lost]})
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.cloud_queue"):
+        await cloud_queue._handle_sonos_queue_time_played(player, request)
+
+    player.is_served_as_file.assert_called_once_with("track0")
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == (0 if served_as_file else 1)
+    assert "Huiskamer reported ERROR_LOST_CONNECTION (transport) for A Strange Happening" in (
+        caplog.text
+    )
 
 
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
@@ -1557,3 +1593,57 @@ async def test_a_window_read_before_the_current_load_is_not_received() -> None:
     assert not player.has_received_next_item(items[1])
     await _read_window(player, player.wire_item_id("track0") or "")
     assert player.has_received_next_item(items[1])
+
+
+async def test_the_item_right_after_a_window_that_goes_on_is_received() -> None:
+    """The speaker reads on at the end of its window as early as it fetches any next item."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+
+    assert player.has_received_next_item(items[11])
+    assert not player.has_received_next_item(items[12])
+
+
+async def test_an_item_after_a_window_that_reached_the_end_is_not_received() -> None:
+    """A window that said the queue ends leaves the speaker nothing to read on for."""
+    player, queues = _make_player([_make_queue_item(f"track{i}") for i in range(11)])
+    await _read_window(player, "track0@0")
+    queues.items.append(_make_queue_item("track11"))
+
+    assert not player.has_received_next_item(queues.items[11])
+
+
+async def test_an_item_after_a_window_that_ends_before_a_flow_stream_is_not_received() -> None:
+    """A flow stream is a load of its own: the window before it is the end of the cloud queue."""
+    items = [_make_queue_item(f"track{i}") for i in range(5)]
+    player, _ = _make_player(items)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = (
+        lambda _player_id, media, **_kwargs: (
+            "http://ma/flow/abc.mp3" if media.queue_item_id == "track3" else media.uri
+        )
+    )
+    await _read_window(player, "track0@0")
+
+    assert not player.has_received_next_item(items[3])
+
+
+async def test_the_end_of_a_window_read_before_the_current_load_does_not_count() -> None:
+    """Only a window the speaker read since the current load tells where it reads on."""
+    items = [_make_queue_item(f"track{i}") for i in range(13)]
+    player, _ = _make_player(items)
+    await _read_window(player, "track0@0")
+    player.cloud_queue_item_generation += 1
+
+    assert not player.has_received_next_item(items[11])
+    await _read_window(player, player.wire_item_id("track0") or "")
+    assert player.has_received_next_item(items[11])
+
+
+async def test_the_first_item_after_a_window_that_ends_on_repeat_all_is_received() -> None:
+    """On repeat all, the speaker reads on from the last track of the queue to the first."""
+    player = _make_player_on_real_queues(13, RepeatMode.ALL)
+    items = player.mass.player_queues._queue_data[QUEUE_ID].items
+    await _read_window(player, "track2@0")
+
+    assert player.has_received_next_item(items[0])
