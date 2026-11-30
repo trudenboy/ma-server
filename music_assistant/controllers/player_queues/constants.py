@@ -169,7 +169,7 @@ CACHE_FORMAT_VERSION = 1
 
 # Media types that may reach us without a duration, so one determined while streaming is applied.
 # Radio and audio sources would wrongly become seekable. Tracks always carry a duration and a
-# rounded value would affect crossfade and gapless timing.
+# value that ffmpeg estimated would affect crossfade and gapless timing.
 PROBED_DURATION_MEDIA_TYPES = (
     MediaType.PODCAST_EPISODE,
     MediaType.AUDIOBOOK,
@@ -187,6 +187,10 @@ SLEEP_TIMER_NATURAL_END_MARGIN = 5
 # An item no command cut off counts as played to its end once its last reported position is
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
+
+# A player that got all of the audio of an item and stopped with its last reported position
+# this close to the length of the item stopped at its end: reports lag and lengths are rounded.
+END_OF_ITEM_MARGIN = 5
 
 # A player that can replace its next item gets an edit of it about a second later. The next item
 # stays in place once it starts within this many seconds, where the edit would come too late.
