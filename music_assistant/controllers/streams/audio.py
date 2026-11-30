@@ -463,7 +463,7 @@ def bit_depth_of_source(streamdetails: StreamDetails) -> int:
 def _delivered_media_covers_item(
     streamdetails: StreamDetails,
     delivered_seconds: float,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     *,
     duration_estimated: bool = False,
     resumed: bool = False,
@@ -527,7 +527,8 @@ def _take_source_length(
     if probed is None:
         return False
     if not streamdetails.duration:
-        streamdetails.duration = probed
+        # an estimate is no precise length, so it is kept in whole seconds
+        streamdetails.duration = int(probed) if ffmpeg_proc.duration_estimated else probed
         return ffmpeg_proc.duration_estimated
     if (
         approximate_seek
@@ -541,7 +542,7 @@ def _take_source_length(
     return False
 
 
-def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
+def _reported_source_length(ffmpeg_proc: FFMpeg) -> float | None:
     """
     Return the length ffmpeg read from the source, unless it is only ffmpeg's estimate.
 
@@ -552,7 +553,7 @@ def _reported_source_length(ffmpeg_proc: FFMpeg) -> int | None:
     return ffmpeg_proc.parsed_duration or None
 
 
-def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> int | None:
+def _confirmed_source_length(ffmpeg_proc: FFMpeg, delivered_seconds: float) -> float | None:
     """
     Return the length ffmpeg read from the source, where a finished stream can be judged by it.
 
@@ -577,7 +578,7 @@ def _store_measured_duration(
     *,
     queue_item: QueueItem | None = None,
     play_log_entry: PlayLogEntry | None = None,
-    source_duration: int | None = None,
+    source_duration: float | None = None,
     duration_estimated: bool = False,
     resumed: bool = False,
 ) -> None:
@@ -600,7 +601,7 @@ def _store_measured_duration(
         resumed=resumed,
     ):
         return
-    streamdetails.duration = int(delivered_seconds)
+    streamdetails.duration = round(delivered_seconds, 3)
     # propagate accurate duration to queue_item so UI displays it
     if queue_item is not None:
         queue_item.duration = streamdetails.duration
@@ -5704,6 +5705,13 @@ class StreamsAudio:
                 and (ffmpeg_seek_position or not requested_seek_position)
             ):
                 delivered_seconds = ffmpeg_seek_position + seconds_received
+                logger.debug(
+                    "Decoded %s to its end: %.3f seconds, listed with %s, its source reports %s",
+                    streamdetails.uri,
+                    delivered_seconds,
+                    streamdetails.duration,
+                    ffmpeg_proc.parsed_duration,
+                )
                 _store_measured_duration(
                     streamdetails,
                     delivered_seconds,
@@ -6564,10 +6572,11 @@ class StreamsAudio:
         """
         Return the configured output channels for the rendering protocol.
 
-        The value stored on the rendering protocol itself (the protocol section of
-        the config UI) wins, else the one stored on the protocol it rides on (such
-        as the AirPlay output under a Sendspin bridge), else the one stored on the
-        own protocol of its player (the native section), else stereo.
+        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
+        output) plays the value stored on the protocol it rides on; any other protocol
+        plays the value stored on itself (the protocol section of the config UI). Else
+        the value stored on the own protocol of its player (the native section) applies,
+        else stereo.
 
         :param player: The protocol that renders the audio, if it is attached.
         :param protocol_id: The id of the protocol that renders the audio.
@@ -6578,13 +6587,10 @@ class StreamsAudio:
             if own
             else "stereo"
         )
-        if player and (underlying_id := player.underlying_protocol_id):
-            fallback = self.mass.config.get_protocol_value(
-                underlying_id, CONF_OUTPUT_CHANNELS, fallback
-            )
-        return self.mass.config.get_protocol_value(
-            player.protocol_id if player else protocol_id, CONF_OUTPUT_CHANNELS, fallback
-        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def _get_crossover_params(
         self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool

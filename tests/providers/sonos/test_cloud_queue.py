@@ -124,6 +124,9 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_media = None
+    player._stream_restart_times = []
+    player._stream_restarted_generation = None
     player._queue_session_id = None
     player._evicted_cloud_queue = None
     return player, queues
@@ -1394,7 +1397,7 @@ async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
         await cloud_queue._handle_sonos_queue_time_played(player, request)
 
     assert caplog.text.count("ERROR_LSE") == 1
-    player.release_failed_item.assert_called_once_with("track0@3")
+    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
 
 
 async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item() -> None:
@@ -1406,7 +1409,7 @@ async def test_a_failure_reported_only_through_the_cloud_queue_releases_the_item
 
     await cloud_queue._handle_sonos_queue_time_played(player, request)
 
-    player.release_failed_item.assert_called_once_with("track0@3")
+    player.release_failed_item.assert_called_once_with("track0@3", playing_on=True)
 
 
 async def test_a_batch_of_failures_resent_together_is_not_reported_again(
@@ -1647,3 +1650,32 @@ async def test_the_first_item_after_a_window_that_ends_on_repeat_all_is_received
     await _read_window(player, "track2@0")
 
     assert player.has_received_next_item(items[0])
+
+
+@pytest.mark.parametrize(
+    ("duration", "stream_duration", "millis"),
+    [
+        (180, None, 180000),
+        (180.0, None, 180000),
+        (256.013, None, 256013),
+        (256.013, 120.013, 120013),
+    ],
+    ids=["whole", "whole_as_float", "fraction", "fraction_after_a_seek"],
+)
+def test_a_track_duration_is_told_in_whole_milliseconds(
+    duration: float, stream_duration: float | None, millis: int
+) -> None:
+    """The speaker gets the length it is served in milliseconds, the fraction included."""
+    player = MagicMock(spec=SonosPlayer)
+    player.is_served_as_file.return_value = False
+    media = PlayerMedia(
+        uri="http://127.0.0.1:8097/single/s1/q1/track0/p1.flac",
+        duration=duration,
+        stream_duration=stream_duration,
+        queue_item_id="track0",
+    )
+
+    item = _make_cloud_queue()._parse_sonos_queue_item(player, media, "track0@0")
+
+    assert item["track"]["durationMillis"] == millis
+    assert type(item["track"]["durationMillis"]) is int

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 from music_assistant_models.errors import InvalidDataError
@@ -261,11 +262,11 @@ class SonosCloudQueue:
             "track": {
                 "type": "track",
                 "mediaUrl": media.uri,
-                "contentType": get_mime_type(media.uri.split(".")[-1]),
+                "contentType": get_mime_type(urlparse(media.uri).path.rsplit(".", 1)[-1]),
                 "service": {"name": "Music Assistant", "id": "mass"},
                 "name": media.title,
                 "imageUrl": media.image_url,
-                "durationMillis": int(duration * 1000) if duration else 0,
+                "durationMillis": round(duration * 1000) if duration else 0,
                 "artist": {
                     "name": media.artist,
                 }
@@ -345,4 +346,4 @@ class SonosCloudQueue:
         )
         player.note_failure(error.get("status"), wire_id)
         if wire_id:
-            player.release_failed_item(wire_id)
+            player.release_failed_item(wire_id, playing_on=item.get("type") == "update")
