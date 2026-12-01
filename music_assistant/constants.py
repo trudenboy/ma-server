@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 128
+API_SCHEMA_VERSION: Final[int] = 129
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -129,6 +129,7 @@ CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED: Final[str] = "emby_album_artists_heal_mig
 CONF_RAUMFELD_ICY_BASIC_MIGRATED: Final[str] = "raumfeld_icy_basic_migrated"
 CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: Final[str] = "airplay_sync_adjust_sign_migrated"
 CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
+CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
@@ -677,6 +678,8 @@ CONF_ENTRY_ANNOUNCE_VOLUME = ConfigEntry(
     default_value=85,
     category="announcements",
     advanced=True,
+    depends_on=CONF_ANNOUNCE_VOLUME_STRATEGY,
+    depends_on_value_not="none",
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME_MIN = ConfigEntry(
@@ -994,6 +997,7 @@ ATTR_FAKE_POWER: Final[str] = "fake_power"
 ATTR_FAKE_VOLUME: Final[str] = "fake_volume_level"
 ATTR_FAKE_MUTE: Final[str] = "fake_volume_muted"
 ATTR_ANNOUNCEMENT_IN_PROGRESS: Final[str] = "announcement_in_progress"
+ATTR_ANNOUNCEMENT_HELD_QUEUE: Final[str] = "announcement_held_queue"
 ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
 ATTR_LAST_POLL: Final[str] = "last_poll"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
@@ -1002,6 +1006,7 @@ ATTR_VOLUME_TARGET: Final[str] = "volume_target"
 ATTR_ENABLED: Final[str] = "enabled"
 ATTR_AVAILABLE: Final[str] = "available"
 ATTR_REACHABLE: Final[str] = "reachable"
+ATTR_DEVICE_PLAYBACK_STATE: Final[str] = "device_playback_state"
 ATTR_POWERED: Final[str] = "powered"
 ATTR_MUTE_LOCK: Final[str] = "mute_lock"
 ATTR_ACTIVE_SOURCE: Final[str] = "active_source"
