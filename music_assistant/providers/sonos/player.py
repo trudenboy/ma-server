@@ -278,8 +278,11 @@ class SonosPlayer(PlayerProtocol):
         # (position, queue item served) by the id the speaker held for that position when it
         # fetched it: kept across window rebuilds, which move the items to other positions
         self._served_bindings: dict[str, tuple[int, str]] = {}
-        # failures already logged, so the speaker's resends are not logged again
-        self.reported_playback_errors: deque[str] = deque(maxlen=REPORTED_ERROR_HISTORY)
+        # (report id, whether the speaker played on) of the failures already handled, so the
+        # speaker's resends are not handled again
+        self.reported_playback_errors: deque[tuple[str, bool]] = deque(
+            maxlen=REPORTED_ERROR_HISTORY
+        )
         # the playback session and the items in it the speaker ran out of audio on
         self._ran_dry: tuple[str | None, set[str]] = (None, set())
         self._announcement_media: PlayerMedia | None = None
@@ -300,8 +303,10 @@ class SonosPlayer(PlayerProtocol):
         # to be loaded again since the speaker played again by itself
         self._flow_paused = False
         self._flow_resume_asked = False
-        # the playback session our queue was loaded into
+        # the playback session our queue, live source or group stream was loaded into
         self._queue_session_id: str | None = None
+        # the live source or stream of a universal group that load plays, as handed over
+        self._loaded_stream: PlayerMedia | None = None
         # hand-overs of a group the speakers moved outside MA, one per move
         self._hand_over_tasks: set[asyncio.Task[None]] = set()
         # this speaker leaves the group it leads while that group plays on, led by one of its
@@ -932,6 +937,7 @@ class SonosPlayer(PlayerProtocol):
             self._queue_session_id = None
             self._flow_queue_id = None
             self._stream_media = None
+            self._loaded_stream = None
             self.cloud_queue_id = media.source_id
             self.group_queue_id = None
             if self._leads_group_queue(media.source_id):
@@ -1170,8 +1176,9 @@ class SonosPlayer(PlayerProtocol):
         Hand the source of a queue item the speaker failed to play over to the next track.
 
         A queue in flow mode has no next track on the speaker: its stream restarts instead.
-        Nothing is released while the queue restarts the load the item is from. A stream that is
-        no item of our queue is loaded again once the speaker gave up on it.
+        Nothing is released while the speaker plays on in the item, or while the queue restarts
+        the load the item is from. A stream that is no item of our queue is loaded again once
+        the speaker gave up on it.
 
         :param wire_item_id: The failed item's id as the speaker reports it.
         :param playing_on: Whether the speaker plays on in the item, as it does after a failure
@@ -1194,6 +1201,10 @@ class SonosPlayer(PlayerProtocol):
         if self._plays_flow_item_as(wire_item_id):
             # a speaker that fails on the stream stops, as on its own play after a pause
             self._restart_flow_stream()
+            return
+        if playing_on:
+            # its source still fills what the speaker plays: a final report follows once the
+            # speaker gave up on the item
             return
         queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
         if (
@@ -2421,6 +2432,7 @@ class SonosPlayer(PlayerProtocol):
         """Forget the MA queue or other stream the speaker played, on either path."""
         self._flow_media = None
         self._stream_media = None
+        self._loaded_stream = None
         self._flow_paused = self._flow_resume_asked = False
         self.cloud_queue_id = None
         self.group_queue_id = None
@@ -2439,15 +2451,20 @@ class SonosPlayer(PlayerProtocol):
         return queue_id
 
     def _on_session_error(self, event: SonosEvent) -> None:
-        """Release our queue when another app or source took the speaker over."""
+        """Release what we play when another app or source took the speaker over."""
         error = cast("SessionError", event.data)
         if (
             error.get("errorCode") != SESSION_EVICTED_ERROR
-            or not (queue_id := self._playing_queue_id())
             or error.get("sessionId") != self._queue_session_id
         ):
             return
-        self._release_evicted_queue(queue_id)
+        if queue_id := self._playing_queue_id():
+            self._release_evicted_queue(queue_id)
+        elif (media := self._loaded_stream) is not None:
+            if media.media_type == MediaType.FLOW_STREAM:
+                self._leave_evicted_group_stream(media)
+            elif media.source_id and media.queue_session_id:
+                self._release_evicted_source(media.source_id, media.queue_session_id)
 
     def _bind_loaded_session(self, queue_id: str) -> bool:
         """Tie our queue to the playback session the speaker loaded it into."""
@@ -2459,6 +2476,18 @@ class SonosPlayer(PlayerProtocol):
             self._release_evicted_queue(queue_id)
             return False
         return True
+
+    def _bind_loaded_stream(self, media: PlayerMedia) -> None:
+        """Tie a live source or group stream to the playback session the speaker loaded it into."""
+        # a queue that plays as one stream carries a queue item, and is bound as a queue
+        if (
+            media.media_type in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
+            and not media.queue_item_id
+            and media.source_id
+            and media.queue_session_id
+        ):
+            self._queue_session_id = self.group_controller.active_session_id
+            self._loaded_stream = media
 
     def _settle_failed_load(
         self,
@@ -2499,6 +2528,47 @@ class SonosPlayer(PlayerProtocol):
         self._forget_queue()
         self._evicted_cloud_queue = (queue_id, time.monotonic())
         self.update_state()
+
+    def _release_evicted_source(self, player_id: str, playback_session_id: str) -> None:
+        """
+        Let go of our live source on a speaker another app or source took over.
+
+        :param player_id: The player the source is selected on.
+        :param playback_session_id: The playback session of the selection our load played.
+        """
+        session = self.mass.players.get_audio_source_session(player_id)
+        if session is None or session.playback_session_id != playback_session_id:
+            # given up already, or selected again since our load
+            return
+        # the speaker plays what took it over: it is not stopped, nor is the source loaded again
+        self.logger.info(
+            "Another app or source took over %s, releasing the live source", self.display_name
+        )
+        self._forget_queue()
+        self.mass.create_task(
+            self.mass.players.deselect_source(
+                player_id,
+                stop_playback=False,
+                provider_instance_id=session.provider_instance_id,
+                source_id=session.source_id,
+                playback_session_id=playback_session_id,
+            )
+        )
+
+    def _leave_evicted_group_stream(self, media: PlayerMedia) -> None:
+        """
+        Leave the stream of a universal group on a speaker another app or source took over.
+
+        :param media: The stream of the group, as handed over.
+        """
+        # the speaker plays what took it over: it is not stopped, nor is the stream loaded again
+        self.logger.info(
+            "Another app or source took over %s, leaving the stream of its group",
+            self.display_name,
+        )
+        self._forget_queue()
+        if (group_protocol := self._universal_group_protocol(media)) is not None:
+            group_protocol.leave_shared_stream(media)
 
     def _plays_flow_item_as(self, wire_item_id: str) -> bool:
         """Return whether an id the speaker reports is the flow stream of the loaded cloud queue."""
@@ -2639,8 +2709,7 @@ class SonosPlayer(PlayerProtocol):
         if not media.source_id:
             return False
         if media.media_type == MediaType.FLOW_STREAM:
-            group = self.mass.players.get_player(media.source_id)
-            group_protocol = group.own_protocol if group is not None else None
+            group_protocol = self._universal_group_protocol(media)
             return group_protocol is not None and group_protocol.plays_shared_stream(media)
         session = self.mass.players.get_audio_source_session(media.source_id)
         return (
@@ -2648,6 +2717,11 @@ class SonosPlayer(PlayerProtocol):
             and session.playback_session_id == media.queue_session_id
             and not session.paused
         )
+
+    def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
+        """Return the protocol of the group that handed over the stream of a universal group."""
+        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        return group.own_protocol if group is not None else None
 
     async def _route(self, media: PlayerMedia) -> SonosRoute:
         """Return the way the speaker gets media: out of its cloud queue or over its stream url."""
@@ -2720,7 +2794,8 @@ class SonosPlayer(PlayerProtocol):
         :param media: The stream to play, as handed over.
         :param woken: Whether the speaker was just woken, and may ignore the load.
         """
-        # no queue is loaded, so there is none to serve or to release on an eviction
+        # no queue is loaded, so there is none to serve; a live source or group stream is let go
+        # on an eviction of the session it is loaded into
         self._queue_session_id = None
         self._forget_queue()
         self._stream_media = media
@@ -2734,6 +2809,7 @@ class SonosPlayer(PlayerProtocol):
             # there is none
             self._stream_media = None
             raise
+        self._bind_loaded_stream(media)
         if woken:
             await self._ensure_playing_after_wake()
 
@@ -2785,6 +2861,7 @@ class SonosPlayer(PlayerProtocol):
             raise
         if flow_queue_id and not self._bind_loaded_session(flow_queue_id):
             return
+        self._bind_loaded_stream(media)
         # same post-success sweep as the cloud-queue branch: a forced-flow queue
         # (overlay) streams through here and its replaced session's response must
         # die now that the speaker accepted the new stream
@@ -3214,6 +3291,7 @@ class SonosPlayer(PlayerProtocol):
         new_coordinator._flow_queue_id = None
         new_coordinator._flow_media = None
         new_coordinator._stream_media = None
+        new_coordinator._loaded_stream = None
         # it plays a copy of the playback session, which its own connection does not hold
         new_coordinator._queue_session_id = None
         # it reports what this speaker did until its own connection has read the group

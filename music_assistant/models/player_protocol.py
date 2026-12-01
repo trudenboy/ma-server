@@ -105,6 +105,10 @@ class AnnouncementFeature(Enum):
     """
     The player lines up its start with the other members of a group announcement.
 
+    It also plays the clip in place: it stays in its group, and keeps its own members,
+    while the clip plays. Such a player announces under its own lock alone, so
+    announcements to several members of one group play at the same time.
+
     A player reporting this is expected to also report SUPPORTS_VOLUME, so a group
     announcement that fans out to its members is never diverted to the builtin path.
     """
@@ -1067,6 +1071,18 @@ class PlayerProtocol(ABC):
             handed to still in the group; False for any other media.
         """
         return False
+
+    def leave_shared_stream(self, media: PlayerMedia) -> None:
+        """
+        Let the member this group handed this media go, as it no longer plays it.
+
+        Override in the protocol of a group that hands its members media of a stream it
+        produces itself. A member that another app or source took over tells the group here,
+        so the group plays on without it.
+
+        :param media: The media a member was asked to play.
+        """
+        return
 
     async def on_group_content_takeover(self) -> object | None:
         """Prepare a protocol group before a new content owner joins it."""
