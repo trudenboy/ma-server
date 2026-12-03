@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from deezer_python_gql import DeezerGQLClient, GraphQLClientAuthError, GraphQLClientError
 from music_assistant_models.enums import MediaType, ProviderFeature
@@ -32,10 +32,11 @@ from .gw_client import (
     GWClient,
 )
 from .media import DeezerMediaManager
+from .rest_client import DeezerRESTClient
 from .streaming import DeezerStreamingManager
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
+    from music_assistant_models.enums import ExternalID
     from music_assistant_models.media_items import (
         Album,
         Artist,
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
 SUPPORTED_FEATURES = {
+    ProviderFeature.TRACK_BY_EXTERNAL_ID,
+    ProviderFeature.ALBUM_BY_EXTERNAL_ID,
     ProviderFeature.LIBRARY_ARTISTS,
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
@@ -63,6 +66,8 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_TRACKS_EDIT,
     ProviderFeature.LIBRARY_ARTISTS_EDIT,
     ProviderFeature.LIBRARY_PLAYLISTS_EDIT,
+    ProviderFeature.FAVORITE_TRACKS_EDIT,
+    ProviderFeature.FAVORITE_ARTISTS_EDIT,
     ProviderFeature.ALBUM_METADATA,
     ProviderFeature.TRACK_METADATA,
     ProviderFeature.ARTIST_METADATA,
@@ -72,6 +77,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.PLAYLIST_CREATE,
     ProviderFeature.RECOMMENDATIONS,
     ProviderFeature.SIMILAR_TRACKS,
@@ -81,6 +87,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS_EDIT,
     ProviderFeature.LIBRARY_AUDIOBOOKS,
     ProviderFeature.LIBRARY_AUDIOBOOKS_EDIT,
+    ProviderFeature.AUTHOR_AUDIOBOOKS,
 }
 
 CONF_ARL_TOKEN = "arl_token"
@@ -94,16 +101,51 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
     Delegates to specialized manager classes for clean separation of concerns.
     """
 
-    gql_client: DeezerGQLClient
+    gql_client: ThrottledGQLClient
     gw_client: GWClient
+    rest_client: DeezerRESTClient
     media_manager: DeezerMediaManager
     browse_manager: DeezerBrowseManager
     streaming_manager: DeezerStreamingManager
     user_id: str
 
+    @property
+    def stream_format_supersedes_catalog(self) -> bool:
+        """Return True: Deezer's format names do not give the full format."""
+        return True
+
+    @property
+    def supported_artist_types(self) -> set[ArtistType]:
+        """Return the artist types: audiobook authors are artists of their own."""
+        return {ArtistType.SINGER, ArtistType.AUTHOR}
+
+    @property
+    def unskippable_sync_errors(self) -> tuple[type[Exception], ...]:
+        """Return the errors a library sync must not swallow as an item failure."""
+        # a rejected ARL fails every item, sync_library unloads the provider instead
+        return (GraphQLClientAuthError, DeezerGWAuthError)
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
-        return (CONF_ENTRY_UNOFFICIAL_PROVIDER,)
+        return (
+            CONF_ENTRY_UNOFFICIAL_PROVIDER,
+            ConfigEntry(
+                key=CONF_QUALITY,
+                type=ConfigEntryType.STRING,
+                default_value="FLAC_24",
+                options=[
+                    ConfigValueOption("FLAC_24"),
+                    ConfigValueOption("FLAC"),
+                    ConfigValueOption("MP3_320"),
+                ],
+            ),
+            ConfigEntry(
+                key=CONF_SYNC_QUEUE,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                required=False,
+            ),
+        )
 
     async def handle_async_init(self) -> None:
         """Handle async init of the Deezer provider."""
@@ -119,7 +161,7 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
             me = await self.gql_client.get_me()
             if not me:
                 msg = "Authentication returned no user data"
-                raise GraphQLClientError(msg)
+                raise GraphQLClientError(msg)  # noqa: TRY301 - converted to LoginFailed below
             self.user_id = me.id
             self.gw_client = GWClient(self.mass.http_session, arl_token, family_profile)
             await self.gw_client.setup()
@@ -156,12 +198,20 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
             self.logger.warning(DECRYPT_KEY_ERROR)
 
         self.media_manager = DeezerMediaManager(self)
+        self.rest_client = DeezerRESTClient(self.mass)
         self.browse_manager = DeezerBrowseManager(self)
         self.streaming_manager = DeezerStreamingManager(self)
 
     async def unload(self, is_removed: bool = False) -> None:
         """Handle unload/close of the provider."""
         await super().unload(is_removed)
+
+    async def sync_library(self, media_type: MediaType) -> None:
+        """Run library sync for this provider."""
+        try:
+            await super().sync_library(media_type)
+        except (GraphQLClientAuthError, DeezerGWAuthError) as err:
+            self._raise_login_failed(err)
 
     # -- Library retrieval --
 
@@ -217,6 +267,18 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         """Get full track details by id."""
         return await self.media_manager.get_track(prov_track_id)
 
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Retrieve a track by ISRC."""
+        return await self.media_manager.get_track_by_external_id(external_id, external_id_type)
+
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Retrieve an album by barcode (UPC/EAN)."""
+        return await self.media_manager.get_album_by_external_id(external_id, external_id_type)
+
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get full playlist details by id."""
         return await self.media_manager.get_playlist(prov_playlist_id)
@@ -259,6 +321,10 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         """Get top tracks of an artist."""
         return await self.media_manager.get_artist_toptracks(prov_artist_id)
 
+    async def get_author_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:
+        """Get audiobooks by an author."""
+        return await self.media_manager.get_author_audiobooks(prov_artist_id)
+
     async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
         """Get all episodes for a given podcast."""
         async for ep in self.media_manager.get_podcast_episodes(prov_podcast_id):
@@ -282,6 +348,12 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         """Remove an item from the provider's library/favorites."""
         return await self.media_manager.library_remove(prov_item_id, media_type)
 
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """Ban or unban a track or artist from the user's Deezer recommendations."""
+        await self.media_manager.set_favorite(prov_item_id, media_type, favorite)
+
     # -- Playlist CRUD --
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
@@ -293,6 +365,16 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
     ) -> None:
         """Remove track(s) from playlist."""
         await self.media_manager.remove_playlist_tracks(prov_playlist_id, positions_to_remove)
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop what is kept of a playlist's tracks, so the next read fetches them anew."""
+        await self.browse_manager.forget_playlist_tracks(prov_playlist_id)
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of a playlist to another position (both 1-based)."""
+        await self.media_manager.move_playlist_track(prov_playlist_id, from_position, to_position)
 
     async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
         """Create a new playlist on provider with given name."""
@@ -342,7 +424,10 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return the content details for the given track when it will be streamed."""
-        return await self.streaming_manager.get_stream_details(item_id, media_type)
+        try:
+            return await self.streaming_manager.get_stream_details(item_id, media_type)
+        except (GraphQLClientAuthError, DeezerGWAuthError) as err:
+            self._raise_login_failed(err)
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -351,6 +436,10 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         async for chunk in self.streaming_manager.get_audio_stream(streamdetails, seek_position):
             yield chunk
 
+    async def on_stream_started(self, streamdetails: StreamDetails) -> None:
+        """Handle callback when a track starts playing."""
+        await self.streaming_manager.on_stream_started(streamdetails)
+
     async def on_streamed(self, streamdetails: StreamDetails) -> None:
         """Handle callback when an item completed streaming."""
         await self.streaming_manager.on_streamed(streamdetails)
@@ -358,3 +447,29 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch the recommendation folders fed by the shared gql recommendations payload."""
         return await self.browse_manager._fetch_recommendation_payload()
+
+    def _raise_login_failed(self, err: Exception) -> NoReturn:
+        """
+        Hand the provider back to the user once Deezer rejects the account while it runs.
+
+        Every following call fails the same way until the ARL is replaced. The error is
+        reported like the same failure during setup.
+
+        :param err: The authentication error Deezer returned.
+        """
+        if isinstance(err, DeezerGWAuthError):
+            login_failed = LoginFailed(
+                "Deezer could not establish a playback session for this account.",
+                translation_key="gw_no_session",
+                translation_owner=self.translation_owner,
+            )
+        else:
+            login_failed = LoginFailed(
+                "Deezer could not authenticate with the supplied ARL token.",
+                translation_key="arl_rejected",
+                translation_owner=self.translation_owner,
+            )
+        if self.available:
+            self.logger.error("Deezer rejected the login: %s", err)
+            self.unload_with_error(login_failed)
+        raise login_failed from err

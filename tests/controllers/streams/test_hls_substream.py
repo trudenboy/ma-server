@@ -6,6 +6,7 @@ from types import TracebackType
 from typing import Any, Self
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from yarl import URL
 

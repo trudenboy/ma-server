@@ -16,6 +16,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
     Playlist,
+    Radio,
     RecommendationFolder,
     SearchResults,
     Track,
@@ -29,6 +30,7 @@ from music_assistant.models.recommendation_payload import RecommendationPayloadM
 
 from .api_client import AppleMusicAPIClient
 from .constants import (
+    ARTWORK_TOKEN_MEDIA_TYPES,
     CONF_MUSIC_APP_TOKEN,
     CONF_MUSIC_USER_MANUAL_TOKEN,
     CONF_MUSIC_USER_TOKEN,
@@ -39,6 +41,7 @@ from .constants import (
 from .helpers import browse_playlists
 from .helpers.utils import is_apple_id
 from .library import AppleMusicLibraryManager
+from .live_radio import AppleMusicLiveRadioManager
 from .media import AppleMusicMediaManager
 from .recommendations import AppleMusicRecommendationManager
 from .streaming import AppleMusicStreamingManager
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
 class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     """Implementation of an Apple Music MusicProvider."""
 
+    recommendation_payload_version = "2"  # albums and playlists next to the stations
     _music_user_token: str | None = None
     _music_app_token: str | None = None
     _storefront: str | None = None
@@ -135,7 +139,16 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if path_parts[0] == "playlists":
             return await browse_playlists(self, path, path_parts)
         if path_parts[0] == "stations":
-            return await self.recommendation_manager.browse_stations()
+            try:
+                live_stations = await self.live_radio_manager.get_stations()
+            except (ClientError, TimeoutError, MusicAssistantError) as err:
+                # the recommended stations still work without the live ones
+                self.logger.warning("Could not get the live stations: %s", type(err).__name__)
+                live_stations = []
+            return [
+                *live_stations,
+                *await self.recommendation_manager.browse_stations(),
+            ]
         return await super().browse(path)
 
     async def search(
@@ -161,6 +174,14 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """
         return await self._recommendation_items_from_payload(item_id)
 
+    async def get_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Return the cached full recommendations payload."""
+        return await self._recommendation_payload()
+
+    async def refresh_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Force-fetch and return a fresh recommendations payload."""
+        return await self._refresh_recommendation_payload()
+
     # ------------------------------------------------------------------
     # Media item getters
     # ------------------------------------------------------------------
@@ -180,12 +201,29 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         _require_apple_id(prov_track_id)
         return await self.media_manager.get_track(prov_track_id)
 
-    async def get_playlist(self, prov_playlist_id: str, is_favourite: bool = False) -> Playlist:
+    async def get_playlist(
+        self, prov_playlist_id: str, is_favourite: bool | None = None
+    ) -> Playlist:
         """Get full playlist details by id."""
         _require_apple_id(prov_playlist_id)
         if prov_playlist_id.startswith("ra."):
-            return await self.recommendation_manager.get_station_playlist(prov_playlist_id)
+            raise MediaNotFoundError(f"{prov_playlist_id} is a station, not a playlist")
         return await self.media_manager.get_playlist(prov_playlist_id, is_favourite)
+
+    async def get_radio(self, prov_radio_id: str) -> Radio:
+        """Get full station details by id."""
+        _require_apple_id(prov_radio_id)
+        return await self.recommendation_manager.get_station(prov_radio_id)
+
+    async def get_dynamic_radio_tracks(self, prov_radio_id: str) -> list[Track]:
+        """
+        Get the next batch of tracks for the given station.
+
+        :param prov_radio_id: The Apple Music station id.
+        """
+        if not is_apple_id(prov_radio_id):
+            return []
+        return await self.media_manager.get_station_tracks(prov_radio_id)
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get all album tracks for given album id."""
@@ -195,10 +233,20 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def resolve_image(self, path: str) -> str | bytes:
         """Resolve an artwork token to a freshly signed artwork URL."""
+        if not _is_artwork_token(path):
+            return ""
         media_type, _, item_id = path.partition("/")
         if not is_apple_id(item_id):
             return ""
         return await self.media_manager.get_artwork_url(media_type, item_id) or ""
+
+    def accepts_stored_image_path(self, path: str) -> bool:
+        """
+        Return whether path is shaped like an artwork token of this provider.
+
+        :param path: The stored image path.
+        """
+        return _is_artwork_token(path)
 
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """Get all playlist tracks for given playlist id."""
@@ -229,6 +277,28 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if not is_apple_id(prov_artist_id):
             return []
         return await self.recommendation_manager.get_similar_artists(prov_artist_id, limit)
+
+    # ------------------------------------------------------------------
+    # External ID lookups
+    # ------------------------------------------------------------------
+
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Retrieve track by external ID (ISRC)."""
+        normalized_external_id = normalize_external_id(external_id_type, external_id)
+        return await self.media_manager.get_track_by_external_id(
+            normalized_external_id, external_id_type
+        )
+
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Retrieve album by external ID (UPC/Barcode)."""
+        normalized_external_id = normalize_external_id(external_id_type, external_id)
+        return await self.media_manager.get_album_by_external_id(
+            normalized_external_id, external_id_type
+        )
 
     # ------------------------------------------------------------------
     # Library generators
@@ -292,7 +362,13 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Remove track(s) from playlist."""
         await self.library_manager.remove_playlist_tracks(prov_playlist_id, positions_to_remove)
 
-    async def set_favorite(self, prov_item_id: str, media_type: MediaType, favorite: bool) -> None:
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop what is kept of a playlist's tracks, so the next read fetches them anew."""
+        await self.media_manager.forget_playlist_tracks(prov_playlist_id)
+
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
         """Set the favorite status of an item."""
         await self.library_manager.set_favorite(prov_item_id, media_type, favorite)
 
@@ -301,8 +377,23 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     # ------------------------------------------------------------------
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Return the content details for the given track when it will be streamed."""
+        """Return the content details for the given item when it will be streamed."""
+        if media_type == MediaType.RADIO:
+            return await self.live_radio_manager.get_stream_details(item_id)
         return await self.streaming_manager.get_stream_details(item_id)
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the audio of a live station.
+
+        :param streamdetails: The StreamDetails from get_stream_details.
+        :param seek_position: Ignored, a live station can not seek.
+        """
+        async with aclosing(self.live_radio_manager.get_audio_stream(streamdetails)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch and parse the full recommendations payload (folders with items)."""

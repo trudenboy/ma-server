@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import gettext
 import importlib
 import logging
 import sys
 import time
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from io import StringIO
+from itertools import zip_longest
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
+import ytmusicapi
 from aiohttp import ClientError
 from duration_parser import parse as parse_str_duration
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     AlbumType,
+    ConfigEntryType,
     ContentType,
     ImageType,
     MediaType,
@@ -28,6 +36,7 @@ from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
+    RetriesExhausted,
     SetupFailedError,
     UnplayableMediaError,
 )
@@ -49,17 +58,22 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
+from requests.exceptions import RequestException
+from ytmusicapi import LikeStatus
 from ytmusicapi.constants import SUPPORTED_LANGUAGES
-from ytmusicapi.exceptions import YTMusicServerError
+from ytmusicapi.exceptions import YTMusicError, YTMusicServerError
 from ytmusicapi.helpers import get_authorization, sapisid_from_cookie
 from ytmusicapi.parsers.podcasts import Description
 
 from music_assistant.constants import (
     CONF_ENTRY_UNOFFICIAL_PROVIDER,
     CONF_USERNAME,
+    DEFAULT_AUDIOBOOK_PODCAST_GENRE,
     VERBOSE_LOG_LEVEL,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.music.constants import CACHE_CATEGORY_SEARCH_RESULTS
+from music_assistant.helpers.playlists import validate_playlist_block_move
 from music_assistant.helpers.util import (
     get_package_version,
     import_module_in_thread,
@@ -69,6 +83,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
+from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import UPLOAD_ALBUM_ID_PREFIX, UPLOAD_ARTIST_ID_PREFIX
 from .helpers import (
@@ -78,35 +93,47 @@ from .helpers import (
     determine_recommendation_icon,
     get_album,
     get_artist,
+    get_artist_albums,
+    get_episode_start_seconds,
     get_home,
     get_library_albums,
     get_library_artists,
     get_library_playlists,
     get_library_podcasts,
     get_library_tracks,
+    get_playback_tracking,
     get_playlist,
     get_podcast,
     get_podcast_episode,
     get_song_radio_tracks,
     get_track,
+    get_visitor_id,
     is_brand_account,
     library_add_remove_album,
     library_add_remove_artist,
     library_add_remove_playlist,
+    move_playlist_entries,
+    rate_track,
     search,
 )
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
 
+CONF_INCLUDE_VIDEOS = "include_videos_in_search"
+CONF_AUTHENTICATED_SEARCH = "authenticated_search"
 CONF_COOKIE = "cookie"
-CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"
-DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
+CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"  # noqa: S105 - URL
+CONF_STREAM_PROFILE = "stream_profile"
+STREAM_PROFILE_STABLE = "stable"
+STREAM_PROFILE_FAST = "fast"
+DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"  # noqa: S105 - URL
+UPLOAD_MEDIA_TYPES = {MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK}
 
 YTM_DOMAIN = "https://music.youtube.com"
 YTM_COOKIE_DOMAIN = ".youtube.com"
@@ -121,6 +148,10 @@ YT_PERSONAL_PODCAST_PLAYLISTS = (
     "SE",  # Episodes for later
     "RDPN",  # New episodes
 )
+# while an episode plays its position is reported at most this often (in seconds)
+PROGRESS_REPORT_INTERVAL = 300
+# characters of the client playback nonce (cpn), YouTube's id for one playback
+CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 YT_PERSONAL_PLAYLISTS = (
     YT_LIKED_SONGS_PLAYLIST_ID,  # Liked songs
     "RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY",  # SuperMix
@@ -146,13 +177,18 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.FAVORITE_TRACKS_EDIT,
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.ARTIST_TOPTRACKS,
+    ProviderFeature.SIMILAR_ARTISTS,
     ProviderFeature.SIMILAR_TRACKS,
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.RECOMMENDATIONS,
+    ProviderFeature.ALBUM_VERSIONS,
+    ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
 }
 
 
@@ -176,6 +212,17 @@ async def setup(
     return YoutubeMusicProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
+@dataclass
+class EpisodePlayback:
+    """A playback of a podcast episode as reported to YouTube."""
+
+    cpn: str
+    position: int
+    reported_at: float = float("-inf")
+    announced: bool = False
+    watchtime_url: str | None = None
+
+
 class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     """Provider for Youtube Music."""
 
@@ -185,7 +232,9 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     _cipher = None
     _yt_user: str | None
     _cookie: str
+    _visitor_id: str = ""
     _yt_dlp_module = None
+    _episode_playbacks: dict[str, EpisodePlayback]
 
     @property
     def max_concurrent_streams(self) -> int:
@@ -194,7 +243,41 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
-        return (CONF_ENTRY_UNOFFICIAL_PROVIDER,)
+        return (
+            CONF_ENTRY_UNOFFICIAL_PROVIDER,
+            ConfigEntry(
+                key=CONF_INCLUDE_VIDEOS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+            ),
+            ConfigEntry(
+                key=CONF_STREAM_PROFILE,
+                type=ConfigEntryType.STRING,
+                options=[
+                    ConfigValueOption(STREAM_PROFILE_STABLE),
+                    ConfigValueOption(STREAM_PROFILE_FAST),
+                ],
+                default_value=STREAM_PROFILE_STABLE,
+                advanced=True,
+            ),
+            ConfigEntry(
+                key=CONF_AUTHENTICATED_SEARCH,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                advanced=True,
+            ),
+        )
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter of this provider offers right now."""
+        # the fast profile is experimental; a brand account always resolves streams the stable way
+        if self.config.get_value(CONF_STREAM_PROFILE) != STREAM_PROFILE_FAST or self._yt_user:
+            return []
+        return [
+            TroubleshootProblem(
+                "tracks_do_not_start", settings={CONF_STREAM_PROFILE: STREAM_PROFILE_STABLE}
+            )
+        ]
 
     async def handle_async_init(self) -> None:
         """Set up the YTMusic provider."""
@@ -217,9 +300,16 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self._yt_user = yt_username if is_brand_account(yt_username) else None
         # yt-dlp needs a netscape formatted cookie
         self._netscape_cookie = convert_to_netscape(self._cookie, YTM_COOKIE_DOMAIN)
+        try:
+            # every ytmusicapi client fetches a visitor id of its own, unless the headers carry one
+            self._visitor_id = await get_visitor_id()
+        except RequestException as err:
+            # YouTube being unreachable (e.g. right after a host reboot) is worth a retry
+            raise SetupFailedError(f"YouTube Music is not reachable: {err}") from err
         self._initialize_headers()
         self._initialize_context()
         self._cookies = {"CONSENT": "YES+1"}
+        self._episode_playbacks = {}
         # get default language (that is supported by YTM)
         mass_locale = self.mass.metadata.locale
         for lang_code in SUPPORTED_LANGUAGES:
@@ -265,36 +355,52 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             ytm_filter=ytm_filter,
             limit=limit,
         )
-        parsed_results = SearchResults()
-        artists: list[Artist | ItemMapping] = []
-        albums: list[Album | ItemMapping] = []
-        playlists: list[Playlist | ItemMapping] = []
-        tracks: list[Track | ItemMapping] = []
-        podcasts: list[Podcast | ItemMapping] = []
+        include_videos = ytm_filter == "songs" and bool(self.config.get_value(CONF_INCLUDE_VIDEOS))
+        results, videos, uploads = await asyncio.gather(
+            search(query=search_query, ytm_filter=ytm_filter, limit=limit, **account),
+            search(query=search_query, ytm_filter="videos", limit=limit, **account)
+            if include_videos
+            else _no_results(),
+            # uploads only come back from their own scope, which needs the account
+            search(query=search_query, scope="uploads", limit=limit, **account)
+            if authenticated and UPLOAD_MEDIA_TYPES & set(media_types)
+            else _no_results(),
+        )
+        if include_videos:
+            # some tracks only exist as a video; interleave so videos survive the limit cut
+            results = [item for pair in zip_longest(results, videos) for item in pair if item]
+            results = results[:limit]
+        upload_items = await asyncio.gather(
+            *(self._parse_upload_search_result(result, media_types) for result in uploads)
+        )
+        items: list[MediaItemType] = [item for item in upload_items if item]
         for result in results:
-            try:
-                if result["resultType"] == "artist" and MediaType.ARTIST in media_types:
-                    artists.append(self._parse_artist(result))
-                elif result["resultType"] == "album" and MediaType.ALBUM in media_types:
-                    albums.append(self._parse_album(result))
-                elif result["resultType"] == "playlist" and MediaType.PLAYLIST in media_types:
-                    playlists.append(self._parse_playlist(result))
-                elif result["resultType"] == "podcast" and MediaType.PODCAST in media_types:
-                    if podcast := self._parse_browse_podcast(result):
-                        podcasts.append(podcast)
-                elif (
-                    result["resultType"] in ("song", "video")
-                    and MediaType.TRACK in media_types
-                    and (track := self._parse_track(result))
-                ):
-                    tracks.append(track)
-            except InvalidDataError:
-                pass  # ignore invalid item
-        parsed_results.artists = artists
-        parsed_results.albums = albums
-        parsed_results.playlists = playlists
-        parsed_results.tracks = tracks
-        parsed_results.podcasts = podcasts
+            with suppress(InvalidDataError):
+                if item := self._parse_search_result(result, media_types):
+                    items.append(item)
+        artists: list[Artist] = []
+        albums: list[Album] = []
+        playlists: list[Playlist] = []
+        tracks: list[Track] = []
+        podcasts: list[Podcast] = []
+        for item in items:
+            match item:
+                case Artist():
+                    artists.append(item)
+                case Album():
+                    albums.append(item)
+                case Playlist():
+                    playlists.append(item)
+                case Track():
+                    tracks.append(item)
+                case Podcast():
+                    podcasts.append(item)
+        # uploads come first, so the user's own items survive the limit cut
+        parsed_results.artists = artists[:limit]
+        parsed_results.albums = albums[:limit]
+        parsed_results.playlists = playlists[:limit]
+        parsed_results.tracks = tracks[:limit]
+        parsed_results.podcasts = podcasts[:limit]
         return parsed_results
 
     async def sync_library(self, media_type: MediaType) -> None:
@@ -370,12 +476,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     @use_cache(3600 * 24 * 30)  # Cache for 30 days
     async def get_album(self, prov_album_id: str) -> Album:
         """Get full album details by id."""
-        if album_obj := await get_album(
-            headers=self._headers,
-            prov_album_id=prov_album_id,
-            language=self.language,
-            user=self._yt_user,
-        ):
+        if album_obj := await self._get_album_obj(prov_album_id):
             return self._parse_album(album_obj=album_obj, album_id=prov_album_id)
         msg = f"Item {prov_album_id} not found"
         raise MediaNotFoundError(msg)
@@ -383,12 +484,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     @use_cache(3600 * 24 * 30, allow_expired_cache=True)  # Cache for 30 days
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get album tracks for given album id."""
-        album_obj = await get_album(
-            headers=self._headers,
-            prov_album_id=prov_album_id,
-            language=self.language,
-            user=self._yt_user,
-        )
+        album_obj = await self._get_album_obj(prov_album_id)
         if not album_obj.get("tracks"):
             return []
         album_artists = [
@@ -408,6 +504,22 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 continue
             tracks.append(track)
         return tracks
+
+    @use_cache(3600 * 24 * 7)  # Cache for 7 days
+    async def get_album_versions(self, prov_album_id: str) -> list[Album]:
+        """
+        Get albums that YTM has indicated as alternate versions to the given album.
+
+        YTM won't surface these variants via search, so we must explicitly grab
+        them out of the other_versions field.
+        """
+        if album_obj := await self._get_album_obj(prov_album_id):
+            return [
+                self._parse_album(album_obj=ov, album_id=ov["browseId"])
+                for ov in album_obj.get("other_versions", [])
+            ]
+        msg = f"Item {prov_album_id} not found"
+        raise MediaNotFoundError(msg)
 
     @use_cache(3600 * 24 * 30)  # Cache for 30 days
     async def get_artist(self, prov_artist_id: str) -> Artist:
@@ -510,6 +622,24 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         return result
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)  # Cache for 7 days
+    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
+        """Retrieve a list of artists similar to the provided artist."""
+        artist_obj = await self._get_artist_obj(prov_artist_id, "en")
+        artists = []
+
+        for similar_artist in artist_obj.get("related", {}).get("results", []):
+            # ytmusicapi returns related artists as if they were tracks,
+            # reshape into something _parse_artist() will understand.
+            fake_artist = {
+                "channelId": similar_artist["browseId"],
+                "name": similar_artist["title"],
+                "thumbnails": similar_artist["thumbnails"],
+            }
+            artists.append(self._parse_artist(fake_artist))
+
+        return artists[:limit]
+
+    @use_cache(3600 * 24 * 7, cache_checksum="v1", allow_expired_cache=True)  # Cache for 7 days
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
         """Get a list of albums for the given artist."""
         artist_obj = await get_artist(
@@ -522,9 +652,9 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     album_obj["artists"] = [
                         {"id": artist_obj["channelId"], "name": artist_obj["name"]}
                     ]
-                albums.append(self._parse_album(album_obj, album_obj["browseId"]))
-            return albums
-        return []
+                albums.append(self._parse_album(album_obj, browse_id))
+
+        return albums
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)  # Cache for 7 days
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
@@ -541,12 +671,12 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     @use_cache(3600 * 24 * 14)  # Cache for 14 days
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get the full details of a Podcast."""
-        podcast_obj = await get_podcast(prov_podcast_id, headers=self._headers)
+        podcast_obj = await self._get_podcast_obj(prov_podcast_id)
         return self._parse_podcast(podcast_obj)
 
     async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
         """Get all episodes from a podcast."""
-        podcast_obj = await get_podcast(prov_podcast_id, headers=self._headers)
+        podcast_obj = await self._get_podcast_obj(prov_podcast_id)
         podcast_obj["podcastId"] = prov_podcast_id
         podcast = self._parse_podcast(podcast_obj)
         episodes = podcast_obj.get("episodes", [])
@@ -566,6 +696,94 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         episode = self._parse_podcast_episode(episode_obj, podcast)
         episode.position = 0
         return episode
+
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, datetime | None]:
+        """
+        Get the resume point YouTube holds for a podcast episode.
+
+        :param item_id: The podcast episode id.
+        :param media_type: The media type of the item.
+        """
+        if media_type != MediaType.PODCAST_EPISODE:
+            raise NotImplementedError
+        video_id = item_id.split(PODCAST_EPISODE_SPLITTER)[1]
+        try:
+            episode_obj = await get_podcast_episode(
+                video_id, headers=self._headers, user=self._yt_user
+            )
+            # the percentage only tells whether the episode was finished, as YouTube updates it
+            # less often than the resume point
+            if int(episode_obj.get("progressPercentage") or 0) >= 100:
+                # the episode page only shows a rounded duration, the (cached) video details the exact one
+                duration = (await self.get_track(video_id)).duration
+                return True, round(duration * 1000), None
+            start_seconds = await get_episode_start_seconds(
+                video_id, headers=self._headers, user=self._yt_user
+            )
+        except (
+            YTMusicError,
+            RequestException,
+            KeyError,
+            MediaNotFoundError,
+            RetriesExhausted,
+        ) as err:
+            # without YouTube's progress the episode resumes from Music Assistant's own
+            self.logger.debug("Unable to get the progress of episode %s: %s", video_id, err)
+            raise NotImplementedError from err
+        return False, start_seconds * 1000, None
+
+    async def on_stream_started(self, streamdetails: StreamDetails) -> None:
+        """Announce a started podcast episode to YouTube, so even a short listen is reported."""
+        if streamdetails.media_type != MediaType.PODCAST_EPISODE:
+            return
+        await self._start_episode_playback(streamdetails.item_id, int(streamdetails.seek_position))
+
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,
+    ) -> None:
+        """
+        Report the position of a podcast episode to YouTube, so its apps resume from there.
+
+        :param media_type: The media type of the played item.
+        :param prov_item_id: The provider item id.
+        :param fully_played: Whether the item was played to the end.
+        :param position: The last known position in seconds.
+        :param media_item: The played item.
+        :param is_playing: Whether the item is still playing.
+        """
+        if media_type != MediaType.PODCAST_EPISODE:
+            return
+        video_id = prov_item_id.split(PODCAST_EPISODE_SPLITTER)[1]
+        playback = self._episode_playbacks.get(video_id)
+        if playback is None:
+            # marking an episode (un)played is no playback, so YouTube gets no report of it
+            if not is_playing:
+                return
+            # the stream of a resumed pause is the same, so no start was announced for it
+            playback = await self._start_episode_playback(video_id, position)
+        if is_playing and time.monotonic() - playback.reported_at < PROGRESS_REPORT_INTERVAL:
+            return
+        # stamped before any request, so a failed or slow report is not retried every tick
+        playback.reported_at = time.monotonic()
+        if not is_playing:
+            # a pause, stop or finish ends this playback
+            self._episode_playbacks.pop(video_id, None)
+        # a failed announcement is tried again with the next report
+        if not playback.announced:
+            playback.watchtime_url = await self._announce_episode_playback(
+                video_id, playback.cpn, playback.position
+            )
+            playback.announced = True
+        if playback.watchtime_url:
+            await self._report_episode_position(playback, position)
 
     async def library_add(self, item: MediaItemType) -> bool:
         """Add an item to the library."""
@@ -619,6 +837,26 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             raise NotImplementedError(err) from err
         return result
 
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """
+        Like, dislike or clear the rating of a track on YouTube Music.
+
+        :param prov_item_id: The YouTube Music video id of the track.
+        :param media_type: Media type of the item, only tracks can be rated.
+        :param favorite: True to like, False to dislike, None to clear the rating.
+        """
+        if media_type != MediaType.TRACK:
+            return
+        if favorite is None:
+            rating = LikeStatus.INDIFFERENT
+        else:
+            rating = LikeStatus.LIKE if favorite else LikeStatus.DISLIKE
+        await rate_track(
+            headers=self._headers, prov_track_id=prov_item_id, rating=rating, user=self._yt_user
+        )
+
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
         """Add track(s) to playlist."""
         # Grab the playlist id from the full url in case of personal playlists
@@ -636,38 +874,72 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
     ) -> None:
         """Remove track(s) from playlist."""
-        # Grab the full playlist by default
-        limit = None
         # Grab the playlist id from the full url in case of personal playlists
         if YT_PLAYLIST_ID_DELIMITER in prov_playlist_id:
             prov_playlist_id = prov_playlist_id.split(YT_PLAYLIST_ID_DELIMITER, maxsplit=1)[0]
-        if (
-            prov_playlist_id in YT_PERSONAL_PLAYLISTS
-            and prov_playlist_id != YT_LIKED_SONGS_PLAYLIST_ID
-        ):
-            # Personal playlists are dynamic and can result in endless tracks
-            # limit to avoid memory issues
-            limit = DYNAMIC_PLAYLIST_TRACK_LIMIT
-        playlist_obj = await get_playlist(
-            prov_playlist_id=prov_playlist_id, headers=self._headers, limit=limit
-        )
-        if "tracks" not in playlist_obj:
-            return
+        entries = await self._get_playlist_entries(prov_playlist_id)
         tracks_to_delete = []
-        for index, track in enumerate(playlist_obj["tracks"]):
-            if index in positions_to_remove:
+        for position, track in enumerate(entries, 1):
+            if position in positions_to_remove:
                 # YT needs both the videoId and the setVideoId in order to remove
                 # the track. Thus, we need to obtain the playlist details and
                 # grab the info from there.
                 tracks_to_delete.append(
                     {"videoId": track["videoId"], "setVideoId": track["setVideoId"]}
                 )
+        if not tracks_to_delete:
+            return
 
         await add_remove_playlist_tracks(
             headers=self._headers,
             prov_playlist_id=prov_playlist_id,
             prov_track_ids=tracks_to_delete,
             add=False,
+            user=self._yt_user,
+        )
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """
+        Move one track of a playlist to another position.
+
+        :param prov_playlist_id: The playlist id on the provider.
+        :param from_position: The current position of the track, 1-based.
+        :param to_position: The position the track ends up at after the move, 1-based.
+        :raises InvalidDataError: A position is outside the playlist.
+        """
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of a playlist as one block to another position.
+
+        :param prov_playlist_id: The playlist id on the provider.
+        :param positions: The current positions of the tracks, 1-based.
+        :param to_position: The position the block's first track ends up at, 1-based. None
+            moves the tracks to the end of the playlist.
+        :raises InvalidDataError: A position is outside the playlist, or the block does not fit.
+        """
+        # Grab the playlist id from the full url in case of personal playlists
+        if YT_PLAYLIST_ID_DELIMITER in prov_playlist_id:
+            prov_playlist_id = prov_playlist_id.split(YT_PLAYLIST_ID_DELIMITER, maxsplit=1)[0]
+        entries = await self._get_playlist_entries(prov_playlist_id)
+        if to_position is None:
+            to_position = len(entries) - len(positions) + 1
+        selected = validate_playlist_block_move(len(entries), positions, to_position)
+        if selected == list(range(to_position, to_position + len(selected))):
+            return
+        moved = [entries[pos - 1]["setVideoId"] for pos in selected]
+        rest = [entry for pos, entry in enumerate(entries, 1) if pos not in selected]
+        successor = rest[to_position - 1]["setVideoId"] if to_position <= len(rest) else None
+        await move_playlist_entries(
+            headers=self._headers,
+            prov_playlist_id=prov_playlist_id,
+            set_video_ids=moved,
+            successor=successor,
             user=self._yt_user,
         )
 
@@ -706,6 +978,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         stream_details = StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
+            media_type=media_type,
             audio_format=AudioFormat(
                 content_type=ContentType.try_parse(stream_format["audio_ext"]),
             ),
@@ -847,7 +1120,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             except MediaNotFoundError:
                 # personal playlist might not be available for all users, ignore if not found
                 return None
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - one mix must not fail the others
                 self.logger.debug("Failed to fetch personal mix %s: %s", playlist_id, err)
                 return None
 
@@ -882,6 +1155,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
     def _initialize_headers(self) -> None:
         """Initialize the headers to include in the requests."""
         headers = {
+            # mimics a browser on the YouTube Music website, which has no public API
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:72.0) Gecko/20100101 Firefox/72.0",
             "Accept": "*/*",
             "Accept-Language": "en-US,en;q=0.5",
@@ -899,6 +1173,8 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             )
         sapisid = sapisid_from_cookie(self._cookie)
         headers["Authorization"] = get_authorization(sapisid + " " + YTM_DOMAIN)
+        if self._visitor_id:
+            headers["X-Goog-Visitor-Id"] = self._visitor_id
         self._headers = headers
 
     def _initialize_context(self) -> None:
@@ -909,6 +1185,43 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 "user": {},
             }
         }
+
+    def _parse_search_result(
+        self, result: dict[str, Any], media_types: list[MediaType]
+    ) -> MediaItemType | None:
+        """Parse a search result, None when its media type was not asked for."""
+        result_type = result["resultType"]
+        if result_type == "artist" and MediaType.ARTIST in media_types:
+            return self._parse_artist(result)
+        if result_type == "album" and MediaType.ALBUM in media_types:
+            return self._parse_album(result)
+        if result_type == "playlist" and MediaType.PLAYLIST in media_types:
+            return self._parse_playlist(result)
+        if result_type == "podcast" and MediaType.PODCAST in media_types:
+            return self._parse_browse_podcast(result)
+        if result_type in ("song", "video") and MediaType.TRACK in media_types:
+            return self._parse_track(result)
+        return None
+
+    async def _parse_upload_search_result(
+        self, result: dict[str, Any], media_types: list[MediaType]
+    ) -> MediaItemType | None:
+        """Parse an uploads search result, None when it is invalid or not asked for."""
+        try:
+            item = self._parse_search_result(result, media_types)
+        except InvalidDataError:
+            # an untagged upload has no artist credit, same as in the library sync
+            if result["resultType"] != "song" or not result.get("videoId"):
+                return None
+            try:
+                item = await self.get_track(result["videoId"])
+            except MediaNotFoundError, YTMusicServerError:
+                return None
+        if item:
+            # upload search results carry no entityId, so mark them here
+            for mapping in item.provider_mappings:
+                mapping.is_unique = True
+        return item
 
     def _parse_album(self, album_obj: dict[str, Any], album_id: str | None = None) -> Album:
         """Parse a YT Album response to an Album model object."""
@@ -941,7 +1254,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     is_unique=str(album_id).startswith(UPLOAD_ALBUM_ID_PREFIX) or None,
                 )
             },
-            favorite=album_obj.get("likeStatus", "INDIFFERENT") == "LIKE",
+            favorite=_favorite_from_like_status(album_obj),
         )
         if album_obj.get("year") and album_obj["year"].isdigit():
             album.year = album_obj["year"]
@@ -960,15 +1273,9 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 ]
             )
         if "type" in album_obj:
-            if album_obj["type"] == "Single":
-                album_type = AlbumType.SINGLE
-            elif album_obj["type"] == "EP":
-                album_type = AlbumType.EP
-            elif album_obj["type"] == "Album":
-                album_type = AlbumType.ALBUM
-            else:
-                album_type = AlbumType.UNKNOWN
-            album.album_type = album_type
+            album.album_type = _album_type_labels(self.language).get(
+                album_obj["type"].casefold(), AlbumType.UNKNOWN
+            )
 
         # Try inference - override if it finds something more specific
         inferred_type = infer_album_type(name, version)
@@ -1005,7 +1312,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     is_unique=is_upload or None,
                 )
             },
-            favorite=artist_obj.get("likeStatus", "INDIFFERENT") == "LIKE",
+            favorite=_favorite_from_like_status(artist_obj),
         )
         if "description" in artist_obj:
             artist.metadata.description = artist_obj["description"]
@@ -1038,7 +1345,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 )
             },
             is_editable=is_editable,
-            favorite=playlist_obj.get("likeStatus", "INDIFFERENT") == "LIKE",
+            favorite=_favorite_from_like_status(playlist_obj),
         )
         if "description" in playlist_obj:
             playlist.metadata.description = playlist_obj["description"]
@@ -1082,7 +1389,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     is_unique="entityId" in track_obj or None,
                 )
             },
-            favorite=track_obj.get("likeStatus", "INDIFFERENT") == "LIKE",
+            favorite=_favorite_from_like_status(track_obj),
             # Disc info is not available in YTM, assume a single disc
             disc_number=1,
             # Track number is "sometimes" available in the track object, otherwise approach
@@ -1137,6 +1444,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             podcast.publisher = author["name"]
         if thumbnails := podcast_obj.get("thumbnails"):
             podcast.metadata.images = self._parse_thumbnails(thumbnails)
+        podcast.metadata.genres = {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
         return podcast
 
     def _parse_browse_podcast(self, item_obj: dict[str, Any]) -> Podcast | None:
@@ -1195,8 +1503,24 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         self, item_id: str, *, require_login: bool = False
     ) -> dict[str, Any]:
         """Figure out the stream URL to use and return the highest quality."""
+        youtube_args: dict[str, list[str]] = {
+            "skip": ["translated_subs", "dash"],
+            "player_client": ["web_music"],
+        }
+        # Login checks and brand accounts need the webpage and config that fast skips.
+        # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
+        if (
+            self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
+            and not require_login
+            and self._yt_user is None
+        ):
+            youtube_args |= {
+                "player_skip": ["webpage", "configs", "initial_data"],
+                "fetch_pot": ["never"],
+                "formats": ["missing_pot"],
+            }
 
-        def _extract_best_stream_url_format() -> dict[str, Any]:
+        def _extract_best_stream_url_format() -> tuple[dict[str, Any], dict[str, str]]:
             if self._yt_dlp_module is None:
                 self._yt_dlp_module = importlib.import_module("yt_dlp")
             yt_dlp = self._yt_dlp_module
@@ -1210,10 +1534,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     "youtubepot-bgutilhttp": {
                         "base_url": [self._po_token_server_url],
                     },
-                    "youtube": {
-                        "skip": ["translated_subs", "dash"],
-                        "player_client": ["web_music"],
-                    },
+                    "youtube": youtube_args,
                 },
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1237,9 +1558,71 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 )
                 if not stream_format:
                     raise UnplayableMediaError("No stream formats found")
-                return stream_format
+                changed: dict[str, str] = {}
+                if _has_login_cookie(ydl.cookiejar):
+                    # only what YouTube changed, so cookies another stream stored aren't undone
+                    changed = {
+                        cookie.name: cookie.value
+                        for cookie in ydl.cookiejar
+                        if cookie.domain.endswith("youtube.com")
+                        and sent.get(cookie.name) != cookie.value
+                    }
+                return stream_format, changed
 
-        return await asyncio.to_thread(_extract_best_stream_url_format)
+        stream_format, changed = await asyncio.to_thread(_extract_best_stream_url_format)
+        self._store_cookies(changed)
+        return stream_format
+
+    async def _start_episode_playback(self, video_id: str, position: int) -> EpisodePlayback:
+        """Start tracking a playback of a podcast episode and announce it to YouTube."""
+        cpn = "".join(secrets.choice(CPN_ALPHABET) for _ in range(16))
+        playback = EpisodePlayback(cpn=cpn, position=position)
+        self._episode_playbacks[video_id] = playback
+        playback.watchtime_url = await self._announce_episode_playback(video_id, cpn, position)
+        playback.announced = True
+        return playback
+
+    async def _announce_episode_playback(
+        self, video_id: str, cpn: str, position: int
+    ) -> str | None:
+        """Announce a new playback of a podcast episode to YouTube and return its report address."""
+        tracking = await get_playback_tracking(video_id, headers=self._headers, user=self._yt_user)
+        playback_url = (tracking or {}).get("videostatsPlaybackUrl", {}).get("baseUrl")
+        watchtime_url = (tracking or {}).get("videostatsWatchtimeUrl", {}).get("baseUrl")
+        if not playback_url or not watchtime_url:
+            self.logger.debug("YouTube offers no playback reporting for episode %s", video_id)
+            return None
+        await self._send_playback_report(
+            playback_url, {"cpn": cpn, "docid": video_id, "cmt": str(position)}
+        )
+        return str(watchtime_url)
+
+    async def _report_episode_position(self, playback: EpisodePlayback, position: int) -> None:
+        """Report the segment played since the last report of an episode playback to YouTube."""
+        # a backward seek leaves nothing played since the last report
+        start = min(playback.position, position)
+        playback.position = position
+        await self._send_playback_report(
+            str(playback.watchtime_url),
+            {"cpn": playback.cpn, "cmt": str(position), "st": str(start), "et": str(position)},
+        )
+
+    async def _send_playback_report(self, url: str, params: dict[str, str]) -> None:
+        """Send a playback report to one of the tracking addresses YouTube handed out."""
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        # YouTube checks the values it put in the address, so only missing ones are added
+        for key, value in {"ver": "2", **params}.items():
+            query.setdefault(key, [value])
+        try:
+            async with self.mass.http_session.get(
+                parsed._replace(query=urlencode(query, doseq=True)).geturl(),
+                headers=self._headers,
+                cookies=self._cookies,
+            ) as response:
+                response.raise_for_status()
+        except ClientError as err:
+            self.logger.debug("YouTube did not take a playback report: %s", err)
 
     def _get_item_mapping(self, media_type: MediaType, key: str, name: str) -> ItemMapping:
         return ItemMapping(
@@ -1269,6 +1652,28 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         except (ClientError, TimeoutError) as err:
             self.logger.debug("PO Token server ping failed: %s", err)
             return False
+
+    def _store_cookies(self, updates: dict[str, str]) -> None:
+        """
+        Merge cookies YouTube changed during playback into the stored cookie.
+
+        :param updates: Cookie names and values YouTube returned.
+        """
+        if not updates or self.unloading:
+            return
+        if self.get_setup_value(CONF_COOKIE) != self._cookie:
+            # the user saved a new cookie while this (old) instance was still streaming
+            return
+        current = dict(
+            part.strip().partition("=")[::2] for part in self._cookie.split(";") if "=" in part
+        )
+        merged = current | updates
+        if merged == current:
+            return
+        self._cookie = "; ".join(f"{name}={value}" for name, value in merged.items())
+        self._netscape_cookie = convert_to_netscape(self._cookie, YTM_COOKIE_DOMAIN)
+        self._initialize_headers()
+        self._update_setup_data(CONF_COOKIE, self._cookie)
 
     async def _user_has_ytm_premium(self) -> bool:
         """Check if the user has Youtube Music Premium."""

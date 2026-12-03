@@ -30,6 +30,7 @@ class AirPlayRemoteCommand(StrEnum):
     PLAY_PAUSE = "play_pause"
     NEXT = "next"
     PREVIOUS = "previous"
+    SKIP = "skip"
 
 
 class ClockReadiness(StrEnum):
@@ -52,17 +53,16 @@ class ClockReadiness(StrEnum):
     UNREPORTED = "unreported"
 
 
-CONF_PASSWORD: Final[str] = "password"
 # Storage-only marker (no config entry) set when the device rejected the stored
 # password, so the player keeps asking for setup across restarts until a working
 # password is entered.
-CONF_PASSWORD_INVALID: Final[str] = "password_invalid"
+CONF_PASSWORD_INVALID: Final[str] = "password_invalid"  # noqa: S105 - config key
 # Provider marker that the stored password verdicts were reviewed once. Releases
-# that could not tell a password challenge apart from a flat refusal wrote the
-# key above for both, so what they left behind is no evidence about a password
-# and is dropped a single time; a device that really challenges marks itself
-# again on its next connect.
-CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed"
+# that could not tell a password challenge apart from a refused handshake or
+# pairing attempt wrote the key above for both, so what they left behind is no
+# evidence about a password and is dropped a single time; a device that really
+# challenges marks itself again on its next connect.
+CONF_PASSWORD_MARKERS_REVIEWED: Final[str] = "password_markers_reviewed_v2"  # noqa: S105 - config key
 CONF_IGNORE_VOLUME: Final[str] = "ignore_volume"
 CONF_ENCRYPTION: Final[str] = "encryption"
 # Advanced per-device streaming mode: pins the protocol/timing lane for
@@ -85,6 +85,9 @@ STREAMING_MODE_AP2_NTP: Final[str] = "ap2_ntp"
 STREAMING_MODE_AP2_COMPAT: Final[str] = "ap2_compat"
 STREAMING_MODE_RAOP: Final[str] = "raop"
 CONF_STORED_VOLUME: Final[str] = "stored_volume"
+# Player option of an Apple TV with HomePods as its speakers, stored on its protocol (absent
+# is off): play on the HomePods only, without a session to the Apple TV.
+CONF_HOMEPODS_ONLY: Final[str] = "homepods_only"
 CONF_COMPANION_CREDENTIALS: Final[str] = "companion_credentials"
 CONF_MRP_CREDENTIALS: Final[str] = "mrp_credentials"
 CONF_NATIVE_MRP_CREDENTIALS: Final[str] = "native_mrp_credentials"

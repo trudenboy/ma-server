@@ -18,13 +18,15 @@ class StreamFixtureData(BaseModel):
     Fixture data for stream conversion tests.
 
     This type is stored in fixtures and reconstructed into StreamConversionData
-    during test execution with stub values for unstable fields (hls_url, domand_bid,
-    hls_playlist_text).
+    during test execution with stub values for unstable fields (media_playlist_url,
+    domand_bid).
 
     Attributes:
         watch_data: Video watch page data from niconico
+        watch_lazy_data: Lazily loaded watch data (owner, series) from niconico
         selected_audio: Selected audio track information
     """
 
     watch_data: WatchData
-    selected_audio: WatchMediaDomandAudio
+    watch_lazy_data: WatchLazyData
+    selected_audio: WatchMediaAudio

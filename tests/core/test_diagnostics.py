@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from music_assistant.constants import CONF_POWER_CONTROL, CONF_POWER_CONTROL_CUTS_POWER
 from music_assistant.controllers.diagnostics import DiagnosticsController
 from music_assistant.helpers.diagnostics import (
     LOG_RING_MAXLEN,
@@ -20,6 +21,7 @@ from music_assistant.helpers.diagnostics import (
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps
+from tests.common import MockProvider, attach_mock, mock_player_mass, set_music_source_access
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -130,7 +132,7 @@ def _emit_exception(handler: DiagnosticsLogHandler, message: str = "it broke") -
     logger.propagate = False
     logger.addHandler(handler)
     try:
-        raise ValueError("boom")
+        raise ValueError("boom")  # noqa: TRY301 - simulates a failure
     except ValueError:
         logger.exception(message)
     finally:
@@ -159,8 +161,8 @@ def test_exception_lru_bound() -> None:
         # unique exception type per iteration -> unique fingerprint
         exc_type = type(f"CustomError{index}", (Exception,), {})
         try:
-            raise exc_type("boom")
-        except Exception:
+            raise exc_type("boom")  # noqa: TRY301 - simulates a failure
+        except Exception:  # noqa: BLE001 - catches the type made just above
             record = logging.LogRecord(
                 "test", logging.ERROR, __file__, 1, "failed", None, sys.exc_info()
             )
@@ -208,7 +210,7 @@ def test_emit_does_no_disk_io() -> None:
     """Test that capturing an exception never reads source files (linecache)."""
     handler = DiagnosticsLogHandler()
     try:
-        raise ValueError("boom")
+        raise ValueError("boom")  # noqa: TRY301 - simulates a failure
     except ValueError:
         record = logging.LogRecord(
             "test.diagnostics", logging.ERROR, __file__, 1, "it broke", None, sys.exc_info()
@@ -244,14 +246,19 @@ async def test_get_report(mass: MusicAssistant) -> None:
     # device identifiers embedded in logger names must be redacted too
     logging.getLogger("aiosendspin.server.connection.20:F8:3B:09:03:E2").warning("closed")
     try:
-        raise RuntimeError("report traceback probe")
+        raise RuntimeError("report traceback probe")  # noqa: TRY301 - simulates a failure
     except RuntimeError:
         logging.getLogger("music_assistant.test").exception("probe failed")
     report = await mass.diagnostics.get_report()
-    assert report["schema_version"] == 1
+    assert report["schema_version"] == 9
     assert "redaction_notice" in report
     assert report["system"]["python_version"]
+    assert report["system"]["unsupported_install"] is True
+    assert report["system"]["bundled_app_vars"] is False
+    assert report["system"]["build_info"] is None
     assert report["system"]["counts"]["threads"] > 0
+    # child process counts by name (a dict on Linux, None where /proc is unavailable)
+    assert "child_processes" in report["system"]["counts"]
     assert isinstance(report["install"]["providers"], list)
     assert isinstance(report["install"]["library"]["tracks"], int)
     assert isinstance(report["exceptions"], list)
@@ -311,6 +318,27 @@ async def test_register_section(mass: MusicAssistant) -> None:
     assert report["sections"]["profiler"] == {"value": 2}
 
 
+async def test_provider_section_names_domain(mass: MusicAssistant) -> None:
+    """
+    Test that a provider section is named by the provider's domain and instance id.
+
+    :param mass: Full Music Assistant test instance.
+    """
+
+    class ConvertedSource:
+        domain = "filesystem_local"
+        instance_id = "filesystem_smb--fyQZakP3"
+
+        async def get_diagnostics(self) -> dict[str, Any]:
+            return {"value": 1}
+
+    with patch.object(
+        type(mass), "providers", new_callable=PropertyMock, return_value=[ConvertedSource()]
+    ):
+        report = await mass.diagnostics.get_report()
+    assert report["sections"]["provider.filesystem_local.filesystem_smb--fyQZakP3"] == {"value": 1}
+
+
 async def test_section_failure_isolation(mass: MusicAssistant) -> None:
     """
     Test that a broken or slow section cannot break the report.
@@ -338,6 +366,44 @@ async def test_section_failure_isolation(mass: MusicAssistant) -> None:
     finally:
         unregister_broken()
         unregister_slow()
+
+
+async def test_register_section_own_timeout(mass: MusicAssistant) -> None:
+    """
+    Test that a section registered with its own timeout is not bound by the default one.
+
+    :param mass: Full Music Assistant test instance.
+    """
+
+    async def slow_but_allowed() -> dict[str, Any]:
+        await asyncio.sleep(0.3)
+        return {"done": True}
+
+    unregister = mass.diagnostics.register_section("slow_allowed", slow_but_allowed, timeout=5)
+    try:
+        with patch("music_assistant.controllers.diagnostics.SECTION_TIMEOUT", 0.1):
+            report = await mass.diagnostics.get_report()
+        assert report["sections"]["slow_allowed"] == {"done": True}
+    finally:
+        unregister()
+
+
+async def test_memory_info_split(mass: MusicAssistant) -> None:
+    """
+    Test that the memory figures carry the resident split where the platform provides it.
+
+    :param mass: Full Music Assistant test instance.
+    """
+    report = await mass.diagnostics.get_report()
+    memory = report["system"]["memory"]
+    if "rss_mb" not in memory:
+        # no /proc on this platform, only the peak figure is available
+        assert memory["peak_rss_mb"] > 0
+        return
+    assert memory["rss_mb"] > 0
+    for key in ("rss_anon_mb", "rss_file_mb", "rss_shmem_mb", "cgroup_reported_mb"):
+        assert key in memory
+    assert memory["rss_anon_mb"] is None or memory["rss_anon_mb"] <= memory["rss_mb"]
 
 
 async def test_section_sanitization(mass: MusicAssistant) -> None:

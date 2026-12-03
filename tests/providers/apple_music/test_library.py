@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError, RetriesExhausted
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -152,7 +152,7 @@ def _make_manager(
     provider = MagicMock()
     provider.domain = "apple_music"
     provider.instance_id = "apple_music--test"
-    provider._storefront = "us"
+    provider.storefront = "us"
     api = provider.api_client
     state: dict[str, Any] = {"streamed": 0, "first_enrich_at": None}
 
@@ -212,7 +212,7 @@ async def test_per_window_search_limit_enforced() -> None:
     provider = MagicMock()
     provider.domain = "apple_music"
     provider.instance_id = "apple_music--test"
-    provider._storefront = "us"
+    provider.storefront = "us"
 
     # Setup API client
     api = provider.api_client
@@ -514,7 +514,7 @@ def _make_library_only_manager(
     provider = MagicMock()
     provider.domain = "apple_music"
     provider.instance_id = "apple_music--test"
-    provider._storefront = "us"
+    provider.storefront = "us"
     api = provider.api_client
     calls: list[tuple[str, dict[str, Any]]] = []
 

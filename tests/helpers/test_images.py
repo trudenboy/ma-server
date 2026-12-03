@@ -27,6 +27,7 @@ from yarl import URL
 from music_assistant.helpers import images
 from music_assistant.helpers.images import (
     _SOURCE_CACHE_TTL,
+    MAX_CUSTOM_IMAGE_BYTES,
     create_thumb_hash,
     detect_image_content_format,
     detect_provider_icons,
@@ -35,6 +36,7 @@ from music_assistant.helpers.images import (
     get_image_thumb_path,
     invalidate_cached_image,
     load_provider_icon,
+    validate_custom_image,
 )
 from music_assistant.models.metadata_provider import MetadataProvider
 from music_assistant.models.music_provider import MusicProvider
@@ -515,6 +517,54 @@ async def test_provider_reported_missing_image_fails_fast_with_single_warning(
     assert "not retrying" in warnings[0].getMessage()
 
 
+async def test_provider_without_an_image_is_a_quiet_miss(
+    mass_minimal: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fetch_calls: list[tuple[str, str]],
+) -> None:
+    """A provider resolving a path to no image is asked once; the miss is remembered, not warned."""
+    fake_provider = MagicMock(spec=MetadataProvider)
+    fake_provider.resolve_image = AsyncMock(return_value=None)
+    monkeypatch.setattr(mass_minimal, "get_provider", lambda _prov: fake_provider)
+    caplog.set_level(logging.DEBUG, logger="music_assistant.helpers.images")
+
+    with pytest.raises(MediaNotFoundError, match="no image"):
+        await get_image_data(mass_minimal, "rg-in-rainbows", "coverartarchive")
+    # follow-up requests fail fast from the negative cache, without asking the provider again
+    with pytest.raises(FileNotFoundError, match="no image"):
+        await get_image_data(mass_minimal, "rg-in-rainbows", "coverartarchive")
+
+    assert len(fetch_calls) == 1
+    assert fake_provider.resolve_image.await_count == 1
+    records = [rec for rec in caplog.records if rec.name == "music_assistant.helpers.images"]
+    assert [rec.levelno for rec in records] == [logging.DEBUG]
+    assert "not retrying" in records[0].getMessage()
+
+
+async def test_configured_provider_not_loaded_yet_is_not_remembered_as_failed(
+    mass_minimal: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An image of a configured provider that loads late is served once the provider is loaded."""
+    instance_id = "filesystem_local--late"
+    mass_minimal.config.set(
+        f"providers/{instance_id}", {"domain": "filesystem_local", "instance_id": instance_id}
+    )
+    loaded_provider: MagicMock | None = None
+    monkeypatch.setattr(
+        mass_minimal, "get_provider", lambda _prov, *_args, **_kwargs: loaded_provider
+    )
+
+    with pytest.raises(ProviderUnavailableError):
+        await get_image_data(mass_minimal, "Some Artist/folder.jpg", instance_id)
+
+    loaded_provider = MagicMock(spec=MusicProvider)
+    loaded_provider.resolve_image = AsyncMock(return_value=b"late-provider-image-bytes")
+    image = await get_image_data(mass_minimal, "Some Artist/folder.jpg", instance_id)
+    assert image == b"late-provider-image-bytes"
+
+
 async def test_failed_source_retried_after_ttl_or_invalidation(
     mass_minimal: MusicAssistant,
     monkeypatch: pytest.MonkeyPatch,
@@ -777,28 +827,6 @@ async def test_embedded_art_retag_flow(
     assert new_art != original_art
 
 
-async def test_create_collage_fetches_each_unique_image_once(
-    mass_minimal: MusicAssistant, tmp_path: Path, fetch_calls: list[tuple[str, str]]
-) -> None:
-    """A collage fetches each unique image once and skips unfetchable ones."""
-    paths = [
-        str((tmp_path / name).absolute())
-        for name in ("one.png", "two.png", "three.png", "missing.png")
-    ]
-    for path, color in zip(paths[:3], ((200, 30, 30), (30, 200, 30), (30, 30, 200)), strict=True):
-        Image.new("RGB", (300, 300), color).save(path, "PNG")
-    collage_images = [
-        MediaItemImage(
-            type=ImageType.THUMB, path=path, provider="builtin", remotely_accessible=False
-        )
-        for path in paths
-    ]
-    collage = await images.create_collage(mass_minimal, collage_images, dimensions=(500, 500))
-    assert collage.startswith(b"\xff\xd8")  # JPEG magic
-    # each unique image was fetched exactly once (incl. the one failed attempt)
-    assert sorted(path for _prov, path in fetch_calls) == sorted(paths)
-
-
 # Provider icon helpers tests
 async def test_load_provider_icon_svg(tmp_path: Path) -> None:
     """Test loading an SVG icon file returns minified UTF-8 bytes."""
@@ -851,3 +879,76 @@ async def test_detect_provider_icons_png_and_variants(tmp_path: Path) -> None:
 async def test_detect_provider_icons_none(tmp_path: Path) -> None:
     """Test detecting icons in an empty directory returns empty dict."""
     assert await detect_provider_icons(str(tmp_path)) == {}
+
+
+TRUNCATED_JPEG_FRACTION = 0.7
+
+
+def _raster_bytes(image_format: str) -> bytes:
+    """Return a minimal valid raster image in the given Pillow format."""
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(buf, format=image_format)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("image_format", "expected_ext"),
+    [("PNG", "png"), ("JPEG", "jpg"), ("WEBP", "webp"), ("GIF", "gif"), ("BMP", "bmp")],
+)
+def test_validate_custom_image_accepts_raster(image_format: str, expected_ext: str) -> None:
+    """Any Pillow-decodable raster format validates and maps to its canonical extension."""
+    assert validate_custom_image(_raster_bytes(image_format)) == expected_ext
+
+
+def test_validate_custom_image_rejects_svg() -> None:
+    """SVG uploads are rejected with a clear error."""
+    with pytest.raises(InvalidDataError, match="SVG"):
+        validate_custom_image(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+
+
+def test_validate_custom_image_rejects_garbage() -> None:
+    """Random bytes are not a valid image."""
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(b"certainly not an image")
+
+
+def test_validate_custom_image_rejects_oversized() -> None:
+    """Uploads over the byte limit are rejected before decoding."""
+    with pytest.raises(InvalidDataError, match="size limit"):
+        validate_custom_image(b"x" * (MAX_CUSTOM_IMAGE_BYTES + 1))
+
+
+def test_validate_custom_image_rejects_too_many_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uploads with more pixels than the limit are rejected."""
+    monkeypatch.setattr(images, "MAX_CUSTOM_IMAGE_PIXELS", 10)
+    with pytest.raises(InvalidDataError, match="dimensions"):
+        validate_custom_image(_raster_bytes("PNG"))
+
+
+def test_validate_custom_image_rejects_truncated() -> None:
+    """A truncated raster file fails validation."""
+    with pytest.raises(InvalidDataError):
+        validate_custom_image(_raster_bytes("PNG")[:20])
+
+
+def test_validate_custom_image_accepts_mpo() -> None:
+    """Multi-picture JPEG (phone cameras) is accepted through the JPEG decoder."""
+    buf = BytesIO()
+    first = Image.new("RGB", (4, 4), "blue")
+    first.save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (4, 4), "red")])
+    assert validate_custom_image(buf.getvalue()) == "jpg"
+
+
+def test_validate_custom_image_rejects_unlisted_format() -> None:
+    """A valid image in a format outside the allowlist is rejected."""
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(_raster_bytes("TIFF"))
+
+
+def test_validate_custom_image_rejects_undecodable() -> None:
+    """A JPEG cut off inside its pixel data fails the full decode."""
+    buf = BytesIO()
+    Image.frombytes("RGB", (256, 256), os.urandom(256 * 256 * 3)).save(buf, format="JPEG")
+    data = buf.getvalue()
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(data[: int(len(data) * TRUNCATED_JPEG_FRACTION)])

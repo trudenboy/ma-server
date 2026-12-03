@@ -1,16 +1,19 @@
 """Unit tests for AirPlay stream session late-join logic."""
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import AsyncGenerator
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import AudioError, PlayerCommandFailed
 
+from music_assistant.helpers.timeline_clock import TimelineClock
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ANCHOR_SEAT_LEAD_MS,
     AIRPLAY_CLOCK_READY_LEAD_MS,
@@ -21,7 +24,12 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
+    AIRPLAY_PCM_FORMAT,
+    AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
+    AIRPLAY_STALL_RESYNC_HOLDOFF,
+    AIRPLAY_STALL_SETTLE_SECONDS,
+    AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     AIRPLAY_START_LEAD_MS,
     ClockReadiness,
     StreamingProtocol,
@@ -29,6 +37,10 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 
 PCM_SAMPLE_SIZE = 176400  # 44.1kHz / 16-bit / 2ch
+PAUSE_TIMEOUT = 60
+PARK_COMMAND = (
+    f"STANDBY_TIMEOUT_MS={(PAUSE_TIMEOUT + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000}\nACTION=STANDBY"
+)
 
 
 async def _ack_commanded_instant(start_unix_ms: int = 0, *_args: Any, **_kwargs: Any) -> int:
@@ -65,6 +77,9 @@ def _make_session(
     :param seconds_streamed: How many seconds of audio have been streamed.
     """
     prov = MagicMock()
+    # a fresh clock reads as wall-clock time on the cliairplay timeline
+    prov.mass.timeline_clock = TimelineClock()
+    prov.mass.player_queues.pause_timeout = PAUSE_TIMEOUT
 
     pcm_format = MagicMock()
     pcm_format.pcm_sample_size = PCM_SAMPLE_SIZE
@@ -73,7 +88,7 @@ def _make_session(
     pcm_format.channels = 2
 
     leader = MagicMock()
-    leader.player_id = "leader"
+    leader.protocol_id = "leader"
     leader.protocol = StreamingProtocol.RAOP
     # a joinable session has a reference member that is actually playing
     leader.playback_state = PlaybackState.PLAYING
@@ -82,7 +97,7 @@ def _make_session(
     leader.stream.connected = True
     leader.stream.wait_audio_present = AsyncMock(return_value=True)
     leader.stream.cumulative_shift_seconds = 0.0
-    leader.config.get_value = MagicMock(return_value=0)
+    leader.sync_offset_ms = 0
 
     # media without a queue session: nothing can be mid-handover to this session,
     # so a source that ends is by default the end of the stream
@@ -98,11 +113,10 @@ def _make_session(
 def _make_late_joiner() -> MagicMock:
     """Create a mock AirPlay player for late-join testing."""
     player = MagicMock()
-    player.player_id = "late_joiner"
+    player.protocol_id = "late_joiner"
     player.protocol = StreamingProtocol.RAOP
     player.stream = None
-    player.config = MagicMock()
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     return player
 
 
@@ -184,12 +198,12 @@ async def test_initial_group_waits_for_every_member_before_shared_start(
     """Every member connects before one shared START anchors the group."""
     session = _make_session(0, 0)
     first_player: Any = session.sync_clients[0]
-    first_player.player_id = "first"
+    first_player.protocol_id = "first"
     first_player.protocol = first_protocol
-    first_player.config.get_value = MagicMock(return_value=0)
-    second_player = MagicMock(player_id="second")
+    first_player.sync_offset_ms = 0
+    second_player = MagicMock(protocol_id="second")
     second_player.protocol = second_protocol
-    second_player.config.get_value = MagicMock(return_value=0)
+    second_player.sync_offset_ms = 0
     session.sync_clients.append(second_player)
     session.media.elapsed_time = 12
     operations: list[str] = []
@@ -198,11 +212,11 @@ async def test_initial_group_waits_for_every_member_before_shared_start(
         stream = _stream_defaults(MagicMock(running=True))
 
         async def wait_for_connection() -> None:
-            operations.append(f"connected:{player.player_id}")
+            operations.append(f"connected:{player.protocol_id}")
 
         async def start(start_unix_ms: int, position_ms: int) -> int:
             assert position_ms == 12_000
-            operations.append(f"started:{player.player_id}:{start_unix_ms}")
+            operations.append(f"started:{player.protocol_id}:{start_unix_ms}")
             return start_unix_ms
 
         stream.wait_for_connection = AsyncMock(side_effect=wait_for_connection)
@@ -235,9 +249,9 @@ async def test_group_start_never_anchors_before_every_receiver_clock_is_usable()
     session = _make_session(0, 0)
     first: Any = session.sync_clients[0]
     first.protocol = StreamingProtocol.AIRPLAY2
-    first.config.get_value = MagicMock(return_value=0)
-    second = MagicMock(player_id="second", protocol=StreamingProtocol.AIRPLAY2)
-    second.config.get_value = MagicMock(return_value=0)
+    first.sync_offset_ms = 0
+    second = MagicMock(protocol_id="second", protocol=StreamingProtocol.AIRPLAY2)
+    second.sync_offset_ms = 0
     session.sync_clients.append(second)
     # The slower member's clock lands past the cold group lead, so anchoring on
     # that lead alone would leave it seated at a different instant to the first.
@@ -276,7 +290,7 @@ async def test_solo_start_waits_for_the_receiver_clock_projection() -> None:
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
     player.protocol = StreamingProtocol.AIRPLAY2
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
 
     async def start_client(_player: MagicMock, _use_shared_ptp: bool) -> None:
         stream = _stream_defaults(MagicMock(running=True))
@@ -307,7 +321,7 @@ async def test_solo_start_with_a_usable_clock_keeps_the_short_lead() -> None:
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
     player.protocol = StreamingProtocol.AIRPLAY2
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
 
     async def start_client(_player: MagicMock, _use_shared_ptp: bool) -> None:
         stream = _stream_defaults(MagicMock(running=True))
@@ -450,10 +464,10 @@ async def test_group_start_that_never_converges_anchors_where_members_landed() -
     """A group that keeps correcting is anchored at the members' own last instant."""
     session = _make_session(0, 0)
     first: Any = session.sync_clients[0]
-    first.config.get_value = MagicMock(return_value=0)
-    second = MagicMock(player_id="second")
+    first.sync_offset_ms = 0
+    second = MagicMock(protocol_id="second")
     second.protocol = StreamingProtocol.RAOP
-    second.config.get_value = MagicMock(return_value=0)
+    second.sync_offset_ms = 0
     session.sync_clients.append(second)
     commanded: list[int] = []
 
@@ -483,7 +497,7 @@ async def test_corrected_solo_start_adopts_the_instant_without_reanchoring() -> 
     """A corrected solo start is anchored at the binary's instant with no re-START."""
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     stream = _stream_defaults(MagicMock(running=True))
     # The binary corrects the commanded instant forward; a re-START would only
     # re-base reported position on the raw one, so exactly one START may be
@@ -503,8 +517,8 @@ async def test_group_start_fails_when_a_member_never_acknowledges() -> None:
     session = _make_session(0, 0)
     first_player: Any = session.sync_clients[0]
     first_player.protocol = StreamingProtocol.RAOP
-    second_player = MagicMock(player_id="silent", protocol=StreamingProtocol.RAOP)
-    second_player.config.get_value = MagicMock(return_value=0)
+    second_player = MagicMock(protocol_id="silent", protocol=StreamingProtocol.RAOP)
+    second_player.sync_offset_ms = 0
     session.sync_clients.append(second_player)
     anchor_before = (session.start_unix_ms, session.start_time)
 
@@ -545,9 +559,9 @@ async def test_initial_single_player_starts_after_connect(
     """A standalone player is anchored with a single START once connected."""
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
-    player.player_id = "solo"
+    player.protocol_id = "solo"
     player.protocol = protocol
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     stream = _stream_defaults(MagicMock(running=True))
     stream.wait_for_connection = AsyncMock()
     stream.wait_audio_present = AsyncMock(return_value=True)
@@ -576,7 +590,7 @@ async def test_initial_connection_failure_never_starts_partial_group() -> None:
     session = _make_session(0, 0)
     first_player: Any = session.sync_clients[0]
     first_player.protocol = StreamingProtocol.RAOP
-    second_player = MagicMock(player_id="second")
+    second_player = MagicMock(protocol_id="second")
     second_player.protocol = StreamingProtocol.RAOP
     session.sync_clients.append(second_player)
 
@@ -613,7 +627,7 @@ async def test_connection_failure_names_the_member_that_failed(
     first_player: Any = session.sync_clients[0]
     first_player.display_name = "Player A"
     first_player.protocol = StreamingProtocol.RAOP
-    second_player = MagicMock(player_id="second", display_name="Player B")
+    second_player = MagicMock(protocol_id="second", display_name="Player B")
     second_player.protocol = StreamingProtocol.RAOP
     session.sync_clients.append(second_player)
 
@@ -649,7 +663,7 @@ async def test_unconfirmed_audio_feed_names_the_silent_members() -> None:
     first_player.display_name = "Player A"
     first_player.protocol = StreamingProtocol.RAOP
     first_player.stream.wait_audio_present = AsyncMock(return_value=True)
-    second_player = MagicMock(player_id="second", display_name="Player B")
+    second_player = MagicMock(protocol_id="second", display_name="Player B")
     second_player.protocol = StreamingProtocol.RAOP
     second_player.stream = _stream_defaults(MagicMock(running=True))
     second_player.stream.wait_audio_present = AsyncMock(return_value=False)
@@ -664,7 +678,7 @@ async def test_initial_connection_cancellation_never_starts_group() -> None:
     """Cancellation while connecting cleans up without anchoring playback."""
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
-    player.player_id = "solo"
+    player.protocol_id = "solo"
     player.protocol = StreamingProtocol.RAOP
     connection_waiting = asyncio.Event()
     stream = _stream_defaults(MagicMock(running=True))
@@ -708,7 +722,7 @@ def test_warm_replace_supports_every_streaming_protocol(
     players: Any = []
     for index, protocol in enumerate(protocols):
         player = MagicMock()
-        player.player_id = f"player-{index}"
+        player.protocol_id = f"player-{index}"
         player.protocol = protocol
         player.stream = _stream_defaults(MagicMock(running=True, connected=True))
         players.append(player)
@@ -736,7 +750,7 @@ async def test_standby_supports_every_connected_streaming_protocol(
     players: Any = []
     for index, protocol in enumerate(protocols):
         player = MagicMock()
-        player.player_id = f"player-{index}"
+        player.protocol_id = f"player-{index}"
         player.protocol = protocol
         player.stream = _stream_defaults(MagicMock(running=True, connected=True))
         player.stream.send_cli_command = AsyncMock(return_value=True)
@@ -747,10 +761,27 @@ async def test_standby_supports_every_connected_streaming_protocol(
     # the park is carried by the session, so it survives the group shrinking
     assert session.parked is True
     for player in players:
-        player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+        player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
         player.set_state_from_stream.assert_called_once_with(
             state=PlaybackState.PAUSED, stream=player.stream
         )
+
+
+@pytest.mark.asyncio
+async def test_a_park_carries_the_pause_timeout_plus_the_margin() -> None:
+    """The binary is told to keep a park for the pause timeout plus a margin."""
+    session = _make_session(0, 0)
+    mass: Any = session.mass
+    mass.player_queues.pause_timeout = 240
+    player: Any = session.sync_clients[0]
+    player.stream.send_cli_command = AsyncMock(return_value=True)
+
+    assert await session.standby()
+
+    expected_ms = (240 + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000
+    player.stream.send_cli_command.assert_awaited_once_with(
+        f"STANDBY_TIMEOUT_MS={expected_ms}\nACTION=STANDBY"
+    )
 
 
 @pytest.mark.asyncio
@@ -771,15 +802,15 @@ async def test_standby_resumes_warm_on_existing_streams(
     original_streams: dict[str, MagicMock] = {}
     for index, protocol in enumerate(protocols):
         player = MagicMock()
-        player.player_id = f"player-{index}"
+        player.protocol_id = f"player-{index}"
         player.protocol = protocol
-        player.config.get_value = MagicMock(return_value=0)
+        player.sync_offset_ms = 0
         player.stream = _stream_defaults(MagicMock(running=True, connected=True))
         player.stream.send_cli_command = AsyncMock(return_value=True)
         player.stream.wait_audio_present = AsyncMock(return_value=True)
         player.stream.flush = AsyncMock(return_value=True)
         players.append(player)
-        original_streams[player.player_id] = player.stream
+        original_streams[player.protocol_id] = player.stream
     session.sync_clients = players
 
     assert await session.standby()
@@ -801,9 +832,9 @@ async def test_standby_resumes_warm_on_existing_streams(
         AIRPLAY_START_LEAD_MS if len(protocols) == 1 else AIRPLAY_GROUP_START_LEAD_MS
     )
     for player in players:
-        stream = original_streams[player.player_id]
+        stream = original_streams[player.protocol_id]
         assert player.stream is stream
-        stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+        stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
         stream.flush.assert_awaited_once_with()
         stream.start.assert_awaited_once_with(expected_start, 10_000)
 
@@ -817,8 +848,8 @@ async def test_warm_replace_flushes_all_before_starting_any() -> None:
     delayed_waiting = asyncio.Event()
 
     for player_id in ("first", "delayed"):
-        player = MagicMock(player_id=player_id, protocol=StreamingProtocol.AIRPLAY2)
-        player.config.get_value = MagicMock(return_value=0)
+        player = MagicMock(protocol_id=player_id, protocol=StreamingProtocol.AIRPLAY2)
+        player.sync_offset_ms = 0
         stream = _stream_defaults(MagicMock(running=True, connected=True))
 
         async def flush(*, current_id: str = player_id) -> bool:
@@ -860,7 +891,7 @@ async def test_warm_replace_stops_old_audio_and_ffmpeg_before_flush() -> None:
     session = _make_session(0, 0)
     operations: list[str] = []
     player: Any = session.sync_clients[0]
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     stream = player.stream
     stream.running = True
     stream.connected = True
@@ -876,7 +907,7 @@ async def test_warm_replace_stops_old_audio_and_ffmpeg_before_flush() -> None:
         operations.append("ffmpeg-killed")
 
     old_ffmpeg.kill = AsyncMock(side_effect=kill_ffmpeg)
-    session._player_ffmpeg[player.player_id] = old_ffmpeg
+    session._player_ffmpeg[player.protocol_id] = old_ffmpeg
 
     async def old_audio() -> None:
         try:
@@ -909,8 +940,8 @@ async def test_warm_replace_flush_failure_falls_back_to_cold() -> None:
     session = _make_session(0, 0)
     players: list[Any] = []
     for player_id, acked in (("ok", True), ("failed", False)):
-        player = MagicMock(player_id=player_id, protocol=StreamingProtocol.RAOP)
-        player.config.get_value = MagicMock(return_value=0)
+        player = MagicMock(protocol_id=player_id, protocol=StreamingProtocol.RAOP)
+        player.sync_offset_ms = 0
         stream = _stream_defaults(MagicMock(running=True, connected=True))
         stream.flush = AsyncMock(return_value=acked)
         player.stream = stream
@@ -934,7 +965,7 @@ async def test_warm_replace_start_failure_falls_back_to_cold() -> None:
     """A failed shared START after flush returns False so the caller restarts cold."""
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     stream = player.stream
     stream.running = True
     stream.connected = True
@@ -957,9 +988,9 @@ async def test_warm_replace_start_failure_falls_back_to_cold() -> None:
         # the largest member requirement wins, wherever that member sits
         (((4000, 0), (1500, 0)), 4000),
         (((1500, 0), (4000, 0)), 4000),
-        # a negative sync_adjust widens that member's own requirement by exactly
+        # a positive sync_adjust widens that member's own requirement by exactly
         # the amount it moves that member's commanded instant earlier
-        (((4000, 0), (3600, -600)), 4200),
+        (((4000, 0), (3600, 600)), 4200),
     ],
 )
 def test_warm_anchor_clears_the_receivers_queued_audio(
@@ -976,13 +1007,13 @@ def test_warm_anchor_clears_the_receivers_queued_audio(
     """
     session = _make_session(0, 0)
     members: list[Any] = [session.sync_clients[0]]
-    second = MagicMock(player_id="second", protocol=StreamingProtocol.AIRPLAY2)
+    second = MagicMock(protocol_id="second", protocol=StreamingProtocol.AIRPLAY2)
     second.stream = _stream_defaults(MagicMock(running=True, connected=True))
     session.sync_clients.append(second)
     members.append(second)
-    for player, (warm_lead_ms, adjust_ms) in zip(members, member_specs, strict=True):
+    for player, (warm_lead_ms, sync_adjust) in zip(members, member_specs, strict=True):
         player.stream.warm_lead_ms = warm_lead_ms
-        player.config.get_value = MagicMock(return_value=adjust_ms)
+        player.sync_offset_ms = -sync_adjust
 
     with patch(
         "music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=100.0
@@ -996,18 +1027,18 @@ def test_warm_anchor_clears_the_head_every_flushed_member_froze() -> None:
     """
     A warm re-anchor lands beyond the frozen head the flushed members reported.
 
-    A member renders from its own commanded instant (the anchor plus its
+    A member renders from its own commanded instant (the anchor minus its
     sync_adjust), so it is that instant, not the bare anchor, that has to clear
     the head the member froze at flush, with margin for the command round-trip.
     """
     session = _make_session(0, 0)
     first: Any = session.sync_clients[0]
     first.stream.flushed_head_unix_ms = 102_000
-    first.config.get_value = MagicMock(return_value=0)
-    second = MagicMock(player_id="second", protocol=StreamingProtocol.AIRPLAY2)
+    first.sync_offset_ms = 0
+    second = MagicMock(protocol_id="second", protocol=StreamingProtocol.AIRPLAY2)
     second.stream = _stream_defaults(MagicMock(running=True, connected=True))
     second.stream.flushed_head_unix_ms = 105_000
-    second.config.get_value = MagicMock(return_value=300)
+    second.sync_offset_ms = -300
     session.sync_clients.append(second)
 
     with patch(
@@ -1015,8 +1046,8 @@ def test_warm_anchor_clears_the_head_every_flushed_member_froze() -> None:
     ):
         anchor = session._anchor_start_unix_ms(warm=True)
 
-    # the later head wins, and the offset its member adds comes back out of it
-    assert anchor == 105_000 - 300 + AIRPLAY_SPLICE_LEAD_MARGIN_MS
+    # the later head wins, and the earlier start its member takes is added to it
+    assert anchor == 105_000 + 300 + AIRPLAY_SPLICE_LEAD_MARGIN_MS
 
 
 @pytest.mark.asyncio
@@ -1026,7 +1057,7 @@ async def test_start_player_ffmpeg_wires_persistent_cli_stdin() -> None:
     player: Any = session.sync_clients[0]
     old_ffmpeg = MagicMock()
     old_ffmpeg.close = AsyncMock()
-    session._player_ffmpeg[player.player_id] = old_ffmpeg
+    session._player_ffmpeg[player.protocol_id] = old_ffmpeg
 
     stream = _stream_defaults(MagicMock())
     stream.pcm_format = session.pcm_format
@@ -1050,14 +1081,14 @@ async def test_start_player_ffmpeg_wires_persistent_cli_stdin() -> None:
             "music_assistant.providers.airplay.stream_session.FFMpeg", return_value=new_ffmpeg
         ) as ffmpeg_factory,
     ):
-        await session._start_player_ffmpeg(player, MagicMock())
+        await session._start_player_ffmpeg(player, MagicMock(), stream)
 
     # the old ffmpeg is closed, never killing the shared cli stdin
     old_ffmpeg.close.assert_awaited_once()
     # the fresh ffmpeg writes into the cli process stdin fd (77)
     assert ffmpeg_factory.call_args.kwargs["audio_output"] == 77
     new_ffmpeg.start.assert_awaited_once()
-    assert session._player_ffmpeg[player.player_id] is new_ffmpeg
+    assert session._player_ffmpeg[player.protocol_id] is new_ffmpeg
 
 
 @pytest.mark.asyncio
@@ -1391,10 +1422,10 @@ async def test_a_replacement_claiming_the_session_cancels_the_withheld_eof() -> 
 async def test_standby_requires_every_member_running_and_connected(stream_state: str) -> None:
     """Standby is unavailable when any member lacks a reusable connected session."""
     session = _make_session(0, 0)
-    ready_player = MagicMock(player_id="ready", protocol=StreamingProtocol.AIRPLAY2)
+    ready_player = MagicMock(protocol_id="ready", protocol=StreamingProtocol.AIRPLAY2)
     ready_player.stream = _stream_defaults(MagicMock(running=True, connected=True))
     ready_player.stream.send_cli_command = AsyncMock()
-    unavailable_player = MagicMock(player_id="unavailable", protocol=StreamingProtocol.RAOP)
+    unavailable_player = MagicMock(protocol_id="unavailable", protocol=StreamingProtocol.RAOP)
     unavailable_player.stream = None
     if stream_state != "missing":
         unavailable_player.stream = MagicMock(
@@ -1423,23 +1454,23 @@ async def test_standby_returns_false_when_command_is_not_delivered() -> None:
     session = _make_session(0, 0)
     logger = MagicMock()
     session.prov.logger = logger
-    delivered_player = MagicMock(player_id="delivered", protocol=StreamingProtocol.AIRPLAY2)
+    delivered_player = MagicMock(protocol_id="delivered", protocol=StreamingProtocol.AIRPLAY2)
     delivered_player.stream = _stream_defaults(MagicMock(running=True, connected=True))
     delivered_player.stream.send_cli_command = AsyncMock(return_value=True)
-    dropped_player = MagicMock(player_id="dropped", protocol=StreamingProtocol.RAOP)
+    dropped_player = MagicMock(protocol_id="dropped", protocol=StreamingProtocol.RAOP)
     dropped_player.stream = _stream_defaults(MagicMock(running=True, connected=True))
     dropped_player.stream.send_cli_command = AsyncMock(return_value=False)
-    pending_player = MagicMock(player_id="pending", protocol=StreamingProtocol.AIRPLAY2)
+    pending_player = MagicMock(protocol_id="pending", protocol=StreamingProtocol.AIRPLAY2)
     pending_player.stream = _stream_defaults(MagicMock(running=True, connected=True))
     pending_player.stream.send_cli_command = AsyncMock(return_value=True)
     session.sync_clients = [delivered_player, dropped_player, pending_player]
 
     assert await session.standby() is False
-    delivered_player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    delivered_player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     delivered_player.set_state_from_stream.assert_called_once_with(
         state=PlaybackState.PAUSED, stream=delivered_player.stream
     )
-    dropped_player.stream.send_cli_command.assert_awaited_once_with("ACTION=STANDBY")
+    dropped_player.stream.send_cli_command.assert_awaited_once_with(PARK_COMMAND)
     dropped_player.set_state_from_stream.assert_not_called()
     pending_player.stream.send_cli_command.assert_not_awaited()
     pending_player.set_state_from_stream.assert_not_called()
@@ -1452,7 +1483,7 @@ async def test_standby_returns_false_when_command_raises() -> None:
     session = _make_session(0, 0)
     logger = MagicMock()
     session.prov.logger = logger
-    player = MagicMock(player_id="failed", protocol=StreamingProtocol.AIRPLAY2)
+    player = MagicMock(protocol_id="failed", protocol=StreamingProtocol.AIRPLAY2)
     player.stream = _stream_defaults(MagicMock(running=True, connected=True))
     player.stream.send_cli_command = AsyncMock(side_effect=OSError("command pipe failed"))
     session.sync_clients = [player]
@@ -1510,7 +1541,7 @@ async def test_late_join_caps_prime_at_whole_ring_when_position_predates_it() ->
     assert mock_start.called, "_start_client was never called"
     # the whole ring is primed, nothing is skipped, and the anchor maps to the
     # ring's first sample: start_at = start_time + (seconds_streamed - buffer)
-    assert session._client_skip_bytes[player.player_id] == 0
+    assert session._client_skip_bytes[player.protocol_id] == 0
     assert written_chunks, "expected the whole ring to be primed"
     assert len(written_chunks[0]) / PCM_SAMPLE_SIZE == pytest.approx(buffer_seconds, abs=0.01)
     expected = start_time + (seconds_streamed - buffer_seconds)
@@ -1575,7 +1606,7 @@ async def test_late_join_unacknowledged_start_stops_client() -> None:
         await session.add_client(player)
 
     assert player not in session.sync_clients
-    assert player.player_id not in session._client_skip_bytes
+    assert player.protocol_id not in session._client_skip_bytes
     player.stream.rebase_position.assert_not_called()
     stop_client.assert_awaited_once_with(player, reason="late joiner start/prime failed")
 
@@ -1681,7 +1712,7 @@ async def test_late_join_primes_from_ring_tail_at_headroom() -> None:
     )
 
     # The last 3.0s of the ring is primed (positions 2.0s..5.0s), nothing skipped.
-    assert session._client_skip_bytes[player.player_id] == 0
+    assert session._client_skip_bytes[player.protocol_id] == 0
     assert written_chunks, "No data was written to the player"
     remaining_seconds = len(written_chunks[0]) / PCM_SAMPLE_SIZE
     expected_primed = seconds_streamed - (expected_headroom + (now - start_time))
@@ -1722,7 +1753,7 @@ async def test_late_join_skips_live_feed_when_anchor_ahead_of_write_head() -> No
     expected_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
     assert _captured_start_at(player) - now == pytest.approx(expected_headroom, abs=0.01)
     assert written_chunks == []
-    skip_seconds = session._client_skip_bytes[player.player_id] / PCM_SAMPLE_SIZE
+    skip_seconds = session._client_skip_bytes[player.protocol_id] / PCM_SAMPLE_SIZE
     assert skip_seconds == pytest.approx(1.34, abs=0.01)
 
 
@@ -1758,7 +1789,7 @@ async def test_late_join_primes_from_ring_under_group_shift() -> None:
 
     expected_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
     assert _captured_start_at(player) - now == pytest.approx(expected_headroom, abs=0.01)
-    assert session._client_skip_bytes[player.player_id] == 0
+    assert session._client_skip_bytes[player.protocol_id] == 0
     assert written_chunks, "expected a prime write from the ring tail"
     primed_seconds = len(written_chunks[0]) / PCM_SAMPLE_SIZE
     assert primed_seconds == pytest.approx(1.699, abs=0.01)
@@ -1887,28 +1918,50 @@ async def test_late_join_without_a_projection_still_joins(readiness: ClockReadin
 
 
 @pytest.mark.asyncio
-async def test_late_joiner_with_a_stalled_clock_is_not_added() -> None:
-    """A receiver that never answered our clock renders silence, so keep it out of the group."""
-    now = 1_000_000.0
-    session = _make_session(now - 5.0, 5.0)
-    session._pcm_buffer = bytearray(b"\x01" * PCM_SAMPLE_SIZE * 5)
+async def test_stalled_late_joiner_is_removed_while_the_group_plays_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A joiner whose receiver never answered our clock renders silence, so it leaves the group."""
+    session = _make_session(time.time() - 5.0, 5.0)
+    session.prov.logger = logging.getLogger("test.airplay.session")
+    leader = session.sync_clients[0]
     player = _make_late_joiner()
-
-    def setup_stalled(*_args: Any, **_kwargs: Any) -> None:
-        _setup_stream(player)()
-        player.stream.wait_clock_ready = AsyncMock(return_value=(ClockReadiness.STALLED, 0))
+    player.display_name = "Late Joiner"
+    _setup_stream(player)()
+    player.stream.session = session
+    session.sync_clients.append(player)
 
     with (
-        patch.object(session, "_start_client", side_effect=setup_stalled),
-        patch.object(session, "_write_chunk_to_player", new_callable=AsyncMock),
         patch.object(session, "stop_client", new_callable=AsyncMock) as stop_client,
         patch("music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=now),
     ):
-        await session.add_client(player)
+        await session.remove_stalled_joiner(player)
 
-    player.stream.start.assert_not_awaited()
-    assert player not in session.sync_clients
+    assert session.sync_clients == [leader]
     stop_client.assert_awaited_once_with(player, reason="receiver clock stalled")
+    player.set_state_from_stream.assert_called_once_with(PlaybackState.IDLE, stream=player.stream)
+    stop_session.assert_not_awaited()
+    assert len(caplog.records) == 1
+    assert "Removed late joiner Late Joiner from the group" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stall_of_a_player_no_longer_in_the_session_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stall reported after the joiner already left the session neither warns nor tears down."""
+    session = _make_session(time.time() - 5.0, 5.0)
+    session.prov.logger = logging.getLogger("test.airplay.session")
+    player = _make_late_joiner()
+
+    with (
+        patch.object(session, "stop_client", new_callable=AsyncMock) as stop_client,
+        caplog.at_level(logging.WARNING),
+    ):
+        await session.remove_stalled_joiner(player)
+
+    stop_client.assert_not_awaited()
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -1971,7 +2024,7 @@ async def test_late_join_feed_keeps_flowing_while_start_ack_is_outstanding() -> 
     writes: list[tuple[str, int]] = []
 
     async def capture_write(target: Any, chunk: bytes) -> None:
-        writes.append((target.player_id, len(chunk)))
+        writes.append((target.protocol_id, len(chunk)))
 
     with (
         patch.object(session, "_start_client", side_effect=setup_deferred_ack),
@@ -1992,7 +2045,7 @@ async def test_late_join_feed_keeps_flowing_while_start_ack_is_outstanding() -> 
     # the anchor (now + the 2.5s floor) is due at 7.5s of feed, so the joiner
     # skips only the 1.5s still to come, not the 2.5s due at the commanded
     # mapping: the content is mapped against the head the feed actually reached
-    skip_seconds = session._client_skip_bytes[player.player_id] / PCM_SAMPLE_SIZE
+    skip_seconds = session._client_skip_bytes[player.protocol_id] / PCM_SAMPLE_SIZE
     assert skip_seconds == pytest.approx(1.5, abs=0.01)
     assert player in session.sync_clients
 
@@ -2038,8 +2091,8 @@ async def test_late_join_maps_content_from_the_acked_instant() -> None:
     player = _make_late_joiner()
     # A sync_adjust rides on top of the commanded instant, so it has to be taken
     # back out of the ack before the content is mapped onto it.
-    adjust_ms = 200
-    player.config.get_value = MagicMock(return_value=adjust_ms)
+    sync_adjust = 200
+    player.sync_offset_ms = -sync_adjust
     deferral_ms = 1500
 
     def setup_deferred_ack(*_args: Any, **_kwargs: Any) -> None:
@@ -2063,12 +2116,13 @@ async def test_late_join_maps_content_from_the_acked_instant() -> None:
     ):
         await session.add_client(player)
 
-    commanded_ms = int((now + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000) * 1000) + adjust_ms
+    # a positive sync adjust plays earlier
+    commanded_ms = int((now + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000) * 1000) - sync_adjust
     assert player.stream.start.await_args.args[0] == commanded_ms
     # The ack lands 1.5s later than commanded, so the due position is 9.0s of
     # feed instead of 7.5s: the joiner skips 4.0s of the live feed.
     assert written_chunks == []
-    skip_seconds = session._client_skip_bytes[player.player_id] / PCM_SAMPLE_SIZE
+    skip_seconds = session._client_skip_bytes[player.protocol_id] / PCM_SAMPLE_SIZE
     assert skip_seconds == pytest.approx(4.0, abs=0.01)
     # Progress is reported against the sample that lands on the acked instant,
     # not the one that would have landed on the commanded instant.
@@ -2082,9 +2136,9 @@ async def test_write_chunk_drains_skip_counter_across_chunks() -> None:
     player: Any = session.sync_clients[0]
     ffmpeg = MagicMock(closed=False)
     ffmpeg.write = AsyncMock()
-    session._player_ffmpeg[player.player_id] = ffmpeg
+    session._player_ffmpeg[player.protocol_id] = ffmpeg
     # skip 1.5s of a 1s-per-chunk feed
-    session._client_skip_bytes[player.player_id] = PCM_SAMPLE_SIZE * 3 // 2
+    session._client_skip_bytes[player.protocol_id] = PCM_SAMPLE_SIZE * 3 // 2
 
     chunk_one = b"\x01" * PCM_SAMPLE_SIZE
     chunk_two = b"\x02" * PCM_SAMPLE_SIZE
@@ -2095,7 +2149,7 @@ async def test_write_chunk_drains_skip_counter_across_chunks() -> None:
     written = [call_args.args[0] for call_args in ffmpeg.write.await_args_list]
     # first chunk fully consumed, second chunk sliced in half, third whole
     assert written == [b"\x02" * (PCM_SAMPLE_SIZE // 2), chunk_three]
-    assert session._client_skip_bytes[player.player_id] == 0
+    assert session._client_skip_bytes[player.protocol_id] == 0
 
 
 def test_effective_start_time_adds_reference_member_shift() -> None:
@@ -2124,11 +2178,11 @@ async def test_stop_client_clears_skip_and_shift_state() -> None:
     player.stream = _stream_defaults(MagicMock())
     player.stream.session = session
     player.stream.stop = AsyncMock()
-    session._client_skip_bytes[player.player_id] = 12_345
+    session._client_skip_bytes[player.protocol_id] = 12_345
 
     await session.stop_client(player)
 
-    assert player.player_id not in session._client_skip_bytes
+    assert player.protocol_id not in session._client_skip_bytes
     player.stream.reset_reanchor_shift.assert_called_once_with()
     player.stream.stop.assert_awaited_once_with(force=True)
 
@@ -2138,13 +2192,13 @@ async def test_replace_clears_skip_and_shift_state() -> None:
     """A warm replace re-anchors everyone, so skip counters and shifts reset."""
     session = _make_session(0, 0)
     player: Any = session.sync_clients[0]
-    player.config.get_value = MagicMock(return_value=0)
+    player.sync_offset_ms = 0
     stream = player.stream
     stream.running = True
     stream.connected = True
     stream.flush = AsyncMock(return_value=True)
     stream.wait_audio_present = AsyncMock(return_value=True)
-    session._client_skip_bytes[player.player_id] = 999
+    session._client_skip_bytes[player.protocol_id] = 999
 
     with (
         patch.object(session, "_start_player_ffmpeg", new_callable=AsyncMock),
@@ -2201,7 +2255,7 @@ async def test_late_join_pads_with_silence_when_the_ring_ran_out_under_a_committ
     written: list[tuple[str, bytes]] = []
 
     async def capture_write(target: Any, chunk: bytes) -> None:
-        written.append((target.player_id, chunk))
+        written.append((target.protocol_id, chunk))
 
     def setup_with_feed(*_args: Any, **_kwargs: Any) -> None:
         _setup_stream(player)()
@@ -2225,7 +2279,7 @@ async def test_late_join_pads_with_silence_when_the_ring_ran_out_under_a_committ
     # The anchor is the one that was commanded: an acked instant is never moved.
     headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
     assert _captured_start_at(player) == pytest.approx(now + headroom, abs=0.001)
-    prime = next(chunk for pid, chunk in written if pid == player.player_id)
+    prime = next(chunk for pid, chunk in written if pid == player.protocol_id)
     # due is 102.5s of feed and the write head reached 112.0s, so 9.5s is owed
     # while only 8s survives in the ring: the missing 1.5s opens as silence.
     assert len(prime) / PCM_SAMPLE_SIZE == pytest.approx(9.5, abs=0.001)
@@ -2233,7 +2287,7 @@ async def test_late_join_pads_with_silence_when_the_ring_ran_out_under_a_committ
     assert prime[:pad] == bytes(pad), "the missing head must be silence"
     assert set(prime[pad:]) == {1, 2}, "the rest must be the buffered feed"
     assert pad % session._pcm_frame_size == 0
-    assert session._client_skip_bytes[player.player_id] == 0
+    assert session._client_skip_bytes[player.protocol_id] == 0
     # Position still reports where the GROUP is at that instant, because the
     # real content lands exactly where it would have without the shortfall.
     player.stream.rebase_position.assert_not_called()
@@ -2256,7 +2310,7 @@ async def test_late_join_ring_shortfall_keeps_a_misaligned_ring_head_frame_align
     written: list[tuple[str, bytes]] = []
 
     async def capture_write(target: Any, chunk: bytes) -> None:
-        written.append((target.player_id, chunk))
+        written.append((target.protocol_id, chunk))
 
     def setup_with_feed(*_args: Any, **_kwargs: Any) -> None:
         _setup_stream(player)()
@@ -2275,7 +2329,7 @@ async def test_late_join_ring_shortfall_keeps_a_misaligned_ring_head_frame_align
     ):
         await session.add_client(player)
 
-    prime = next(chunk for pid, chunk in written if pid == player.player_id)
+    prime = next(chunk for pid, chunk in written if pid == player.protocol_id)
     frame_size = session._pcm_frame_size
     # The prime ends exactly at the write head, so its start - and therefore the
     # whole padded prime - has to sit on an absolute frame boundary.
@@ -2347,7 +2401,7 @@ async def test_late_join_silence_pad_is_bounded_and_reports_the_residual() -> No
     written: list[tuple[str, bytes]] = []
 
     async def capture_write(target: Any, chunk: bytes) -> None:
-        written.append((target.player_id, chunk))
+        written.append((target.protocol_id, chunk))
 
     def setup_with_stale_ack(*_args: Any, **_kwargs: Any) -> None:
         _setup_stream(player)()
@@ -2362,7 +2416,7 @@ async def test_late_join_silence_pad_is_bounded_and_reports_the_residual() -> No
     ):
         await session.add_client(player)
 
-    prime = next(chunk for pid, chunk in written if pid == player.player_id)
+    prime = next(chunk for pid, chunk in written if pid == player.protocol_id)
     # Bounded at one ring of silence plus the ring itself - never the 320s owed.
     assert len(prime) / PCM_SAMPLE_SIZE == pytest.approx(4.0, abs=0.01)
     assert (session._pcm_total_fed - len(prime)) % session._pcm_frame_size == 0

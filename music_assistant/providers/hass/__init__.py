@@ -12,13 +12,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 from functools import partial
+from ipaddress import IPv6Address, ip_address
 from itertools import batched
 from sys import intern
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypedDict, cast
 from urllib.parse import unquote
 
+from aiohttp import ClientConnectionError, ClientResponseError
 from hass_client import HomeAssistantClient
 from hass_client.exceptions import BaseHassClientError, FailedCommand
 from hass_client.utils import get_websocket_url
@@ -34,6 +37,8 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     MusicAssistantError,
+    ProviderUnavailableError,
+    RateLimited,
     SetupFailedError,
     UnsupportedFeaturedException,
 )
@@ -41,19 +46,21 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import CONF_VERIFY_SSL, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.datetime import iso_from_utc_timestamp
+from music_assistant.helpers.hassio import SupervisorError, supervisor_request
 from music_assistant.helpers.json import SerializableType
-from music_assistant.helpers.tts import TTSLanguageNotSupportedError
+from music_assistant.helpers.tts import TTSLanguageNotSupportedError, match_tts_language
 from music_assistant.helpers.util import lock, try_parse_int
-from music_assistant.models.plugin import AIEngine, PluginProvider, TTSEngine
+from music_assistant.models.plugin import AIEngine, ImageEngine, PluginProvider, TTSEngine
 
 from .constants import (
     CONF_MUTE_CONTROLS,
     CONF_POWER_CONTROLS,
     CONF_VOLUME_CONTROLS,
     OFF_STATES,
+    AITaskEntityFeature,
     MediaPlayerEntityFeature,
     parse_supported_features,
 )
@@ -88,8 +95,7 @@ if TYPE_CHECKING:
 
 DOMAIN = "hass"
 CONF_URL = "url"
-CONF_AUTH_TOKEN = "token"
-CONF_VERIFY_SSL = "verify_ssl"
+CONF_AUTH_TOKEN = "token"  # noqa: S105 - config key
 FEATURE_DISCOVERY_TIMEOUT = 30
 STATE_FETCH_TIMEOUT = 30
 STATE_FETCH_BATCH_SIZE = 500
@@ -166,6 +172,7 @@ def _control_config_entries() -> tuple[ConfigEntry, ...]:
             required=True,
             default_value=[],
             category="player_controls",
+            immediate_apply=True,
         )
         for conf_key in (CONF_POWER_CONTROLS, CONF_VOLUME_CONTROLS, CONF_MUTE_CONTROLS)
     )
@@ -179,8 +186,10 @@ class HomeAssistantProvider(PluginProvider):
     _player_controls: dict[str, PlayerControl] | None = None
     _unsubscribe_controls: Callable[[], None] | None = None
     _unsubscribe_entity_registry: Callable[[], None] | None = None
+    _unsubscribe_core_config: Callable[[], None] | None = None
     _engine_refresh_task: asyncio.Task[None] | None = None
     _ai_engines: list[AIEngine]
+    _image_engines: list[ImageEngine]
     _tts_engines: list[TTSEngine]
     _startup_complete: bool = False
     _entity_registry: Mapping[str, HassRegistryEntity] | None = None
@@ -260,6 +269,7 @@ class HomeAssistantProvider(PluginProvider):
         self._wanted_controls = None
         self._control_reconcile_lock = asyncio.Lock()
         self._ai_engines = []
+        self._image_engines = []
         self._tts_engines = []
         url = get_websocket_url(cast("str", self.get_setup_value(CONF_URL)))
         token = self.get_setup_value(CONF_AUTH_TOKEN)
@@ -286,12 +296,16 @@ class HomeAssistantProvider(PluginProvider):
             await self._cleanup_failed_init()
             err_msg = str(err) or err.__class__.__name__
             raise SetupFailedError(err_msg) from err
+        except Exception:
+            await self._cleanup_failed_init()
+            raise
         self._listen_task = self.mass.create_task(self._hass_listener())
         try:
-            # the registry subscription must be live before the first registry read, so no
-            # registry change can slip through unnoticed; _disconnect_hass tears the
-            # subscription down again on the failure paths below
+            # the subscriptions must be live before the first registry read, so no change
+            # can slip through unnoticed; _disconnect_hass tears them down again on the
+            # failure paths below
             await self._subscribe_entity_registry()
+            await self._subscribe_core_config()
             await self._resolve_startup_features()
         except asyncio.CancelledError:
             await self._cleanup_failed_init()
@@ -589,7 +603,7 @@ class HomeAssistantProvider(PluginProvider):
                         if not display_name:
                             display_name = user.get("name")
                         break
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
                 self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA user list: %s", err)
 
             # Get external URL for building avatar URL
@@ -598,7 +612,7 @@ class HomeAssistantProvider(PluginProvider):
                 network_urls = await self.hass.send_command("network/url")
                 if network_urls:
                     ha_url = network_urls.get("external") or network_urls.get("internal")
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
                 self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA network URLs: %s", err)
 
             # Find person linked to this HA user ID for display name and avatar
@@ -614,7 +628,7 @@ class HomeAssistantProvider(PluginProvider):
                         if (person_picture := person.get("picture")) and ha_url:
                             avatar_url = f"{ha_url.rstrip('/')}{person_picture}"
                         break
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
                 self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA person details: %s", err)
 
             self.logger.log(
@@ -626,6 +640,6 @@ class HomeAssistantProvider(PluginProvider):
                 avatar_url,
             )
             return username, display_name, avatar_url
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any failure means no user details
             self.logger.warning("Failed to get HA user details: %s", err)
             return None, None, None

@@ -11,6 +11,9 @@ import logging
 import re
 
 from music_assistant.controllers.streams.smart_fades.filters import (
+    ECHO_DECLICK_S,
+    HIGHPASS_SWEEP_FRAME_SAMPLES,
+    EchoOutFilter,
     FadeOutTrimFilter,
     FrequencySweepFilter,
 )

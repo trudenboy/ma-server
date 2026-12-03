@@ -24,8 +24,9 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.build_info import release_channel
 from music_assistant.helpers.guest_access import get_or_create_guest_user
-from music_assistant.models.core_controller import CoreController
+from music_assistant.models.core_controller import CORE_DOCS_URL, CoreController
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -61,6 +62,7 @@ class DashboardController(CoreController):
         super().__init__(mass)
         self.manifest.name = "Dashboard"
         self.manifest.description = "Casts Music Assistant dashboards to display devices."
+        self.manifest.documentation = CORE_DOCS_URL
         self._dashboards: dict[str, _RegisteredDashboard] = {}
         self._sessions: dict[str, DashboardSession] = {}
 
@@ -417,12 +419,7 @@ class DashboardController(CoreController):
 
     def _frontend_channel(self) -> str:
         """Derive the app.music-assistant.io frontend channel from the server version."""
-        version = self.mass.version
-        if version == "0.0.0" or ".dev" in version:
-            return "nightly"
-        if "b" in version or "rc" in version:
-            return "beta"
-        return "stable"
+        return release_channel(self.mass.version)
 
     def _signal_dashboards_updated(self) -> None:
         """Signal the current list of registered dashboard endpoints to subscribers."""

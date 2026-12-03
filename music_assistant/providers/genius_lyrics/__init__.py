@@ -11,6 +11,7 @@ import re
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ProviderFeature
+from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemMetadata, Track
 
 from music_assistant.controllers.cache import use_cache
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 from lyricsgenius import Genius
+from requests.exceptions import RequestException
 
 from .helpers import clean_song_title, cleanup_lyrics
 
@@ -47,6 +49,16 @@ async def setup(
 
 class GeniusProvider(MetadataProvider):
     """Genius Lyrics provider for handling lyrics."""
+
+    # Genius documents no rate limit, so it gets the one lookup per second of the other
+    # keyless metadata services
+    # a lyrics lookup must not hang on retries: two attempts, then it gives up
+    throttler = ThrottlerManager(rate_limit=1, period=1, retry_attempts=2, initial_backoff=2)
+
+    @property
+    def rate_limited(self) -> bool:
+        """Whether Genius is currently holding requests back with a rate limit."""
+        return self.throttler.cooldown_remaining > 0
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
@@ -87,6 +99,7 @@ class GeniusProvider(MetadataProvider):
         return None
 
     @use_cache(86400 * 7)  # Cache for 7 days
+    @throttle_with_retries
     async def fetch_lyrics(self, artist: str, title: str) -> str | None:
         """Fetch lyrics for a given artist and title."""
 
@@ -105,9 +118,11 @@ class GeniusProvider(MetadataProvider):
             # clean song title to increase chance and accuracy of a result
             cleaned_title = clean_song_title(title)
             if cleaned_title != title:
-                self.logger.debug(f'Song title was cleaned: "{title}"  ->  "{cleaned_title}"')
+                self.logger.debug('Song title was cleaned: "%s"  ->  "%s"', title, cleaned_title)
 
-            self.logger.info(f"Searching lyrics for artist='{artist}' and title='{cleaned_title}'")
+            self.logger.info(
+                "Searching lyrics for artist='%s' and title='%s'", artist, cleaned_title
+            )
 
             # perform search
             song = self._search_song(artist, cleaned_title)
@@ -116,7 +131,7 @@ class GeniusProvider(MetadataProvider):
             if not song and " - " in cleaned_title:
                 # aggressively truncate title from the first hyphen
                 cleaned_title = cleaned_title.split(" - ", 1)[0]
-                self.logger.info(f"Second attempt, aggressively cleaned title='{cleaned_title}'")
+                self.logger.info("Second attempt, aggressively cleaned title='%s'", cleaned_title)
 
                 # perform search
                 song = self._search_song(artist, cleaned_title)

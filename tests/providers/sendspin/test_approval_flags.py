@@ -37,7 +37,8 @@ def _make_player(
     api: Any, *, cls: type[SendspinBasePlayer] = SendspinBasePlayer, dismissed: bool = False
 ) -> SendspinBasePlayer:
     player = cls.__new__(cls)
-    player._player_id = "client-1"
+    player._protocol_id = "client-1"
+    player._player = None
     player._provider = cast(
         "SendspinProvider",
         SimpleNamespace(
@@ -47,7 +48,7 @@ def _make_player(
     )
     player.api = cast("SendspinClient", api)
     player.mass = mock.MagicMock()
-    player.mass.config.get_raw_player_config_value = mock.Mock(return_value=dismissed)
+    player.mass.config.get_protocol_value = mock.Mock(return_value=dismissed)
     return player
 
 

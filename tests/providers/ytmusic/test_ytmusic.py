@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import ytmusicapi
@@ -23,6 +24,9 @@ from music_assistant.providers.ytmusic import (
 def provider() -> YoutubeMusicProvider:
     """Return a YoutubeMusicProvider instance with mocked dependencies."""
     mass = AsyncMock()
+    # force a cache miss so the cached raw fetches always run
+    mass.cache.get_with_freshness = AsyncMock(return_value=(None, False, False))
+    use_real_create_task(mass)
     mass.http_session = MagicMock()
     manifest = MagicMock()
     manifest.domain = "ytmusic"
@@ -30,6 +34,9 @@ def provider() -> YoutubeMusicProvider:
     config.get_value.return_value = "GLOBAL"
     prov = YoutubeMusicProvider(mass, manifest, config)
     prov._po_token_server_url = "http://localhost:4416"
+    prov._headers = {}
+    prov._yt_user = None
+    prov.language = "en"
     return prov
 
 

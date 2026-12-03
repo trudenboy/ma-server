@@ -63,7 +63,8 @@ def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> 
 def _make_player() -> MagicMock:
     """Build a mock AirPlay player with both discovery records present."""
     player = MagicMock()
-    player.player_id = "apaabbccddeeff"
+    player.protocol_id = "apaabbccddeeff"
+    player.player.player_id = "plplayera0001"
     player.display_name = "Player A"
     player.address = "192.168.1.50"
     player.protocol = StreamingProtocol.AIRPLAY2
@@ -76,7 +77,9 @@ def _make_player() -> MagicMock:
     player.device_info.model = "Test1,1"
     player.logger = logging.getLogger("test.airplay.player")
     player.config.get_value = MagicMock(side_effect=lambda _key, default=None: default)
-    player.state.active_group = None
+    player.settings = player.config
+    player.device_password = None
+    player.player.active_group = None
     player.streaming_mode = STREAMING_MODE_AUTO
     player.streaming_mode_options = [
         MagicMock(value=STREAMING_MODE_AUTO),
@@ -114,6 +117,9 @@ def _make_player() -> MagicMock:
     prov.mass.streams.publish_ip = "192.168.1.99"
     prov.mass.streams.get_source_ip = AsyncMock(return_value="192.168.1.5")
     prov.mass.streams.get_publish_ip = MagicMock(return_value=None)
+    prov.mass.runtime_path = "/ma-runtime"
+    prov.mass.timeline_clock = TimelineClock()
+    prov.get_protocol = lambda pid: prov.mass.players.get_protocol(pid)
     player.provider = prov
     return player
 
@@ -137,22 +143,24 @@ def _acking_write_cli_command(
     stream: AirPlayStream, at_unix_ms: int | None = None
 ) -> Callable[[str], Coroutine[Any, Any, bool]]:
     """
-    Build a ``_write_cli_command`` replacement that acks a START like the binary.
+    Build a ``_write_cli_command`` replacement that acks a START and a STOP like the binary.
 
-    :param stream: The stream whose START commands are answered.
+    :param stream: The stream whose START and STOP commands are answered.
     :param at_unix_ms: Scheduled audible instant to report back; defaults to the
         commanded instant, i.e. the binary found it feasible.
     """
 
     async def write_command(command: str) -> bool:
-        # A START nothing acks otherwise pays the real ack timeout in wall clock;
-        # feeding the ack here leaves start()'s wait already released.
+        # A START or STOP nothing acks otherwise pays the real ack timeout in wall
+        # clock; feeding the ack here leaves the wait for it already released.
         if "ACTION=START" in command:
             requested = int(command.split("START_UNIX_MS=")[1].split("\n", 1)[0])
             stream._handle_status_line(
                 f"[STATUS] started requested_unix_ms={requested} "
                 f"at_unix_ms={requested if at_unix_ms is None else at_unix_ms}"
             )
+        elif "ACTION=STOP" in command:
+            stream._handle_status_line("[STATUS] stopped")
         return True
 
     return write_command
@@ -298,6 +306,17 @@ async def test_cli_args_raop_override() -> None:
     assert "--hostname" not in args
     assert "--ptp-shared" not in args
     assert "--encrypt" in args
+
+
+@pytest.mark.asyncio
+async def test_cli_args_pass_the_device_password() -> None:
+    """The password the player connects with is handed to the binary."""
+    player = _make_player()
+    player.device_password = "s3cret"
+
+    args = await _build_args(player)
+
+    assert _arg_value(args, "--password") == "s3cret"
 
 
 @pytest.mark.asyncio
@@ -783,14 +802,59 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
     player = _make_player()
     stream = AirPlayStream(player)
     process = MagicMock()
-    output = "".join(f"[EVENT] remote command={command}\n" for command in AirPlayRemoteCommand)
+    commands = [c for c in AirPlayRemoteCommand if c is not AirPlayRemoteCommand.SKIP]
+    output = "".join(f"[EVENT] remote command={command}\n" for command in commands)
+    output += "[EVENT] remote command=skip interval_ms=30000\n"
     process.read = AsyncMock(side_effect=[output.encode(), b""])
     stream._cli_proc = process
 
     await stream._stdout_reader()
 
     assert player.provider.handle_remote_command.call_args_list == [
-        call(player, command) for command in AirPlayRemoteCommand
+        *(call(player, command) for command in commands),
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+    ]
+
+
+@pytest.mark.parametrize("interval_ms", [30000, -30000])
+def test_parse_remote_skip(interval_ms: int) -> None:
+    """A skip asked of the receiver is dispatched with its distance, negative for a skip back."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=skip interval_ms={interval_ms}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms
+    )
+
+
+@pytest.mark.parametrize("arguments", ["", " interval_ms=x", " interval_ms=0"])
+def test_parse_remote_skip_without_an_interval_is_ignored(
+    arguments: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A skip reported without a usable interval is ignored with a warning."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event(f"[EVENT] remote command=skip{arguments}")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert "Ignoring a remote skip without an interval" in caplog.text
+
+
+def test_a_repeated_remote_skip_is_dispatched_each_time() -> None:
+    """Two skips of the same length are two commands, however close together."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for _ in range(2):
+        stream._parse_remote_event("[EVENT] remote command=skip interval_ms=30000")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+        call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
     ]
 
 
@@ -800,6 +864,12 @@ def test_command_pipe_paths_are_unique_per_stream() -> None:
     first_stream = AirPlayStream(player)
     second_stream = AirPlayStream(player)
     assert first_stream.commands_pipe.path != second_stream.commands_pipe.path
+
+
+def test_command_pipe_lives_in_the_runtime_dir() -> None:
+    """The command pipe is created in the server's runtime dir."""
+    stream = AirPlayStream(_make_player())
+    assert Path(stream.commands_pipe.path).parent == Path("/ma-runtime")
 
 
 @pytest.mark.asyncio
@@ -1290,7 +1360,8 @@ async def test_cli_command_preserves_timestamp_when_delivery_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delivered_volume_command_arms_the_echo_grace() -> None:
+@pytest.mark.parametrize("command", ["VOLUME=40", "VOLUME_DB=-28.650000"])
+async def test_delivered_volume_command_arms_the_echo_grace(command: str) -> None:
     """
     A delivered volume command makes the player ignore the echo of it.
 
@@ -1302,7 +1373,7 @@ async def test_delivered_volume_command_arms_the_echo_grace() -> None:
     stream._cli_proc = _make_cli_proc()
 
     with patch.object(stream.commands_pipe, "write", new=AsyncMock(return_value=True)):
-        assert await stream.send_cli_command("VOLUME=40") is True
+        assert await stream.send_cli_command(command) is True
 
     player.suppress_volume_reports.assert_called_once_with()
 
@@ -2614,6 +2685,18 @@ def test_reanchor_status_prefers_line_sample_rate() -> None:
     assert stream.cumulative_shift_seconds == pytest.approx(1.0)
 
 
+def test_reanchor_status_is_reported_to_the_session() -> None:
+    """A shift reaches the stream session, which checks the group timeline after a stall."""
+    stream = AirPlayStream(_make_player())
+    stream.session = MagicMock()
+
+    stream._handle_status_line(
+        "[STATUS] REANCHOR shifted_frames=77534 total_shifted_frames=77534 sample_rate=44100"
+    )
+
+    stream.session.on_member_reanchored.assert_called_once_with()
+
+
 def test_reanchor_status_ignores_line_without_total() -> None:
     """A [STATUS] REANCHOR line missing the total leaves the shift unchanged."""
     stream = AirPlayStream(_make_player())
@@ -3304,8 +3387,8 @@ async def test_unexpected_death_of_synced_child_schedules_rejoin() -> None:
     # the leader's other members are captured as fallback candidates in case
     # leadership transfers while the re-join backoff runs
     leader = MagicMock()
-    leader.group_members = ["leader", player.player_id, "sibling"]
-    player.provider.mass.players.get_player.return_value = leader
+    leader.group_members = ["leader", player.protocol_id, "sibling"]
+    player.provider.mass.players.get_protocol.return_value = leader
 
     stream = await _run_unexpected_process_death(player)
 
@@ -3329,11 +3412,17 @@ async def test_unexpected_death_of_leader_schedules_rejoin_to_members() -> None:
     """A dying leader re-joins towards its surviving members (leadership transfers)."""
     player = _make_player()
     player.synced_to = None
-    player.group_members = [player.player_id, "child1", "child2"]
+    player.group_members = [player.protocol_id, "child1", "child2"]
 
-    await _run_unexpected_process_death(player)
+    stream = await _run_unexpected_process_death(player)
 
-    player.schedule_group_rejoin.assert_called_once_with(["child1", "child2"])
+    # the controller transfers the leadership of the player, so it gets the player id
+    stream._leave_group.assert_called_once_with(player.player, "plplayera0001")  # type: ignore[attr-defined]
+    player.provider.mass.players.cmd_ungroup.assert_not_called()
+    # it leads its members until the controller is done with it
+    player.schedule_group_rejoin.assert_called_once_with(
+        ["child1", "child2"], None, after=player.provider.mass.create_task.return_value
+    )
     # the controller sets the leader's final state (transfer or dissolve)
     player.set_state_from_stream.assert_not_called()
 
@@ -3388,6 +3477,8 @@ async def test_unexpected_death_of_solo_player_schedules_no_rejoin() -> None:
 
     stream = await _run_unexpected_process_death(player)
 
+    stream._leave_group.assert_not_called()  # type: ignore[attr-defined]
+    player.provider.mass.players.cmd_ungroup.assert_not_called()
     player.schedule_group_rejoin.assert_not_called()
     player.set_state_from_stream.assert_called_once_with(
         state=PlaybackState.IDLE, elapsed_time=0, stream=stream
@@ -3402,24 +3493,46 @@ async def test_unexpected_death_of_static_group_member_drops_member_only() -> No
     player.group_members = []
     # the player is a static member of an actively playing group player, for
     # which cmd_ungroup would release (stop) the WHOLE group
-    player.state.active_group = "syncgroup1"
+    player.player.active_group = "syncgroup1"
     group_player = MagicMock()
-    group_player.static_group_members = ["leader", player.player_id]
+    group_player.static_group_members = ["plplayera0001"]
     leader = MagicMock()
-    leader.group_members = ["leader", player.player_id]
-    player.provider.mass.players.get_player.side_effect = lambda player_id: {
-        "syncgroup1": group_player,
-        "leader": leader,
-    }.get(player_id)
+    leader.group_members = ["leader", player.protocol_id]
+    player.provider.mass.players.get_player.side_effect = {"syncgroup1": group_player}.get
+    player.provider.mass.players.get_protocol.side_effect = {"leader": leader}.get
 
-    await _run_unexpected_process_death(player)
+    stream = await _run_unexpected_process_death(player)
 
     players_controller = player.provider.mass.players
-    players_controller.cmd_set_members.assert_called_once_with(
-        "leader", player_ids_to_remove=[player.player_id]
-    )
+    stream._leave_group.assert_called_once_with(leader.player, "plplayera0001")  # type: ignore[attr-defined]
+    leader.set_members.assert_not_called()
+    players_controller.cmd_set_members.assert_not_called()
     players_controller.cmd_ungroup.assert_not_called()
-    player.schedule_group_rejoin.assert_called_once_with(["leader"])
+    player.schedule_group_rejoin.assert_called_once_with(["leader"], "syncgroup1")
+
+
+@pytest.mark.asyncio
+async def test_unexpected_death_of_superseded_stream_leaves_the_group_alone() -> None:
+    """
+    A superseded process dying does not ungroup the player or schedule a re-join.
+
+    Its death is the newer session taking the receiver over, so acting on it
+    would tear down the healthy session that replaced it.
+    """
+    player = _make_player()
+    player.synced_to = "leader"
+    player.group_members = []
+    player.stream = AirPlayStream(player)
+
+    stream = await _run_unexpected_process_death(player, still_owned=False)
+
+    players_controller = player.provider.mass.players
+    stream._leave_group.assert_not_called()  # type: ignore[attr-defined]
+    players_controller.cmd_ungroup.assert_not_called()
+    players_controller.cmd_set_members.assert_not_called()
+    player.schedule_group_rejoin.assert_not_called()
+    player.set_state_from_stream.assert_not_called()
+    assert stream._stopped is True
 
 
 @pytest.mark.asyncio
@@ -4462,6 +4575,24 @@ async def test_refused_connection_never_marks_the_password_invalid(code: str) ->
 
 
 @pytest.mark.asyncio
+async def test_pairing_refusal_asks_to_retry_without_marking_the_password() -> None:
+    """A device that turns a pairing attempt away for now says nothing about a password."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    stream._handle_status_line('[STATUS] error code=pairing_refused http=0 detail="backoff"')
+    stream._process_ended.set()
+
+    with (
+        patch.object(stream, "_cli_proc", MagicMock()),
+        pytest.raises(PlayerCommandFailed) as err,
+    ):
+        await stream.wait_for_connection()
+
+    assert err.value.translation_key == "pairing_refused"
+    player.set_password_invalid.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_generic_connect_failure_keeps_the_timeout_semantics() -> None:
     """A non-auth failure keeps raising the plain timeout its callers already handle."""
     stream = AirPlayStream(_make_player())
@@ -4564,13 +4695,11 @@ async def test_password_preflight_passes_with_password_or_credentials() -> None:
     player = _make_player()
     player.password_required = True
     player.get_setup_value = MagicMock(return_value=None)
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: "s3cret" if key == CONF_PASSWORD else default
-    )
+    player.device_password = "s3cret"
     AirPlayStream(player)._check_password_preflight()
 
     # credentials alone are enough: the binary's pair-verify leg may still succeed
-    player.config.get_value = MagicMock(side_effect=lambda _key, default=None: default)
+    player.device_password = None
     player.get_setup_value = MagicMock(
         side_effect=lambda key, default=None: (
             "ab" * 96 if key == CONF_AIRPLAY_CREDENTIALS else default

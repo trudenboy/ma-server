@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from aiosendspin.noise.pairing import PairingAttempt
     from aiosendspin.server import SendspinServer
     from aiosendspin.server.client import SendspinClient
-    from aiosendspin.server.connection import SendspinConnection
 
     from music_assistant.mass import MusicAssistant
 
@@ -136,27 +135,6 @@ def _timers(provider: SendspinProvider) -> dict[str, asyncio.TimerHandle]:
     return cast("_FakeMass", provider.mass).timers
 
 
-class _FakeConnection:
-    """Connection stand-in serving management requests, recording what the provider asked for."""
-
-    def __init__(self, calls: list[str]) -> None:
-        self._calls = calls
-        self.management_active = False
-        self.window_result = ManagementResult.OK
-        self.window_error: BaseException | None = None
-        self.window_calls = 0
-
-    async def open_pairing_window(self) -> ManagementResult:
-        self._calls.append("window")
-        self.window_calls += 1
-        if self.window_error is not None:
-            raise self.window_error
-        return self.window_result
-
-    def disable_management(self) -> None:
-        self.management_active = False
-
-
 class _FakeServerApi:
     """Scripts pairing outcomes and records end_pairing calls, mirroring the real wiring."""
 
@@ -172,7 +150,7 @@ class _FakeServerApi:
         rejected_rounds: int = 0,
     ) -> None:
         self.calls: list[str] = []
-        self.connection = _FakeConnection(self.calls)
+        self.connection = object()
         self._client = cast(
             "SendspinClient",
             SimpleNamespace(
@@ -201,16 +179,6 @@ class _FakeServerApi:
 
     def get_client(self, client_id: str) -> SendspinClient | None:
         return self._client
-
-    def enable_management(self, client_id: str) -> _FakeConnection:
-        if not self._connected:
-            # Mirrors aiosendspin, which resolves the connection before enabling management.
-            raise ValueError(f"client {client_id} is not connected")
-        if not self.management_capable:
-            msg = "management requires a paired (long-term Sendspin PSK) connection"
-            raise RuntimeError(msg)
-        self.connection.management_active = True
-        return self.connection
 
     async def initiate_pairing(self, client_id: str, attempt: PairingAttempt) -> None:
         self.calls.append("pair")
@@ -638,7 +606,7 @@ async def test_gesture_signal_tracks_the_window_wait(monkeypatch: pytest.MonkeyP
     api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
     provider, _refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
-    session = await provider.start_pin_pairing("c", static=True)
+    session = await provider.start_pin_pairing("c")
     await asyncio.sleep(0)
     assert session.awaiting_gesture
     assert not session.awaiting_first_message
@@ -671,7 +639,7 @@ async def test_disconnected_device_is_refused_before_management(
     )
     provider, _refreshed = _make_provider(api, monkeypatch)
     with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
+        await provider.start_pin_pairing("c")
     assert excinfo.value.alert_key == "pairing_error_not_connected"
     assert api.calls == []
 

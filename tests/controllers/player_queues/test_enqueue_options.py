@@ -35,6 +35,7 @@ def _controller() -> PlayerQueuesController:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
+    ctrl.mass.players.get_player.return_value.fake_paused = False
     return ctrl
 
 
@@ -85,13 +86,14 @@ def _podcast(item_id: str) -> Podcast:
     )
 
 
-def _radio(item_id: str, *, is_dynamic: bool = False) -> Radio:
-    """Build a Radio on the 'test' provider (an individual item, omitted from the wire `sources`)."""
+def _radio(item_id: str, *, is_dynamic: bool = False, is_endless: bool = True) -> Radio:
+    """Build a Radio on the 'test' provider (a live stream by default, omitted from `sources`)."""
     return Radio(
         item_id=item_id,
         provider="test",
         name=f"Radio {item_id}",
         is_dynamic=is_dynamic,
+        is_endless=is_endless,
         provider_mappings={
             ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")
         },
@@ -140,6 +142,38 @@ async def test_play_on_active_queue_inserts_after_current() -> None:
     # inserted right after the current/buffered index (2) and playback jumps there
     assert ctrl._queue_data["q1"].items[3] is new_items[0]
     play_index.assert_awaited_once_with("q1", 3)
+
+
+async def test_replace_next_on_active_queue_keeps_the_buffered_item() -> None:
+    """REPLACE_NEXT leaves the track the player already fetched in place and replaces the rest."""
+    ctrl = _controller()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+    ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
+    existing = _items("q1", ["e0", "e1", "e2", "e3", "e4"])
+    queue = PlayerQueue(
+        queue_id="q1",
+        active=True,
+        display_name="Q1",
+        available=True,
+        items=len(existing),
+        state=PlaybackState.PLAYING,
+        current_index=1,
+        index_in_buffer=2,
+    )
+    ctrl._queue_data = {"q1": PlayerQueueData(queue=queue, items=list(existing))}
+    new_items = _items("q1", ["n0", "n1"])
+
+    await ctrl._enqueue_with_option("q1", new_items, QueueOption.REPLACE_NEXT)
+
+    # the player plays e1 and has e2 fetched: both stay, the new items follow e2
+    assert [item.queue_item_id for item in ctrl._queue_data["q1"].items] == [
+        "e0",
+        "e1",
+        "e2",
+        "n0",
+        "n1",
+    ]
+    ctrl.play_index.assert_not_awaited()
 
 
 async def test_next_shuffle_pins_first_item_and_shuffles_rest() -> None:
@@ -259,6 +293,40 @@ async def test_next_on_idle_queue_with_content_keeps_current_index() -> None:
     assert queue.current_index == 1
     assert [item.queue_item_id for item in items] == ["e0", "e1", "n0", "e2"]
     ctrl.play_index.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("existing_ids", "expected_ids"),
+    [
+        (["e0", "e1", "e2", "e3"], ["e0", "e1", "n0", "e2", "e3"]),
+        (["e0", "e1", "e2"], ["e0", "e1", "e2", "n0"]),
+    ],
+    ids=["a track follows it", "it is the last track"],
+)
+async def test_next_takes_the_slot_of_a_replaceable_buffered_track_unless_it_is_the_last(
+    existing_ids: list[str], expected_ids: list[str]
+) -> None:
+    """The player can only replace the buffered track with a track that follows it."""
+    ctrl = _controller()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+    existing = _items("q1", existing_ids)
+    queue = PlayerQueue(
+        queue_id="q1",
+        active=True,
+        display_name="Q1",
+        available=True,
+        items=len(existing),
+        state=PlaybackState.PLAYING,
+        current_index=1,
+        index_in_buffer=2,
+    )
+    ctrl._queue_data = {
+        "q1": PlayerQueueData(queue=queue, items=list(existing), next_item_replaceable=True)
+    }
+
+    await ctrl._enqueue_with_option("q1", _items("q1", ["n0"]), QueueOption.NEXT)
+
+    assert [item.queue_item_id for item in ctrl._queue_data["q1"].items] == expected_ids
 
 
 def _dynamic_controller() -> PlayerQueuesController:
@@ -501,12 +569,26 @@ def test_store_sources_keeps_a_dynamic_station_on_wire() -> None:
     assert [mapping.uri for mapping in queue.sources] == [station.uri]
 
 
+def test_store_sources_keeps_a_finite_radio_on_wire() -> None:
+    """A finite show is a source too: its wire uri is how the AI Radio DJ recognizes it."""
+    ctrl = _controller()
+    ctrl._managed_pool = Mock()
+    queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
+    ctrl._queue_data = {"q1": PlayerQueueData(queue=queue)}
+    show = _radio("show", is_dynamic=False, is_endless=False)
+    live_stream = _radio("live")
+
+    ctrl.store_sources(queue, [show, live_stream])
+
+    assert [mapping.uri for mapping in queue.sources] == [show.uri]
+
+
 def _shuffled_queue(ctrl: PlayerQueuesController) -> PlayerQueue:
     """Set up an idle queue with shuffle on and a deterministic (reversing) shuffle."""
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=True)
     ctrl._smart_shuffle.arrange = AsyncMock(
-        side_effect=lambda _queue, items: list(items)[::-1],
+        side_effect=lambda _queue, items, **_kw: list(items)[::-1],
     )
     queue = PlayerQueue(
         queue_id="q1",
@@ -581,3 +663,35 @@ async def test_play_with_start_item_keeps_order_when_shuffle_is_off() -> None:
 
     assert [item.queue_item_id for item in ctrl._queue_data["q1"].items] == ["chosen", "b", "c"]
     play_index.assert_awaited_once_with("q1", 0)
+
+
+async def test_add_with_shuffle_reorders_only_mutable_tail_and_passes_anchor() -> None:
+    """ADD keeps the protected prefix fixed and only reshuffles the movable tail."""
+    ctrl = _controller()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+    ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
+    ctrl._smart_shuffle = Mock()
+    ctrl._smart_shuffle.is_enabled = Mock(return_value=True)
+    ctrl._smart_shuffle.arrange = AsyncMock(side_effect=lambda _queue, items, **_kw: list(items))
+    existing = _items("q1", ["history", "current", "buffered", "protected", "tail1", "tail2"])
+    queue = PlayerQueue(
+        queue_id="q1",
+        active=True,
+        display_name="Q1",
+        available=True,
+        items=len(existing),
+        state=PlaybackState.PLAYING,
+        current_index=1,
+        index_in_buffer=2,
+        shuffle_enabled=True,
+    )
+    ctrl._queue_data = {"q1": PlayerQueueData(queue=queue, items=list(existing))}
+    added = _items("q1", ["new"])
+
+    await ctrl._enqueue_with_option("q1", added, QueueOption.ADD)
+
+    call = ctrl._smart_shuffle.arrange.await_args
+    assert call is not None
+    assert call.kwargs["preceding_item"] is existing[3]
+    assert [item.queue_item_id for item in call.args[1]] == ["new", "tail1", "tail2"]
+    assert ctrl._queue_data["q1"].items[:4] == existing[:4]

@@ -7,10 +7,10 @@ the bridge launches the Sendspin Cast Receiver app on the Chromecast, which has
 a built-in JS Sendspin client that connects directly to the server via WebSocket.
 
 The bridge:
-1. Registers Chromecast players as external Sendspin clients (using MAC as client_id)
+1. Registers Chromecast protocols as external Sendspin clients (using MAC as client_id)
 2. The Sendspin provider creates a SendspinPlayer for this external client
-3. Protocol linking parents the SendspinPlayer next to the ChromecastPlayer via the
-   declared underlying player (derived-transport edge)
+3. That SendspinPlayer rides on the Chromecast protocol (its underlying protocol) and is
+   attached to the player of that protocol as one of its outputs
 4. When playback is requested, the Cast app is launched and connects to the server
 5. The server upgrades the client from bridge role to the JS client's player@v1 role
 """
@@ -54,6 +54,7 @@ from music_assistant.providers.sendspin.constants import (
 from music_assistant.providers.sendspin.helpers import (
     bridge_client_id_from_mac,
     bridge_client_id_from_uuid,
+    holds_bridge_client,
 )
 
 from .constants import (
@@ -76,10 +77,10 @@ if TYPE_CHECKING:
         SendspinEvent,
         SendspinServer,
     )
-    from music_assistant_models.event import MassEvent
     from pychromecast.generated.cast_channel_pb2 import CastMessage
 
     from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
     from .player import ChromecastPlayer
@@ -93,7 +94,11 @@ _CAST_LOG_LEVEL_MAP: dict[str, int] = {
     "debug": logging.DEBUG,
 }
 
+# Player state fields the bridge policy of its Cast protocol depends on: its device, its
+# other outputs (one of them may carry the Sendspin output of the player) and its
+# availability.
 _BRIDGE_POLICY_STATE_FIELDS = {
+    "available",
     "device_info.identifiers",
     "device_info.manufacturer",
     "device_info.model",
@@ -192,23 +197,6 @@ def get_bridge_client_id(cast_player: ChromecastPlayer) -> str | None:
     return None
 
 
-def _toggle_locally_administered_bit(mac_hex: str) -> str | None:
-    """
-    Toggle bit 1 (locally-administered bit) of the first octet of a hex MAC string.
-
-    :param mac_hex: Lowercase 12-char hex MAC without separators (e.g. "5478c9e60da0").
-    :return: The MAC with the LA bit toggled, or None if input is invalid.
-    """
-    if len(mac_hex) != 12:
-        return None
-    try:
-        first_octet = int(mac_hex[:2], 16)
-        toggled = first_octet ^ 0x02
-        return f"{toggled:02x}{mac_hex[2:]}"
-    except ValueError:
-        return None
-
-
 def is_sendspin_cast_blocked(manufacturer: str, model: str) -> bool:
     """
     Check if a device is blocked from the Sendspin Cast bridge.
@@ -280,7 +268,7 @@ class SendspinChromecastBridge:
         self.mass = provider.mass
         self.cast_player = cast_player
         self.sendspin_server = sendspin_server
-        self.logger = provider.logger.getChild(f"bridge.{cast_player.player_id}")
+        self.logger = provider.logger.getChild(f"bridge.{cast_player.protocol_id}")
 
         self._sendspin_client: SendspinClient | None = None
         self._bridge_client_id: str = bridge_client_id
@@ -414,8 +402,8 @@ class SendspinChromecastBridge:
                 self._bridge_client_id,
                 {IdentifierType.CAST_UUID: str(self.cast_player.cast_info.uuid)},
             )
-            sendspin_provider.register_bridge_underlying_player(
-                self._bridge_client_id, self.cast_player.player_id
+            sendspin_provider.register_bridge_underlying_protocol(
+                self._bridge_client_id, self.cast_player.protocol_id
             )
             sendspin_provider.register_bridge_static_delay_default(
                 self._bridge_client_id,
@@ -452,7 +440,7 @@ class SendspinChromecastBridge:
             on_cast_connected=self._on_cast_connected,
             on_cast_synced=self._on_cast_synced,
         )
-        self.cast_player.cc.register_handler(self._log_controller)
+        self.cast_player.register_client_handler(self._log_controller)
 
         self._cast_app_was_active = self.cast_player.cc.app_id == SENDSPIN_CAST_APP_ID
         self.cast_player.on_app_status_changed = self.on_cast_status_changed
@@ -473,7 +461,7 @@ class SendspinChromecastBridge:
         self._cast_app_ready = None
 
         if self._log_controller is not None:
-            self.cast_player.cc.unregister_handler(self._log_controller)
+            self.cast_player.unregister_client_handler(self._log_controller)
             self._log_controller = None
 
         if self._launch_task and not self._launch_task.done():
@@ -487,7 +475,8 @@ class SendspinChromecastBridge:
             self._event_unsub = None
 
         if self._sendspin_client:
-            await self.sendspin_server.remove_client(self._bridge_client_id)
+            if holds_bridge_client(self.mass, self._bridge_client_id, self.cast_player.protocol_id):
+                await self.sendspin_server.remove_client(self._bridge_client_id)
             self._sendspin_client = None
             self._bridge_role = None
 
@@ -626,11 +615,7 @@ class SendspinChromecastBridge:
         The Cast app's JS client will connect to the server with the same
         client_id, taking over the connection from the bridge.
         """
-        self.logger.debug(
-            "Sendspin stream start request for %s (reason=%s)",
-            self.cast_player.display_name,
-            request.connection_reason,
-        )
+        self.logger.debug("Sendspin stream start request for %s", self.cast_player.display_name)
         self.ensure_cast_app_ready()
         if self._cast_app_connected and self.is_cast_app_active:
             # the app reports connected just before the Sendspin server sees its
@@ -747,7 +732,7 @@ class SendspinChromecastBridge:
                 "Timed out launching Sendspin Cast App on %s",
                 self.cast_player.display_name,
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - library code, a failed launch is only logged
             self.logger.error(
                 "Failed to launch Sendspin Cast App on %s: %s",
                 self.cast_player.display_name,
@@ -780,7 +765,7 @@ class SendspinChromecastBridge:
             try:
                 await self._send_sendspin_config()
                 return
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - a failed attempt is retried
                 if attempt < max_attempts - 1:
                     self.logger.debug(
                         "Config send attempt %d/%d failed for %s: %s, retrying...",
@@ -838,6 +823,8 @@ class SendspinChromecastBridge:
 
 class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge]):
     """Manages Sendspin bridges for all Chromecast players."""
+
+    experimental_note = SENDSPIN_CAST_EXPERIMENTAL_NOTE
 
     def __init__(self, provider: ChromecastProvider) -> None:
         """
@@ -899,26 +886,28 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
 
     async def remove_bridge(self, player_id: str, permanent: bool = False) -> None:
         """
-        Remove the Sendspin bridge (or claimed client) for a Chromecast player.
+        Remove the Sendspin bridge (or claimed client) of a Chromecast protocol.
 
-        :param player_id: The player ID to remove the bridge for.
-        :param permanent: Also remove the bridge client player and its config.
+        :param protocol_id: The id of the Chromecast protocol.
+        :param permanent: Also remove the Sendspin output of its player with its config,
+            when it rides on this protocol.
         """
-        claimed_client_id = self._claimed_clients.pop(player_id, None)
+        claimed_client_id = self._claimed_clients.pop(protocol_id, None)
         if claimed_client_id:
             if unsub := self._rebridge_unsubs.pop(claimed_client_id, None):
                 with suppress(Exception):
                     unsub()
-            if sendspin_server := self.sendspin_server:
+            if (sendspin_server := self.sendspin_server) and holds_bridge_client(
+                self.mass, claimed_client_id, protocol_id
+            ):
                 with suppress(Exception):
                     await sendspin_server.remove_client(claimed_client_id)
             if permanent:
-                if self.mass.players.get_player(claimed_client_id):
-                    await self.mass.players.unregister(claimed_client_id, permanent=True)
-                else:
-                    self.mass.players.delete_player_config(claimed_client_id)
-            self.logger.debug("Claimed Sendspin client removed for Chromecast player %s", player_id)
-        await super().remove_bridge(player_id, permanent=permanent)
+                await self._remove_client_protocol(protocol_id, claimed_client_id)
+            self.logger.debug(
+                "Claimed Sendspin client removed for Chromecast protocol %s", protocol_id
+            )
+        await super().remove_bridge(protocol_id, permanent=permanent)
 
     async def close(self) -> None:
         """Stop all bridges and unsubscribe event listeners."""
@@ -942,16 +931,57 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
                 return bridge
         return None
 
-    def _bridge_client_id(self, player: Player) -> str | None:
-        """Return the Sendspin client_id used to bridge a Chromecast player."""
-        return get_bridge_client_id(cast("ChromecastPlayer", player))
+    def qualifies(self, protocol: PlayerProtocol) -> bool:
+        """
+        Return whether a Chromecast protocol qualifies for a Sendspin bridge.
 
-    def _create_bridge(self, player: Player) -> SendspinChromecastBridge:
-        """Create a bridge instance for a Chromecast player."""
-        cast_player = cast("ChromecastPlayer", player)
-        bridge_client_id = get_bridge_client_id(cast_player)
+        :param protocol: The Chromecast protocol to evaluate.
+        """
+        cast_player = cast("ChromecastPlayer", protocol)
+        # Audio groups (non-stereo-pair) have their own playback mechanism
+        if cast_player.cast_info.is_audio_group and not cast_player.cast_info.is_multichannel_group:
+            return False
+
+        if not get_bridge_client_id(cast_player):
+            return False
+
+        if self.mass.config.get_protocol_value(cast_player.protocol_id, CONF_SENDSPIN_UNSUPPORTED):
+            # the receiver told us it cannot run the Sendspin client, so do not offer it
+            if self._skip_log_state.get(cast_player.protocol_id) != ("unsupported",):
+                self.logger.info(
+                    "Skipping Sendspin Cast bridge for %s — device reported it cannot run "
+                    "Sendspin (AudioContext not available); remove the player to retry",
+                    cast_player.display_name,
+                )
+                self._skip_log_state[cast_player.protocol_id] = ("unsupported",)
+            return False
+
+        manufacturer = cast_player.device_info.manufacturer or ""
+        model = cast_player.device_info.model or ""
+        if is_sendspin_cast_blocked(manufacturer, model):
+            blocklist_state = (manufacturer, model)
+            if self._skip_log_state.get(cast_player.protocol_id) != blocklist_state:
+                self.logger.debug(
+                    "Skipping Sendspin Cast bridge for %s (%s / %s) — device is blocklisted",
+                    cast_player.display_name,
+                    manufacturer,
+                    model,
+                )
+                self._skip_log_state[cast_player.protocol_id] = blocklist_state
+            return False
+        self._skip_log_state.pop(cast_player.protocol_id, None)
+        return True
+
+    def _own_client_id(self, protocol: PlayerProtocol) -> str | None:
+        """Return the Sendspin client_id a bridge gives the device of a Chromecast protocol."""
+        return get_bridge_client_id(cast("ChromecastPlayer", protocol))
+
+    def _create_bridge(self, protocol: PlayerProtocol) -> SendspinChromecastBridge:
+        """Create a bridge instance for a Chromecast protocol."""
+        cast_player = cast("ChromecastPlayer", protocol)
+        bridge_client_id = self.bridge_client_id(protocol)
         sendspin_server = self.sendspin_server
-        # both guaranteed by _should_have_bridge/_lifecycle_allows_bridge
+        # both guaranteed by qualifies/_lifecycle_allows_bridge
         assert bridge_client_id is not None
         assert sendspin_server is not None
         return SendspinChromecastBridge(
@@ -961,9 +991,9 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             bridge_client_id,
         )
 
-    def _has_bridge(self, player_id: str) -> bool:
-        """Return whether a bridge or claimed client is in place for the player."""
-        return player_id in self._bridges or player_id in self._claimed_clients
+    def _has_bridge(self, protocol_id: str) -> bool:
+        """Return whether a bridge or claimed client is in place for the protocol."""
+        return protocol_id in self._bridges or protocol_id in self._claimed_clients
 
     def _should_have_bridge(self, player: Player) -> bool:
         """
@@ -1028,11 +1058,11 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
         Happens on MA restart when the JS Cast receiver reconnects to the
         Sendspin server before Chromecast discovery fires.
 
-        :param player: The Chromecast player being bridged.
+        :param protocol: The Chromecast protocol being bridged.
         :return: True when an existing client was claimed (skips bridge setup).
         """
-        cast_player = cast("ChromecastPlayer", player)
-        bridge_client_id = get_bridge_client_id(cast_player)
+        cast_player = cast("ChromecastPlayer", protocol)
+        bridge_client_id = self.bridge_client_id(protocol)
         sendspin_server = self.sendspin_server
         sendspin_provider = self.sendspin_provider
         if bridge_client_id is None or sendspin_server is None or sendspin_provider is None:
@@ -1056,7 +1086,7 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             bridge_client_id,
             identifiers,
             bridge_hello,
-            underlying_player_id=cast_player.player_id,
+            underlying_protocol_id=cast_player.protocol_id,
         ):
             # SendspinPlayer registration still in flight
             # (`_handle_client_added` waits up to 5 s for hello).
@@ -1265,56 +1295,41 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             if unsub is not None:
                 with suppress(Exception):
                     unsub()
-            self._claimed_clients.pop(cast_player.player_id, None)
-            if self.mass.players.get_player(cast_player.player_id) is not cast_player:
+            self._claimed_clients.pop(cast_player.protocol_id, None)
+            if self.provider.get_protocol(cast_player.protocol_id) is not cast_player:
                 return
-            if cast_player.player_id in self._bridges:
+            if cast_player.protocol_id in self._bridges:
                 return
-            self.mass.create_task(self.setup_bridge(cast_player))
+            self.mass.create_task(self.evaluate_bridge(cast_player))
 
         self._rebridge_unsubs[client_id] = server_api.add_event_listener(_listener)
 
     def _on_player_state_updated(
         self, updated_player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
-        """Re-evaluate bridge state after a relevant player state change."""
+        """Re-evaluate the bridges of a player's Cast protocols after a relevant state change."""
         if not changed_values.keys() & _BRIDGE_POLICY_STATE_FIELDS:
             return
-        match_ids = {updated_player.player_id}
-        if updated_player.protocol_parent_id:
-            match_ids.add(updated_player.protocol_parent_id)
-        self._schedule_bridge_evaluations(match_ids)
+        for protocol in list(updated_player.attached_protocols.values()):
+            if protocol.provider is not self.provider:
+                continue
+            protocol_id = protocol.protocol_id
+            self._pending_bridge_evaluations.add(protocol_id)
+            self.mass.create_task(
+                self._process_pending_bridge_evaluations(protocol_id),
+                task_id=f"evaluate_chromecast_sendspin_bridge_{protocol_id}",
+            )
 
-    def _on_player_unregistered(self, event: MassEvent) -> None:
-        """Re-evaluate Cast bridges after a possible parent is unregistered."""
-        if not event.object_id or self.mass.players.get_player(event.object_id):
-            return
-        self._schedule_bridge_evaluations({event.object_id})
-
-    def _schedule_bridge_evaluations(self, match_ids: set[str]) -> None:
-        """Schedule reconciliation for Cast bridges matching a player ID."""
-        for player in self.provider.players:
-            cast_player = cast("ChromecastPlayer", player)
-            if cast_player.player_id in match_ids or (
-                cast_player.protocol_parent_id and cast_player.protocol_parent_id in match_ids
-            ):
-                self._pending_bridge_evaluations.add(cast_player.player_id)
-                self.mass.create_task(
-                    self._process_pending_bridge_evaluations,
-                    cast_player.player_id,
-                    task_id=f"evaluate_chromecast_sendspin_bridge_{cast_player.player_id}",
-                )
-
-    async def _process_pending_bridge_evaluations(self, player_id: str) -> None:
+    async def _process_pending_bridge_evaluations(self, protocol_id: str) -> None:
         """
-        Reconcile all bridge policy updates queued for a Chromecast player.
+        Reconcile all bridge policy updates queued for a Chromecast protocol.
 
-        :param player_id: The Chromecast player ID to reconcile.
+        :param protocol_id: The id of the Chromecast protocol to reconcile.
         """
-        while player_id in self._pending_bridge_evaluations:
-            self._pending_bridge_evaluations.discard(player_id)
-            player = self.mass.players.get_player(player_id)
-            if player is None or player.provider is not self.provider:
+        while protocol_id in self._pending_bridge_evaluations:
+            self._pending_bridge_evaluations.discard(protocol_id)
+            protocol = self.provider.get_protocol(protocol_id)
+            if protocol is None or protocol.provider is not self.provider:
                 return
             await self.evaluate_bridge(player)
 

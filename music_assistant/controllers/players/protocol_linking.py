@@ -1,102 +1,78 @@
 """
 Protocol Linking Mixin for the Player Controller.
 
-Handles all logic for linking protocol players (AirPlay, Chromecast, DLNA) to
-native players or wrapping them in Universal Players.
+Handles which player a protocol that attaches belongs to: the attach rules and the
+roles of its protocols, the identity of its device, a protocol held until that is known,
+the player created for a new device and the stored records of the protocols.
 
 This module provides the ProtocolLinkingMixin class which is inherited by
-PlayerController to add protocol linking capabilities.
+PlayerController to add these capabilities.
 """
 
 from __future__ import annotations
 
-import asyncio
-import logging
-from contextlib import suppress
+import re
+import secrets
+import time
 from copy import deepcopy
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import (
-    EventType,
     IdentifierType,
-    PlaybackState,
-    PlayerFeature,
     PlayerType,
-    ProviderType,
+    ProtocolRole,
 )
-from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
+    CONF_CREATED_AT,
+    CONF_DEVICE_IDENTIFIERS,
     CONF_GROUP_MEMBERS,
-    CONF_LINKED_PROTOCOL_IDS,
-    CONF_PLAYER_DSP,
-    CONF_PLAYER_QUEUES,
+    CONF_MUTE_CONTROL,
+    CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
-    CONF_PROTOCOL_KEY_SPLITTER,
-    CONF_PROTOCOL_PARENT_ID,
+    CONF_PROTOCOL_IDENTIFIERS,
     CONF_REPORTED_MAC,
+    CONF_SESSION_ONLY,
     CONF_UNDERLYING_PLAYER_ID,
-    PROTOCOL_PRIORITY,
-    VERBOSE_LOG_LEVEL,
+    CONF_VOLUME_CONTROL,
+    NATIVE_PRIORITY,
 )
-from music_assistant.helpers.util import (
-    is_locally_administered_mac,
-    is_valid_mac_address,
-    normalize_mac_for_matching,
+from music_assistant.controllers.config.constants import GROUP_MEMBER_KEYS
+from music_assistant.controllers.players.matching import (
+    DeviceIdentity,
+    has_hardware_mac,
+    matches_device,
+    vetoes_device,
 )
-from music_assistant.models.player import LinkedOutputProtocol, Player
-from music_assistant.providers.sync_group.constants import CONF_ALLOWED_MEMBERS
-from music_assistant.providers.universal_player import UniversalPlayer, UniversalPlayerProvider
-from music_assistant.providers.universal_player.constants import (
-    CONF_CREATED_AT,
-    CONF_DEVICE_IDENTIFIERS,
-    CONF_DEVICE_INFO,
-)
+from music_assistant.helpers.util import is_valid_mac_address
+from music_assistant.models.player import OWN_PROTOCOL_ROLES, Player, get_device_name
+
+from .base import _PlayerControllerBase
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
-    from typing import Any
+    from music_assistant.models.player_protocol import PlayerProtocol
 
-    from music_assistant_models.player import OutputProtocol
+# How long an audio protocol that matches no player waits for the identifiers that tell
+# which device it belongs to (an address that is not resolved yet), before it becomes a
+# player of its own.
+IDENTITY_COLLECT_WINDOW = 15.0
 
-    from music_assistant import MusicAssistant
+# The prefix of the id of a player that is created for a new device.
+PLAYER_ID_PREFIX = "pl"
 
-# Config value keys that are bookkeeping of the universal player wrapper itself
-# (protocol links, device-identity caches and its creation moment) and must never
-# be carried over when a native player replaces a universal player, or when one
-# universal player absorbs another.
-UNIVERSAL_PLAYER_INTERNAL_CONF_KEYS = (
-    CONF_LINKED_PROTOCOL_IDS,
-    CONF_PROTOCOL_PARENT_ID,
-    CONF_UNDERLYING_PLAYER_ID,
-    CONF_DEVICE_IDENTIFIERS,
-    CONF_DEVICE_INFO,
-    CONF_CACHED_ARP_MAC,
-    CONF_REPORTED_MAC,
-    CONF_CREATED_AT,
-)
+# The format of a minted player id.
+MINTED_PLAYER_ID = re.compile(rf"{PLAYER_ID_PREFIX}[0-9a-f]{{12}}")
 
 
-class ProtocolLinkingMixin:
+class ProtocolLinkingMixin(_PlayerControllerBase):
     """
-    Mixin class providing protocol linking functionality for PlayerController.
+    Mixin class providing the handling of protocols for PlayerController.
 
     Handles the complex logic of:
-    - Matching protocol players to native players via device identifiers
-    - Creating Universal Players for devices without native support
-    - Managing protocol links and their lifecycle
-    - Selecting the best output protocol for playback
-
-    This mixin expects to be mixed with a class that provides:
-    - mass: MusicAssistant instance
-    - _players: dict of registered players
-    - _pending_protocol_evaluations: dict of pending protocol evaluations
-    - logger: logging.Logger instance
-    - all(): method to get all players
-    - get(): method to get a player by ID
-    - unregister(): method to unregister a player
+    - Finding the player a protocol belongs to via its device identifiers
+    - Creating a player for a device that is new
     """
 
     # Type hints for attributes provided by the class this mixin is used with
@@ -127,11 +103,12 @@ class ProtocolLinkingMixin:
 
     def _is_protocol_player(self, player: Player) -> bool:
         """
-        Check if a player is a generic protocol player without native support.
+        Return the id of the player a protocol belongs to, None when it matches none.
 
-        Protocol players have PlayerType.PROTOCOL set by their provider, indicating
-        they are generic streaming endpoints (e.g., AirPlay receiver, Chromecast device)
-        without vendor-specific native support in Music Assistant.
+        That is the player it was attached to before, else the player whose device
+        identifiers it shares.
+
+        :param protocol: The protocol that attaches.
         """
         return player.state.type == PlayerType.PROTOCOL
 
@@ -514,166 +491,47 @@ class ProtocolLinkingMixin:
                 await self._add_protocol_to_existing_universal(
                     existing_universal, protocol_player, protocol_domain
                 )
-                if protocol_player.protocol_parent_id is not None:
-                    return
-                # Link refused (domain duplicate) - fall through to create separate UP
-
-            # Refuse to create a universal player wrapper when the cached parent
-            # config exists but is disabled. The user explicitly turned the
-            # parent device off; surfacing its protocols as a separate player
-            # would defeat that intent.
-            cached_parent_id = self._get_cached_protocol_parent_id(player_id)
-            if cached_parent_id:
-                parent_raw = self.mass.config.get(f"{CONF_PLAYERS}/{cached_parent_id}")
-                if parent_raw and not parent_raw.get("enabled", True):
-                    self.logger.debug(
-                        "Skipping universal player creation for %s: cached parent %s is disabled",
-                        player_id,
-                        cached_parent_id,
-                    )
-                    return
-
-            # Find all protocol players that match this device's identifiers
-            matching_protocols = self._find_matching_protocol_players(protocol_player)
-
-            # Create or update UniversalPlayer for all protocol players
-            await self._create_or_update_universal_player(matching_protocols)
-
-    def _find_matching_protocol_players(self, protocol_player: Player) -> list[Player]:
-        """
-        Find all protocol players that match the same device as the given player.
-
-        Searches through all registered protocol players to find ones that share
-        identifiers (MAC, IP, UUID) with the given player, indicating they represent
-        the same physical device.
-        """
-        matching = [protocol_player]
-        protocol_domain = protocol_player.provider.domain
-
-        for other_player in self.all_players(return_protocol_players=True):
-            if other_player.player_id == protocol_player.player_id:
+                self.mass.config.set_protocol_value(protocol_id, "player_id", None)
+                if player := self._players.get(player_id):
+                    player.remove_protocol(protocol_id, forget=True)
+        if protocol.role == ProtocolRole.VIRTUAL:
+            # a group is no device that another protocol could stand for
+            return None
+        if protocol.session_only:
+            # what only exists while it is connected stands for no device
+            return None
+        candidates = sorted(
+            self._get_candidate_player_ids(),
+            # a player holding a protocol of its provider that is away is where the device
+            # came back to under another id
+            key=lambda player_id: self._get_replaced_protocol_id(protocol, player_id) is None,
+        )
+        for player_id in candidates:
+            if not self._can_attach_to(protocol, identity, player_id):
                 continue
-            if other_player.state.type != PlayerType.PROTOCOL:
+            if not matches_device(identity, self._identity_parts(player_id)):
                 continue
-            if other_player.protocol_parent_id:
-                continue
-            if other_player.underlying_player_id:
-                # Derived protocol players follow their underlying player
-                # once it is linked; they never seed a universal player.
-                continue
-            # Skip players from the same protocol domain
-            # Multiple instances of the same protocol on one host are separate players
-            if other_player.provider.domain == protocol_domain:
-                continue
-            if self._identifiers_match(protocol_player, other_player):
-                matching.append(other_player)
-
-        return matching
-
-    def _find_matching_universal_player(self, protocol_player: Player) -> Player | None:
-        """Find an existing universal player that matches this protocol player."""
-        for player in self._players.values():
-            if not isinstance(player, UniversalPlayer):
-                continue
-            if self._identifiers_match(protocol_player, player, ""):
-                return player
+            if replaced_id := self._get_replaced_protocol_id(protocol, player_id):
+                self._take_over_protocol_record(replaced_id, protocol_id, player_id)
+            return player_id
         return None
 
-    async def _add_protocol_to_existing_universal(
-        self, universal_player: Player, protocol_player: Player, protocol_domain: str
-    ) -> None:
-        """Add a protocol player to an existing universal player."""
-        # Refuse if the universal player already has a registered player from this domain.
-        # This prevents a second instance (e.g., two snapcast players on the same host)
-        # from replacing the first. The caller falls through to create a separate UP.
-        for link in universal_player.linked_output_protocols:
-            if link.protocol_domain == protocol_domain and self.get_player(link.output_protocol_id):
-                return
-
-        self._add_protocol_link(universal_player, protocol_player, protocol_domain)
-
-        # Check if linking actually succeeded (may be refused for duplicate domain)
-        if not protocol_player.protocol_parent_id:
-            return
-
-        if isinstance(universal_player, UniversalPlayer):
-            universal_player.add_protocol_player(protocol_player.player_id)
-            for conn_type, value in protocol_player.device_info.identifiers.items():
-                universal_player.device_info.add_identifier(conn_type, value)
-            # Update model/manufacturer if universal player has generic values
-            self._update_universal_device_info(universal_player, protocol_player)
-
-            # Persist all player data (protocol IDs, identifiers, device info) to config
-            for provider in self.mass.get_providers(ProviderType.PLAYER):
-                if provider.domain == "universal_player":
-                    await cast("UniversalPlayerProvider", provider)._save_player_data(
-                        universal_player.player_id, universal_player
-                    )
-                    break
-
-            # Check if this universal player should now be merged with another
-            self._check_merge_universal_players(universal_player)
-
-        protocol_player.refresh_state()
-        universal_player.refresh_state()
-
-    def _update_universal_device_info(
-        self, universal_player: UniversalPlayer, protocol_player: Player
-    ) -> None:
+    def _resolve_derived_player_id(self, protocol: PlayerProtocol) -> str | None:
         """
-        Update universal player's device info from protocol player if needed.
+        Return the id of the player of the protocol a derived protocol rides on.
 
-        A universal player carries generic placeholder device info
-        (model="Universal Player", manufacturer="Music Assistant") when no real
-        values are known for it (yet). This method updates those values from a
-        protocol player that has real device info.
+        None while that protocol is not attached to a player, when its player already
+        has a protocol of the domain of the derived one (attached, or away and not
+        switched off by the user), or when it is being removed.
+
+        :param protocol: The derived protocol.
         """
-        # Check if universal player has generic placeholder device info
-        device_info = universal_player.device_info
-        protocol_info = protocol_player.device_info
-
-        # Update model if universal player has generic value
-        if device_info.model in (None, "Universal Player") and protocol_info.model:
-            device_info.model = protocol_info.model
-
-        # Update manufacturer if universal player has generic value
-        if device_info.manufacturer in (None, "Music Assistant") and protocol_info.manufacturer:
-            device_info.manufacturer = protocol_info.manufacturer
-
-    def _save_universal_player_data(self, universal_player: UniversalPlayer) -> None:
-        """
-        Save universal player data to config via background task.
-
-        This is a helper to persist player data from synchronous code.
-        """
-
-        async def _do_save() -> None:
-            for provider in self.mass.get_providers(ProviderType.PLAYER):
-                if provider.domain == "universal_player":
-                    await cast("UniversalPlayerProvider", provider)._save_player_data(
-                        universal_player.player_id, universal_player
-                    )
-                    break
-
-        self.mass.create_task(_do_save())
-
-    def _get_known_protocol_ids(self, parent: Player) -> list[str]:
-        """
-        Get all protocol IDs tracked for a parent player.
-
-        Includes both active links and cached/inactive protocol IDs so callers can
-        safely migrate or clean up the full parent/protocol relationship.
-        """
-        result: list[str] = []
-        seen: set[str] = set()
-
-        for linked in parent.linked_output_protocols:
-            if linked.output_protocol_id not in seen:
-                result.append(linked.output_protocol_id)
-                seen.add(linked.output_protocol_id)
-
-        if parent.provider.domain == "universal_player" and isinstance(parent, UniversalPlayer):
-            cached_ids = parent._protocol_player_ids
+        underlying_id = protocol.underlying_protocol_id or ""
+        underlying = self._protocols.get(underlying_id)
+        if underlying is not None and underlying.player is not None:
+            player_id: str | None = underlying.player.player_id
+        elif stored := self.mass.config.get_protocol_record(underlying_id):
+            player_id = stored.get("player_id")
         else:
             cached_ids = self._get_cached_protocol_ids(parent.player_id)
 
@@ -1239,144 +1097,620 @@ class ProtocolLinkingMixin:
         target_name = target_raw.get("name")
         target_has_custom_name = bool(target_name) and target_name != target_raw.get("default_name")
         if (
-            custom_name
-            and custom_name != source_raw.get("default_name")
-            and not target_has_custom_name
+            not player_id
+            or player_id in self._removing
+            # a protocol of the domain that is away returns to its place
+            or self._has_other_protocol_of_domain(protocol, player_id, include_away=True)
         ):
-            self.mass.config.set(f"{target_key}/name", custom_name)
-            player_config_changed = True
+            return None
+        return player_id
 
-        source_values = source_raw.get("values")
-        source_values = source_values if isinstance(source_values, dict) else {}
-        target_values = target_raw.get("values")
-        target_values = target_values if isinstance(target_values, dict) else {}
-        for key, value in source_values.items():
-            if key in UNIVERSAL_PLAYER_INTERNAL_CONF_KEYS:
+    def _get_candidate_player_ids(self) -> list[str]:
+        """Return the ids of the players a protocol can be matched to: live ones first."""
+        stored_ids = [
+            player_id
+            for player_id, stored in self.mass.config.get(CONF_PLAYERS, {}).items()
+            if isinstance(stored, dict) and player_id not in self._players
+        ]
+        return [*self._players, *stored_ids]
+
+    def _can_attach_to(
+        self,
+        protocol: PlayerProtocol,
+        identity: DeviceIdentity,
+        player_id: str,
+        attached_only: bool = False,
+    ) -> bool:
+        """
+        Return whether the attach rules allow a protocol on a player.
+
+        A player has at most one protocol per domain, and two protocols that stand for the
+        device itself only when one ranks above the other (see _attach_role); no identifier
+        of its device may rule the protocol out. A player that only exists while its device
+        is connected takes only such a protocol, and such a protocol only such a player.
+        Nothing attaches to a player that is being removed.
+
+        :param protocol: The protocol that attaches.
+        :param identity: What the protocol reports about its device.
+        :param player_id: Id of the player.
+        :param attached_only: Only the protocols that are attached to the player count,
+            for a protocol that was attached to the player before.
+        """
+        if player_id in self._removing:
+            return False
+        player = self._players.get(player_id)
+        stored = self.mass.config.get(f"{CONF_PLAYERS}/{player_id}")
+        if player is None and not isinstance(stored, dict):
+            return False
+        if self._is_session_only_player(player_id) != protocol.session_only:
+            return False
+        player_type = player.reported_type if player else (stored or {}).get("player_type")
+        is_own = protocol.role in OWN_PROTOCOL_ROLES
+        if player_type == PlayerType.GROUP and not (is_own and attached_only):
+            # only its own protocol belongs to a group player
+            return False
+        protocol_id = protocol.protocol_id
+        if self._has_other_protocol_of_domain(protocol, player_id):
+            return False
+        for other_id in self._get_protocol_ids(player_id):
+            if other_id == protocol_id:
                 continue
-            if CONF_PROTOCOL_KEY_SPLITTER in key:
-                # stale virtual mirror of a protocol player's own config
+            other = self._protocols.get(other_id)
+            other_record = self.mass.config.get_protocol_record(other_id) or {}
+            other_provider = other.provider_id if other else str(other_record.get("provider"))
+            other_role = player.get_role(other_id) if player and other else other_record.get("role")
+            if other is None and attached_only:
                 continue
-            if key in target_values:
-                continue
-            self.mass.config.set(f"{target_key}/values/{key}", deepcopy(value))
-            player_config_changed = True
-
-        # DSP settings follow wholesale, unless the native player has its own
-        dsp_changed = False
-        source_dsp = self.mass.config.get(f"{CONF_PLAYER_DSP}/{universal_id}")
-        if source_dsp and not self.mass.config.get(f"{CONF_PLAYER_DSP}/{native_id}"):
-            self.mass.config.set(f"{CONF_PLAYER_DSP}/{native_id}", deepcopy(source_dsp))
-            dsp_changed = True
-
-        queue_changed = self._migrate_universal_queue_config(universal_id, native_id)
-
-        if not (player_config_changed or dsp_changed or queue_changed):
-            return
-        self.logger.info(
-            "Carried over configuration of universal player %s to %s", universal_id, native_id
+            # a protocol that is away makes room for the one its provider now offers
+            # for the same device (see _get_replaced_protocol_id)
+            replaceable = other is None and other_provider == protocol.provider_id
+            if (
+                is_own
+                and other_role in OWN_PROTOCOL_ROLES
+                and not replaceable
+                and _native_rank(other_provider) == _native_rank(protocol.provider_id)
+            ):
+                return False
+        return not vetoes_device(
+            identity, self._identity_parts(player_id, protocol_id, attached_only=attached_only)
         )
-        if player_config_changed:
-            # the native player's in-place config was loaded before the carry-over,
-            # so reload it to make the migrated values (e.g. custom name) effective
-            self.mass.create_task(self._reapply_player_config(native_id))
 
-    def _migrate_universal_queue_config(self, universal_id: str, native_id: str) -> bool:
+    def _attach_role(self, protocol: PlayerProtocol, player_id: str) -> ProtocolRole:
         """
-        Move the per-queue settings of a replaced universal player to its replacement.
+        Return the role a protocol is attached to a player in.
 
-        Queue ids equal player ids, so the source entry is removed once it is carried over.
+        That is the role it reports, unless it stands for the device itself while another
+        protocol of the player that does so ranks above it (NATIVE_PRIORITY), attached or
+        away, and the user has that one switched on: then it is a control protocol of the
+        player.
 
-        :param universal_id: Player id of the obsolete universal player.
-        :param native_id: Player id of the native player that replaces it.
-        :return: True if any queue setting was carried over.
+        :param protocol: The protocol.
+        :param player_id: Id of the player it is attached to.
         """
-        queue_changed = False
-        source_queue_raw = self.mass.config.get(f"{CONF_PLAYER_QUEUES}/{universal_id}")
-        source_queue_raw = source_queue_raw if isinstance(source_queue_raw, dict) else None
-        if source_queue_values := (source_queue_raw or {}).get("values"):
-            target_queue_key = f"{CONF_PLAYER_QUEUES}/{native_id}"
-            target_queue_raw = self.mass.config.get(target_queue_key)
-            target_queue_raw = (
-                deepcopy(target_queue_raw) if isinstance(target_queue_raw, dict) else {}
-            )
-            target_queue_values = target_queue_raw.setdefault("values", {})
-            for key, value in source_queue_values.items():
-                if key in target_queue_values:
+        if protocol.role not in OWN_PROTOCOL_ROLES:
+            return protocol.role
+        rank = _native_rank(protocol.provider_id)
+        for other_id in self._get_protocol_ids(player_id) - {protocol.protocol_id}:
+            if other := self._protocols.get(other_id):
+                stands_for_device = other.role in OWN_PROTOCOL_ROLES
+                other_provider = other.provider_id
+            else:
+                record = self.mass.config.get_protocol_record(other_id) or {}
+                stands_for_device = record.get("role") in OWN_PROTOCOL_ROLES
+                other_provider = str(record.get("provider"))
+            if (
+                stands_for_device
+                and _native_rank(other_provider) < rank
+                and self.mass.config.is_protocol_switched_on(other_id)
+            ):
+                return ProtocolRole.CONTROL
+        return protocol.role
+
+    async def _attach_in_changed_roles(self, player: Player) -> None:
+        """
+        Attach the protocols of a player again whose role changed with its other protocols.
+
+        A protocol that stands for the device itself becomes a control protocol when a
+        protocol that ranks above it arrives, and stands for it again once that one is
+        removed. The caller holds the attach lock.
+
+        :param player: The player.
+        """
+        for protocol in list(player.attached_protocols.values()):
+            if self._attach_role(protocol, player.player_id) != player.get_role(
+                protocol.protocol_id
+            ):
+                self.logger.info(
+                    "Protocol %s of player %s attaches again in another role",
+                    protocol.protocol_id,
+                    player.name,
+                )
+                await self._run_attach(protocol)
+
+    def _get_replaced_protocol_id(self, protocol: PlayerProtocol, player_id: str) -> str | None:
+        """
+        Return the id of the protocol of a player that the given protocol takes the place of.
+
+        That is a protocol of the same provider that is not attached: the device came
+        back under another id.
+
+        :param protocol: The protocol that attaches to the player.
+        :param player_id: Id of the player.
+        """
+        for other_id in self._get_protocol_ids(player_id):
+            if other_id == protocol.protocol_id or other_id in self._protocols:
+                continue
+            other_record = self.mass.config.get_protocol_record(other_id) or {}
+            if other_record.get("provider") == protocol.provider_id:
+                return other_id
+        return None
+
+    def _link_applies(self, protocol: PlayerProtocol | None, player_id: str | None) -> bool:
+        """
+        Return whether the stored link of a protocol to a player governs the protocol.
+
+        Not for a protocol that attaches as one that only exists while it is connected,
+        while that player is no such player: what the link and its record say is the
+        business of that player then. The link stays, for when the protocol connects as an
+        output of that player again.
+
+        :param protocol: The protocol object, None when it is not known.
+        :param player_id: Id of the player the record of the protocol names.
+        """
+        if protocol is None or not player_id or not protocol.session_only:
+            return True
+        return self._is_session_only_player(player_id)
+
+    def _is_session_only_player(self, player_id: str) -> bool:
+        """
+        Return whether a player only exists while its device is connected.
+
+        :param player_id: Id of the player, live or stored.
+        """
+        if player := self._players.get(player_id):
+            return player.session_only
+        stored = self.mass.config.get(f"{CONF_PLAYERS}/{player_id}")
+        values = stored.get("values") if isinstance(stored, dict) else None
+        return isinstance(values, dict) and bool(values.get(CONF_SESSION_ONLY))
+
+    def _has_other_protocol_of_domain(
+        self, protocol: PlayerProtocol, player_id: str, include_away: bool = False
+    ) -> bool:
+        """
+        Return whether a player has an attached protocol of the domain of the given one.
+
+        This prevents a second protocol of the same domain (e.g., a second AirPlay
+        instance on the same host) from ending up on the same player.
+
+        :param protocol: The protocol that attaches.
+        :param player_id: Id of the player.
+        :param include_away: Also count the protocols of the player that are not attached,
+            unless the user switched them off.
+        """
+        domain = protocol.provider.domain
+        if include_away:
+            for other_id in self._get_protocol_ids(player_id) - {protocol.protocol_id}:
+                known = self._protocols.get(other_id) or self._unattached.get(other_id)
+                if not self._link_applies(known, player_id):
                     continue
-                target_queue_values[key] = deepcopy(value)
-                queue_changed = True
-            if queue_changed:
-                target_queue_raw["queue_id"] = native_id
-                self.mass.config.set(target_queue_key, target_queue_raw)
-        if source_queue_raw is not None:
-            self.mass.config.remove(f"{CONF_PLAYER_QUEUES}/{universal_id}")
-        return queue_changed
+                if other := self._protocols.get(other_id):
+                    other_domain = other.provider.domain
+                else:
+                    record = self.mass.config.get_protocol_record(other_id) or {}
+                    if not record.get("enabled", True):
+                        continue
+                    other_domain = str(record.get("provider") or "").split("--", maxsplit=1)[0]
+                if other_domain == domain:
+                    return True
+            return False
+        if not (player := self._players.get(player_id)):
+            return False
+        # An attached protocol of this domain blocks, even if unavailable.
+        # Being offline doesn't make it a different device — it's still occupying
+        # this domain slot. The provider should remove stale protocols explicitly.
+        return any(
+            other.provider.domain == domain and other is not protocol
+            for other in player.attached_protocols.values()
+        )
 
-    async def _reapply_player_config(self, player_id: str) -> None:
-        """Reload the stored config onto a registered player and refresh its state."""
-        if not (player := self.get_player(player_id)):
-            return
-        config = await self.mass.config.get_player_config(player_id)
-        player.set_config(config)
-        player.update_state()
-        self.mass.signal_event(EventType.PLAYER_CONFIG_UPDATED, object_id=player_id, data=config)
-
-    def _update_group_memberships(self, old_player_id: str, new_player_id: str | None) -> None:
+    def _get_protocol_ids(self, player_id: str) -> set[str]:
         """
-        Hand a removed player's group memberships over to its successor, or drop them.
+        Return the ids of the protocols that belong to a player, attached or not.
 
-        Other players that list the removed player as a group member (or allowed
-        member) must follow its successor so those memberships are not silently
-        lost. Without a successor the player is gone for good and its id is dropped
-        from the group members instead, so it can not linger in a group and pull a
-        device that returns under the same id back in. Its allow-list entry is left
-        alone there, since an allow-list that runs empty stops restricting at all.
-        Updates the persisted config and keeps any registered player whose
-        membership changed in sync.
-
-        :param old_player_id: Player id that is being removed.
-        :param new_player_id: Player id that replaces it, or None if there is none.
+        :param player_id: Id of the player.
         """
-        all_player_configs = self.mass.config.get(CONF_PLAYERS, {})
-        if not isinstance(all_player_configs, dict):
+        if player := self._players.get(player_id):
+            return player.protocol_ids
+        return set(self.mass.config.get_protocol_ids_of_player(player_id))
+
+    def _identity_of(self, protocol: PlayerProtocol) -> DeviceIdentity:
+        """
+        Return what a protocol reports about its device, for identifier matching.
+
+        :param protocol: The protocol to describe.
+        """
+        return DeviceIdentity(
+            identifiers=protocol.identifiers,
+            domains=frozenset({protocol.provider.domain}),
+            native=protocol.role in (ProtocolRole.NATIVE, ProtocolRole.CONTROL),
+        )
+
+    def _identity_parts(
+        self, player_id: str, exclude_protocol_id: str | None = None, attached_only: bool = False
+    ) -> list[DeviceIdentity]:
+        """
+        Return what is known about the device of a player, per protocol that reported it.
+
+        An attached protocol reports its identifiers itself; for one that is away the
+        identifiers it last reported were stored, without its address: that is handed out
+        again to another device while this one is away.
+
+        :param player_id: Id of the player.
+        :param exclude_protocol_id: Id of a protocol of the player to leave out.
+        :param attached_only: Leave out what the protocols that are away reported.
+        """
+        parts: list[DeviceIdentity] = []
+        domains: set[str] = set()
+        for protocol_id in self._get_protocol_ids(player_id):
+            if protocol_id == exclude_protocol_id:
+                continue
+            if protocol := self._protocols.get(protocol_id):
+                parts.append(self._identity_of(protocol))
+                domains.add(protocol.provider.domain)
+                continue
+            stored = self.mass.config.get_protocol_record(protocol_id) or {}
+            domain = str(stored.get("provider") or "").split("--", maxsplit=1)[0]
+            domains.add(domain)
+            if attached_only:
+                continue
+            values = stored.get("values") or {}
+            identifiers = {
+                (IdentifierType(identifier_type), str(value))
+                for identifier_type, value in values.get(CONF_PROTOCOL_IDENTIFIERS) or ()
+                if identifier_type != IdentifierType.IP_ADDRESS
+            }
+            for mac_address in (values.get(CONF_CACHED_ARP_MAC), values.get(CONF_REPORTED_MAC)):
+                if mac_address:
+                    identifiers.add((IdentifierType.MAC_ADDRESS, str(mac_address)))
+            parts.append(
+                DeviceIdentity(
+                    identifiers=frozenset(identifiers),
+                    domains=frozenset({domain}),
+                    native=stored.get("role") in (ProtocolRole.NATIVE, ProtocolRole.CONTROL),
+                )
+            )
+        if not attached_only:
+            # what a player from before the protocols kept their own identifiers stored
+            # for its device: one value per type, of any of its protocols
+            player_record = self.mass.config.get(f"{CONF_PLAYERS}/{player_id}") or {}
+            player_values = player_record.get("values")
+            if not isinstance(player_values, dict):
+                player_values = {}
+            stored_identifiers = player_values.get(CONF_DEVICE_IDENTIFIERS)
+            if isinstance(stored_identifiers, dict) and stored_identifiers:
+                parts.append(
+                    DeviceIdentity(
+                        identifiers=frozenset(
+                            (IdentifierType(identifier_type), str(value))
+                            for identifier_type, value in stored_identifiers.items()
+                            if identifier_type != IdentifierType.IP_ADDRESS
+                        ),
+                        domains=frozenset(domains),
+                        native=False,
+                    )
+                )
+        return parts
+
+    def _merged_identity(self, player_id: str) -> DeviceIdentity:
+        """
+        Return what the protocols of a player report about its device, as one identity.
+
+        :param player_id: Id of the player.
+        """
+        parts = self._identity_parts(player_id)
+        return DeviceIdentity(
+            identifiers=frozenset().union(*(part.identifiers for part in parts)),
+            domains=frozenset().union(*(part.domains for part in parts)),
+            native=any(part.native for part in parts),
+        )
+
+    def _awaits_identity(self, protocol: PlayerProtocol) -> bool:
+        """
+        Return whether a protocol that matches no player has to wait before it gets its own.
+
+        Only an audio protocol of a device that is not fully identified yet waits: the
+        other protocols of its device may still attach, or its own address may still
+        resolve to the hardware address that ties it to them. A derived protocol waits
+        for the protocol it rides on.
+
+        :param protocol: The protocol that matches no player.
+        """
+        if protocol.underlying_protocol_id:
+            return True
+        if protocol.role != ProtocolRole.AUDIO or protocol.session_only:
+            return False
+        return not has_hardware_mac(self._identity_of(protocol))
+
+    def _hold_protocol(self, protocol: PlayerProtocol) -> None:
+        """
+        Hold a protocol until it is known which player it belongs to.
+
+        :param protocol: The protocol that waits, see _awaits_identity.
+        """
+        protocol_id = protocol.protocol_id
+        self._protocols[protocol_id] = protocol
+        if handle := self._pending_protocol_evaluations.pop(protocol_id, None):
+            handle.cancel()
+        if protocol.underlying_protocol_id:
+            # attached as soon as the protocol it rides on is, however long that takes
+            self.logger.debug(
+                "Protocol %s waits for the protocol it rides on (%s)",
+                protocol_id,
+                protocol.underlying_protocol_id,
+            )
             return
-        for other_id, other_cfg in all_player_configs.items():
+        self.logger.debug("Protocol %s waits for the identifiers of its device", protocol_id)
+        self._pending_protocol_evaluations[protocol_id] = self.mass.loop.call_later(
+            IDENTITY_COLLECT_WINDOW,
+            lambda: self.mass.create_task(self._evaluate_pending_protocol(protocol_id, final=True)),
+        )
+
+    async def _evaluate_pending_protocol(self, protocol_id: str, final: bool) -> None:
+        """
+        Attach a protocol that is held, once it is known which player it belongs to.
+
+        :param protocol_id: Id of the protocol that is held.
+        :param final: The wait is over: a protocol that still matches no player becomes
+            a player of its own.
+        """
+        if final:
+            self._pending_protocol_evaluations.pop(protocol_id, None)
+        async with self._register_lock:
+            protocol = self._protocols.get(protocol_id)
+            if protocol is None or protocol.player is not None:
+                return
+            if self.mass.closing or protocol.provider.unloading:
+                return
+            await self._run_attach(protocol, final)
+
+    def _schedule_held_protocols(self) -> None:
+        """
+        Look at the held protocols again, now that a protocol was attached to a player or left one.
+
+        An attached protocol can be the one a held protocol rides on, or the one that
+        created the player of its device; one that left can free the place it waits for.
+        """
+        for protocol in list(self._protocols.values()):
+            if protocol.player is not None:
+                continue
+            self.mass.create_task(
+                self._evaluate_pending_protocol(protocol.protocol_id, final=False),
+                task_id=f"evaluate_protocol_{protocol.protocol_id}",
+            )
+
+    def _mint_player(self, protocol: PlayerProtocol) -> str:
+        """
+        Create the config of a new player for the device of a protocol and return its id.
+
+        A protocol that only exists while its device is connected gets a player with
+        its own id, so that player has the same id in every session, and nothing is
+        stored for it. A config its provider stored for the protocol beforehand is kept.
+
+        :param protocol: The protocol of a device that is no player yet.
+        """
+        player_id = protocol.protocol_id if protocol.session_only else ""
+        if (
+            not player_id
+            or player_id in self.mass.config.get(CONF_PLAYERS, {})
+            or player_id in self._players
+        ):
+            player_id = self._new_player_id()
+        if protocol.session_only:
+            return player_id
+        own = protocol if protocol.role in OWN_PROTOCOL_ROLES else None
+        self.mass.config.create_player_record(
+            player_id,
+            provider=protocol.provider_id,
+            player_type=protocol.type,
+            default_name=get_device_name(own, (protocol,)),
+            enabled=protocol.enabled_by_default,
+            values={CONF_CREATED_AT: time.time_ns()},
+        )
+        if self.mass.config.get_protocol_record(protocol.protocol_id) is None:
+            self.mass.config.create_protocol_record(
+                protocol.protocol_id,
+                provider=protocol.provider_id,
+                player_id=player_id,
+                role=protocol.role,
+                default_name=protocol.name,
+            )
+        return player_id
+
+    def _new_player_id(self) -> str:
+        """Return a new player id, which no stored or live player has."""
+        stored_players = self.mass.config.get(CONF_PLAYERS, {})
+        player_id = ""
+        while not player_id or player_id in stored_players or player_id in self._players:
+            player_id = f"{PLAYER_ID_PREFIX}{secrets.token_hex(6)}"
+        return player_id
+
+    def _store_protocol(self, protocol: PlayerProtocol, player_id: str) -> None:
+        """
+        Store what has to be known about a protocol while it is away.
+
+        That is the player it belongs to, its role and the identifiers of its device.
+        Nothing is stored for a player without a config, which only exists while its
+        device is connected: a config of the protocol that names another player stays.
+
+        :param protocol: The protocol.
+        :param player_id: Id of the player it belongs to.
+        """
+        config = self.mass.config
+        protocol_id = protocol.protocol_id
+        if not isinstance(config.get(f"{CONF_PLAYERS}/{player_id}"), dict):
+            return
+        stored = config.get_protocol_record(protocol_id)
+        if stored is None:
+            config.create_protocol_record(
+                protocol_id,
+                provider=protocol.provider_id,
+                player_id=player_id,
+                role=protocol.role,
+                default_name=protocol.name,
+                # a new output of a player that exists follows what its device asks for
+                enabled=protocol.enabled_by_default,
+            )
+            stored = config.get_protocol_record(protocol_id) or {}
+        for key, value in (
+            ("player_id", player_id),
+            ("provider", protocol.provider_id),
+            ("role", self._attach_role(protocol, player_id).value),
+            ("default_name", protocol.name or stored.get("default_name")),
+        ):
+            if stored.get(key) != value:
+                config.set_protocol_value(protocol_id, key, value)
+        if player := self._players.get(player_id):
+            player.protocol_ids.add(protocol_id)
+        values = stored.get("values") or {}
+        identifiers = sorted(
+            [identifier_type.value, value]
+            for identifier_type, value in (protocol.device_info.identifiers.items())
+        )
+        mac_address = protocol.device_info.identifiers.get(IdentifierType.MAC_ADDRESS)
+        if not (mac_address and is_valid_mac_address(mac_address)):
+            mac_address = values.get(CONF_CACHED_ARP_MAC)
+        reported_mac = next(
+            (
+                value
+                for identifier_type, value in protocol.identifiers
+                if identifier_type == IdentifierType.MAC_ADDRESS and value != mac_address
+            ),
+            None,
+        )
+        for key, value in (
+            (CONF_PROTOCOL_IDENTIFIERS, identifiers),
+            # the resolved MAC, for fast matching on subsequent restarts
+            (CONF_CACHED_ARP_MAC, mac_address),
+            # the MAC the provider reported where ARP resolved another one, which enables
+            # multi-MAC matching for devices with multiple interfaces (e.g., WiFi + Ethernet)
+            (CONF_REPORTED_MAC, reported_mac),
+            # the derived-transport edge, so a derived output keeps its base reference
+            # also while it is not attached
+            (CONF_UNDERLYING_PLAYER_ID, protocol.underlying_protocol_id),
+        ):
+            if values.get(key) != value:
+                config.set(f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}/values/{key}", value)
+
+    def _take_over_protocol_record(
+        self, replaced_id: str, protocol_id: str, player_id: str
+    ) -> None:
+        """
+        Hand the config of a protocol that is away to the protocol that takes its place.
+
+        The device came back under another protocol id: the new protocol inherits the
+        settings and setup data it has none of itself, and what the player stored about
+        the old one follows.
+
+        :param replaced_id: Id of the protocol that is replaced.
+        :param protocol_id: Id of the protocol that takes its place.
+        :param player_id: Id of the player both belong to.
+        """
+        config = self.mass.config
+        self.logger.info(
+            "Protocol %s takes the place of %s on player %s", protocol_id, replaced_id, player_id
+        )
+        replaced = config.get_protocol_record(replaced_id) or {}
+        current = config.get_protocol_record(protocol_id) or {}
+        record = {**replaced, **current, "protocol_id": protocol_id}
+        for key in ("values", "setup_data"):
+            record[key] = {**(replaced.get(key) or {}), **(current.get(key) or {})}
+        # what identifies the old protocol is not carried over
+        for key in (CONF_PROTOCOL_IDENTIFIERS, CONF_CACHED_ARP_MAC, CONF_REPORTED_MAC):
+            if key not in (current.get("values") or {}):
+                record["values"].pop(key, None)
+        config.set(f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}", deepcopy(record))
+        config.remove_protocol_record(replaced_id)
+        self._replace_protocol_references(player_id, replaced_id, protocol_id)
+        if player := self._players.get(player_id):
+            player.protocol_ids.discard(replaced_id)
+            player.protocol_ids.add(protocol_id)
+
+    def _replace_protocol_references(
+        self, player_id: str, protocol_id: str, replacement_id: str | None
+    ) -> None:
+        """
+        Let the output and control choices of a player that name a protocol name another one.
+
+        :param player_id: Id of the player.
+        :param protocol_id: Id of the protocol the choices may name.
+        :param replacement_id: Id of the protocol that takes its place, None to let the
+            choices fall back to their default.
+        """
+        config = self.mass.config
+        for key in (CONF_PREFERRED_OUTPUT_PROTOCOL, CONF_VOLUME_CONTROL, CONF_MUTE_CONTROL):
+            if config.get_player_value(player_id, key) != protocol_id:
+                continue
+            if replacement_id is None:
+                config.remove(f"{CONF_PLAYERS}/{player_id}/values/{key}")
+            else:
+                config.set_player_value(player_id, key, replacement_id)
+
+    def _update_group_memberships(self, player_id: str, replacement_id: str | None = None) -> None:
+        """
+        Drop a removed player from the groups that list it, or let them name its replacement.
+
+        A removed player is gone for good, so it must not linger in a group and pull a
+        device that returns under the same id back in. Its allow-list entry is left alone,
+        since an allow-list that runs empty stops restricting at all. A player that is
+        merged into another one is replaced by it in both lists.
+        Updates the persisted config and keeps any attached group whose membership
+        changed in sync.
+
+        :param player_id: Player id that is being removed.
+        :param replacement_id: Id of the player it is merged into, None for a removal.
+        """
+        all_protocol_configs = self.mass.config.get(CONF_PLAYER_PROTOCOLS, {})
+        if not isinstance(all_protocol_configs, dict):
+            return
+        for other_id, other_cfg in all_protocol_configs.items():
             if not isinstance(other_cfg, dict):
                 continue
             other_values = other_cfg.get("values")
             if not isinstance(other_values, dict):
                 continue
-            other_player = self.get_player(other_id)
             changed = False
-            for key in (CONF_GROUP_MEMBERS, CONF_ALLOWED_MEMBERS):
+            for key in GROUP_MEMBER_KEYS:
                 members = other_values.get(key)
-                if not isinstance(members, list) or old_player_id not in members:
+                if not isinstance(members, list) or player_id not in members:
                     continue
-                if new_player_id is None and key == CONF_ALLOWED_MEMBERS:
-                    # an allow-list that runs empty reads as "everyone may join", so the
-                    # entry of a removed player stays: it can never join again anyway
+                if replacement_id is None and key != CONF_GROUP_MEMBERS:
+                    # its entry in an allow-list of a group stays: a list that runs empty
+                    # reads as "everyone may join", and a removed player can never join
+                    # again anyway
                     continue
-                new_members: list[str] = []
-                for member_id in members:
-                    resolved = new_player_id if member_id == old_player_id else member_id
-                    if resolved is not None and resolved not in new_members:
-                        new_members.append(resolved)
-                self.mass.config.set(f"{CONF_PLAYERS}/{other_id}/values/{key}", new_members)
+                new_members = list(
+                    dict.fromkeys(
+                        [
+                            replacement_id if member_id == player_id else member_id
+                            for member_id in members
+                        ]
+                        if replacement_id
+                        else [member_id for member_id in members if member_id != player_id]
+                    )
+                )
+                self.mass.config.set_protocol_value(other_id, key, new_members)
                 changed = True
-                # keep a registered player's in-place config copy in sync
-                if other_player and (entry := other_player.config.values.get(key)):
-                    entry.value = new_members
-            if changed and other_player:
-                self.mass.create_task(self._reload_group_members(other_player))
+            if changed and (group_protocol := self._protocols.get(other_id)):
+                self.mass.create_task(self._reload_group_members(group_protocol))
 
-    async def _reload_group_members(self, player: Player) -> None:
+    async def _reload_group_members(self, protocol: PlayerProtocol) -> None:
         """
         Let a group re-read its member config so its live member list follows along.
 
-        :param player: The group player whose stored member list changed.
+        :param protocol: The protocol of the group whose stored member list changed.
         """
-        await player.on_config_updated()
-        player.refresh_state()
+        await protocol.on_config_updated()
+        protocol.update_state(force_update=True)
 
     async def _stop_and_unregister(self, player: Player, replacement_player_id: str) -> None:
         """
@@ -2291,20 +2625,9 @@ class ProtocolLinkingMixin:
                         protocol_members.append(child_protocol_id)
                         continue
 
-            # Check if child's protocol player is in parent's native group_members
-            # This handles native protocol players (e.g., native AirPlay player like Apple TV)
-            # where the parent itself contains protocol player IDs in its group_members
-            translated = False
-            for linked in child_player.linked_output_protocols:
-                if linked.output_protocol_id in parent_player.group_members:
-                    self.logger.debug(
-                        "Translating removal (native parent): %s -> protocol %s",
-                        child_player_id,
-                        linked.output_protocol_id,
-                    )
-                    native_members.append(linked.output_protocol_id)
-                    translated = True
-                    break
+def _native_rank(provider_id: str) -> int:
+    """
+    Return how a provider ranks among the providers whose protocols stand for one device.
 
             if not translated:
                 native_members.append(child_player_id)

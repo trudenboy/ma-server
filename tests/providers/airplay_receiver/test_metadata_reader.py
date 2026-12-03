@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from music_assistant.providers.airplay_receiver.metadata import MetadataReader
+from music_assistant.providers.airplay_receiver.metadata import MdnsService, MetadataReader
 
 
 @pytest.fixture
@@ -43,7 +43,6 @@ async def _write(pipe_path: str, data: bytes, timeout: float = 5.0) -> None:
         while True:
             try:
                 fd = os.open(pipe_path, os.O_WRONLY | os.O_NONBLOCK)
-                break
             except OSError:
                 await asyncio.sleep(0.05)
     try:

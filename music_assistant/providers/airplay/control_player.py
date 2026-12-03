@@ -17,7 +17,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     PlayerFeature,
-    PlayerType,
+    ProtocolRole,
 )
 from music_assistant_models.errors import MediaNotFoundError, PlayerCommandFailed
 from music_assistant_models.media_items import MediaItemImage
@@ -36,6 +36,7 @@ from pyatv.const import (
 from pyatv.const import (
     MediaType as PyatvMediaType,
 )
+from pyatv.core.relayer import Relayer
 from pyatv.interface import (
     AppleTV,
     AudioListener,
@@ -46,6 +47,7 @@ from pyatv.interface import (
     PowerListener,
     PushListener,
 )
+from pyatv.protocols.mrp import MrpAudio, messages, protobuf
 from pyatv.settings import MrpTunnel
 from pyatv.storage.memory_storage import MemoryStorage
 
@@ -55,6 +57,7 @@ from music_assistant.models.setup_flow import AbortFlow
 from .constants import (
     CONF_COMPANION_CREDENTIALS,
     CONF_COMPANION_PAIRING_PIN,
+    CONF_IGNORE_VOLUME,
     CONF_MRP_CREDENTIALS,
     CONF_MRP_PAIRING_PIN,
     CONF_NATIVE_MRP_CREDENTIALS,
@@ -65,6 +68,7 @@ from .constants import (
 )
 from .helpers import (
     get_decoded_property,
+    is_homepod,
     supports_companion_pairing,
     supports_mrp_service,
     supports_mrp_tunnel,
@@ -75,12 +79,17 @@ from .player import AirPlayPlayer
 if TYPE_CHECKING:
     from zeroconf.asyncio import AsyncServiceInfo
 
+    from music_assistant.models.player import Player
     from music_assistant.models.setup_flow import SetupSession
 
     from .provider import AirPlayProvider
+    from .speaker import AirPlaySpeaker
 
-_CONTROL_RECONNECT_DELAY: Final[float] = 30.0
+_CONTROL_RECONNECT_INITIAL_DELAY: Final[float] = 30.0
+_CONTROL_RECONNECT_MAX_DELAY: Final[float] = 600.0
 _WAKE_TIMEOUT: Final[float] = 10.0
+_SPEAKER_CONNECT_TIMEOUT: Final[float] = 10.0
+_VOLUME_READ_TIMEOUT: Final[float] = 2.0
 
 # mDNS TXT keys whose values change with transient playback, session or group
 # state - most notably `flags`, which a receiver toggles while it is receiving a
@@ -141,12 +150,12 @@ _COMMAND_ERRORS = (
 class AirPlayControlPlayer(AirPlayPlayer):
     """AirPlay player with independent device monitoring and control."""
 
-    _attr_type = PlayerType.PLAYER
+    _attr_role = ProtocolRole.NATIVE
 
     def __init__(  # noqa: PLR0913
         self,
         provider: AirPlayProvider,
-        player_id: str,
+        protocol_id: str,
         raop_discovery_info: AsyncServiceInfo | None,
         airplay_discovery_info: AsyncServiceInfo | None,
         companion_discovery_info: AsyncServiceInfo | None,
@@ -162,9 +171,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self.mrp_discovery_info = mrp_discovery_info
         self._companion_device: AppleTV | None = None
         self._mrp_device: AppleTV | None = None
+        # a HomePod of the home theater set this device carries, and the connection to it
+        self._speaker: AirPlaySpeaker | None = None
+        self._speaker_device: AppleTV | None = None
         super().__init__(
             provider=provider,
-            player_id=player_id,
+            protocol_id=protocol_id,
             raop_discovery_info=raop_discovery_info,
             airplay_discovery_info=airplay_discovery_info,
             address=address,
@@ -176,8 +188,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._companion_listener: _AirPlayStateListener | None = None
         self._mrp_state_listener: _AirPlayStateListener | None = None
         self._mrp_push_listener: _AirPlayPushListener | None = None
+        self._speaker_listener: _AirPlayStateListener | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._connection_lock = asyncio.Lock()
+        self._reconnect_delay = _CONTROL_RECONNECT_INITIAL_DELAY
+        self._reconnect_wakeup = asyncio.Event()
         self._power_on_event = asyncio.Event()
         self._volume_before_mute: int | None = None
         self._disconnecting = False
@@ -220,13 +235,19 @@ class AirPlayControlPlayer(AirPlayPlayer):
         # POWER is advertised only when it can actually be served: a connected
         # control channel exposing power commands, or stored Companion
         # credentials (so the feature does not flap while (re)connecting).
-        if (
+        # A set that plays on its speakers only leaves its device off: the players
+        # controller powers a player on before it plays, which could switch the TV on.
+        if not self.homepods_only and (
             self.get_setup_value(CONF_COMPANION_CREDENTIALS)
             or self._device_for_power_feature(FeatureName.TurnOn)
             or self._device_for_power_feature(FeatureName.TurnOff)
         ):
             features.add(PlayerFeature.POWER)
-        if not self._stream_active and not self._device_for_feature(FeatureName.SetVolume):
+        if (
+            not self._stream_active
+            and not self.carries_home_theater
+            and not self._device_for_feature(FeatureName.SetVolume)
+        ):
             features.discard(PlayerFeature.VOLUME_MUTE)
         return features
 
@@ -247,7 +268,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
         The streaming pairing (if any) is the required "device code" that gates
         ``needs_setup``; the optional Companion (remote control) and MRP (playback
-        monitoring) pairings are offered afterwards as sequential, skippable steps.
+        monitoring) pairings are offered afterwards behind a single skippable choice.
         Re-launching from the player settings re-offers every pairing, so a stored
         pairing can be redone (replaced) when it went stale.
 
@@ -255,8 +276,14 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """
         collected: dict[str, ConfigValueType] = {}
         await self._run_streaming_pairing(session, collected)
-        await self._run_companion_pairing(session, collected)
-        await self._run_mrp_pairing(session, collected)
+        # a set that plays on its HomePods only has no use for the controls of its Apple TV
+        if (
+            not self.homepods_only
+            and (self.companion_pairing_supported or self.mrp_pairing_supported)
+            and await self._offer_optional_pairing(session, "control_offer")
+        ):
+            await self._run_companion_pairing(session, collected)
+            await self._run_mrp_pairing(session, collected)
         await session.finish(collected)
         if collected.keys() & {
             CONF_COMPANION_CREDENTIALS,
@@ -281,7 +308,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     async def play(self) -> None:
         """Resume Music Assistant or external playback."""
-        await self._wake_for_playback()
+        await self._wake_before_play()
         if self._stream_active:
             await super().play()
             return
@@ -331,16 +358,13 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Wake the controlled device and start Music Assistant playback."""
-        await self._wake_for_playback()
+        await self._wake_before_play()
         await super().play_media(media)
 
     async def volume_set(self, volume_level: int) -> None:
         """Set stream or native device volume."""
-        if self._stream_active:
-            await super().volume_set(volume_level)
-            return
-        device = self._device_for_feature(FeatureName.SetVolume)
-        if device is None:
+        device = self._volume_device
+        if self._stream_active or device is None:
             await super().volume_set(volume_level)
             return
         await self._run_volume_command(device.audio.set_volume(volume_level), "set volume")
@@ -348,10 +372,10 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     async def volume_mute(self, muted: bool) -> None:
         """Mute an active stream or native device volume."""
-        if self._stream_active:
+        device = self._volume_device
+        if self._stream_active or (device is None and self.carries_home_theater):
             await super().volume_mute(muted)
             return
-        device = self._device_for_feature(FeatureName.SetVolume)
         if device is None:
             raise PlayerCommandFailed(f"Mute control is unavailable for {self.display_name}")
         if muted:
@@ -364,7 +388,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return
         if not self.volume_muted:
             return
-        volume = self._volume_before_mute or self.volume_level or FALLBACK_VOLUME
+        volume = self.volume_level or self._volume_before_mute or FALLBACK_VOLUME
         await self._run_volume_command(device.audio.set_volume(volume), "unmute")
         self._handle_volume_update("command", volume)
 
@@ -476,12 +500,28 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self.update_state()
         self._schedule_connection(force=True)
 
+    def on_speakers_changed(self) -> None:
+        """Connect to a speaker of the home theater set, unless one of them is connected."""
+        if self.player is not None and self.carries_home_theater and not self._speaker_connected:
+            self._schedule_connection()
+
     async def on_config_updated(self) -> None:
         """Reconnect control services when player configuration changes."""
         await super().on_config_updated()
         self._schedule_connection(force=True)
 
-    async def on_unload(self) -> None:
+    async def on_attach(self, player: Player) -> None:
+        """
+        Connect the control services again when the object attaches after a detach.
+
+        :param player: The player the protocol is attached to.
+        """
+        await super().on_attach(player)
+        if self._unloading:
+            self._unloading = False
+            self._schedule_connection(force=True)
+
+    async def on_detach(self) -> None:
         """Close control connections and pairing resources."""
         self._unloading = True
         if self._connection_task and not self._connection_task.done():
@@ -489,7 +529,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._connection_task
         await self._disconnect_control_services()
-        await super().on_unload()
+        self._disconnect_speaker()
+        await super().on_detach()
 
     def _schedule_connection(self, *, force: bool = False) -> None:
         """Start or restart the Apple service connection loop."""
@@ -497,34 +538,45 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return
         if self._connection_task and not self._connection_task.done():
             if not force:
+                # a dropped channel must not wait out another channel's backoff
+                self._reconnect_wakeup.set()
                 return
             self._connection_task.cancel()
+        self._reconnect_delay = _CONTROL_RECONNECT_INITIAL_DELAY
         self._restart_connections = self._restart_connections or force
         self._connection_task = self.mass.create_task(
-            self._connection_loop,
-            task_id=f"airplay_apple_control_{self.player_id}",
+            self._connection_loop(),
+            task_id=f"airplay_apple_control_{self.protocol_id}",
             abort_existing=force,
         )
 
     async def _connection_loop(self) -> None:
         """Connect control services and retry transient failures."""
-        retry = True
-        while retry and not self._unloading:
+        while not self._unloading:
+            self._reconnect_wakeup.clear()
             retry = await self._connect_control_services()
-            if retry:
-                await asyncio.sleep(_CONTROL_RECONNECT_DELAY)
+            if self._reconnect_wakeup.is_set():
+                # a channel dropped during this pass
+                continue
+            if not retry:
+                return
+            delay = self._reconnect_delay
+            self._reconnect_delay = min(delay * 2, _CONTROL_RECONNECT_MAX_DELAY)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._reconnect_wakeup.wait(), delay)
 
     async def _connect_control_services(self) -> bool:
-        """Connect Companion and MRP independently."""
+        """Connect Companion, MRP and a speaker of the home theater set independently."""
         async with self._connection_lock:
             if self._restart_connections:
                 self._restart_connections = False
                 await self._disconnect_control_services()
-            companion_retry, mrp_retry = await asyncio.gather(
+            companion_retry, mrp_retry, speaker_retry = await asyncio.gather(
                 self._connect_companion(),
                 self._connect_mrp(),
+                self._connect_speaker(),
             )
-            return companion_retry or mrp_retry
+            return companion_retry or mrp_retry or speaker_retry
 
     async def _connect_companion(self) -> bool:
         """Connect the Companion control channel."""
@@ -542,7 +594,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         if config is None:
             return False
         try:
-            device = await pyatv.connect(config, self.mass.loop)
+            device = await self._pyatv_connect(config)
         except pyatv_exceptions.AuthenticationError, pyatv_exceptions.InvalidCredentialsError:
             self.logger.warning(
                 "Stored Companion credentials are no longer valid for %s",
@@ -560,7 +612,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         device.listener = listener
         device.power.listener = listener
         device.audio.listener = listener
-        self._apply_initial_device_state(device, "companion")
+        await self._apply_initial_device_state(device, "companion")
         self.update_state()
         self.logger.debug("Connected Companion control for %s", self.display_name)
         self._notify_companion_state_change()
@@ -585,13 +637,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
         )
         if config is None:
             return False
-        storage: MemoryStorage | None = None
-        if protocol == Protocol.AirPlay:
-            storage = MemoryStorage()
-            settings = await storage.get_settings(config)
-            settings.protocols.airplay.mrp_tunnel = MrpTunnel.Force
+        storage = await self._mrp_tunnel_storage(config) if protocol == Protocol.AirPlay else None
         try:
-            device = await pyatv.connect(config, self.mass.loop, storage=storage)
+            device = await self._pyatv_connect(config, storage)
         except (
             pyatv_exceptions.AuthenticationError,
             pyatv_exceptions.InvalidCredentialsError,
@@ -621,7 +669,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         device.audio.listener = state_listener
         device.push_updater.listener = push_listener
         device.push_updater.start()
-        self._apply_initial_device_state(device, "mrp")
+        await self._apply_initial_device_state(device, "mrp")
         try:
             self._handle_playing_update(await device.metadata.playing())
         except _CONNECTION_ERRORS as err:
@@ -629,6 +677,84 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self.logger.debug("Connected MRP playback monitoring for %s", self.display_name)
         self.update_state()
         return False
+
+    async def _connect_speaker(self) -> bool:
+        """Connect volume monitoring and control of a speaker of the home theater set."""
+        if self._speaker_connected:
+            return False
+        # also one that is connected while it is no speaker of the set anymore
+        self._disconnect_speaker()
+        if not self.carries_home_theater:
+            return False
+        retry = False
+        # each speaker reports, and sets, the one volume of the whole set
+        for speaker in self.speakers:
+            info = speaker.airplay_discovery_info
+            if info is None or not supports_transient_mrp(info):
+                continue
+            config = self._build_config(
+                info, Protocol.AirPlay, None, PairingRequirement.NotNeeded, speaker
+            )
+            if config is None:
+                continue
+            retry = True
+            try:
+                # a speaker that is off must not hold up the channels of the device itself
+                async with asyncio.timeout(_SPEAKER_CONNECT_TIMEOUT):
+                    device = await self._pyatv_connect(
+                        config, await self._mrp_tunnel_storage(config)
+                    )
+            except _CONNECTION_ERRORS as err:
+                self.logger.debug(
+                    "Unable to connect volume control for %s through %s: %s",
+                    self.name,
+                    speaker.display_name,
+                    err,
+                )
+                continue
+            listener = _AirPlayStateListener(self, device, "speaker")
+            self._speaker = speaker
+            self._speaker_device = device
+            self._speaker_listener = listener
+            device.listener = listener
+            device.audio.listener = listener
+            if self._feature_available(device, FeatureName.Volume):
+                self._handle_volume_update("speaker", await self._connected_volume(device))
+            self.logger.debug(
+                "Connected volume control for %s through %s", self.name, speaker.display_name
+            )
+            return False
+        return retry
+
+    @staticmethod
+    async def _mrp_tunnel_storage(config: AppleTVConfig) -> MemoryStorage:
+        """
+        Return pyatv settings storage for a connection that opens an MRP tunnel over AirPlay.
+
+        :param config: pyatv configuration of the device to connect to.
+        """
+        storage = MemoryStorage()
+        settings = await storage.get_settings(config)
+        settings.protocols.airplay.mrp_tunnel = MrpTunnel.Force
+        return storage
+
+    async def _pyatv_connect(
+        self, config: AppleTVConfig, storage: MemoryStorage | None = None
+    ) -> AppleTV:
+        """
+        Connect to a device with pyatv, without leaking resources on cancellation.
+
+        :param config: pyatv configuration of the device to connect to.
+        :param storage: Optional pyatv settings storage for this connection.
+        """
+        task = asyncio.ensure_future(
+            pyatv.connect(config, self.mass.loop, session=self.mass.http_session, storage=storage)
+        )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(_close_abandoned_device)
+            raise
 
     async def _disconnect_control_services(self) -> None:
         """Close all active pyatv connections."""
@@ -655,15 +781,34 @@ class AirPlayControlPlayer(AirPlayPlayer):
         if companion_device is not None:
             self._notify_companion_state_change()
 
+    def _disconnect_speaker(self) -> None:
+        """Close the connection to a speaker of the home theater set, if there is one."""
+        device = self._speaker_device
+        self._speaker = None
+        self._speaker_device = None
+        self._speaker_listener = None
+        if device:
+            device.close()
+
     def _build_config(
         self,
         info: AsyncServiceInfo,
         protocol: Protocol,
         credentials: str | None,
         pairing_requirement: PairingRequirement,
+        speaker: AirPlaySpeaker | None = None,
     ) -> AppleTVConfig | None:
-        """Build a pyatv configuration from an existing mDNS record."""
-        address = self._control_address(info)
+        """
+        Build a pyatv configuration from an existing mDNS record.
+
+        :param info: The mDNS record of the service to connect to.
+        :param protocol: The pyatv protocol of the service.
+        :param credentials: The credentials to connect with, None for a transient connection.
+        :param pairing_requirement: Whether the service requires pairing.
+        :param speaker: The speaker of the set the record belongs to, None for this device.
+        """
+        target = speaker or self
+        address = self._control_address(info, target.address)
         if address is None:
             self.logger.debug("Device control requires an IPv4 address for %s", self.name)
             return None
@@ -673,10 +818,10 @@ class AirPlayControlPlayer(AirPlayPlayer):
         properties = {
             key: value for key, value in info.decoded_properties.items() if value is not None
         }
-        config = AppleTVConfig(address, self.display_name)
+        config = AppleTVConfig(address, target.display_name)
         config.add_service(
             ManualService(
-                self.player_id,
+                target.protocol_id,
                 protocol,
                 info.port,
                 properties,
@@ -686,7 +831,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
         )
         return config
 
-    def _control_address(self, info: AsyncServiceInfo) -> IPv4Address | None:
+    @staticmethod
+    def _control_address(info: AsyncServiceInfo, fallback: str) -> IPv4Address | None:
         """Return an IPv4 address suitable for pyatv."""
         for address in info.parsed_addresses():
             try:
@@ -694,17 +840,33 @@ class AirPlayControlPlayer(AirPlayPlayer):
             except AddressValueError:
                 continue
         try:
-            return IPv4Address(self.address)
+            return IPv4Address(fallback)
         except AddressValueError:
             return None
 
     @property
     def _stream_active(self) -> bool:
-        """Return whether Music Assistant is actively streaming to this device."""
-        active = bool((stream := getattr(self, "stream", None)) and stream.running)
+        """Return whether Music Assistant is actively streaming to this device or its set."""
+        # also a stream of the Sendspin bridge, which plays in no session
+        active = any(
+            (stream := getattr(endpoint, "stream", None)) is not None and stream.running
+            for endpoint in self.session_endpoints
+        )
         if active:
             self._stream_last_active = time.monotonic()
         return active
+
+    @property
+    def _follows_stream_volume(self) -> bool:
+        """Return whether a level the device reports now is taken over while it streams."""
+        return (
+            (
+                self.carries_home_theater
+                or is_homepod(self.device_info.manufacturer, self.device_info.model)
+            )
+            and not any(endpoint.volume_echo_pending for endpoint in self.endpoints)
+            and not self.settings.get_value(CONF_IGNORE_VOLUME)
+        )
 
     @property
     def _external_state_blocked(self) -> bool:
@@ -776,6 +938,22 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 return device
         return None
 
+    @property
+    def _speaker_connected(self) -> bool:
+        """Return whether a current speaker of the home theater set is connected."""
+        return self._speaker_device is not None and self._speaker in self.speakers
+
+    @property
+    def _volume_device(self) -> AppleTV | None:
+        """Return the connected device facade that sets the native volume of this player."""
+        if not self.carries_home_theater:
+            return self._device_for_feature(FeatureName.SetVolume)
+        # the volume of a home theater set is that of its speakers, never the one of its Apple TV
+        device = self._speaker_device
+        if device and self._feature_available(device, FeatureName.SetVolume):
+            return device
+        return None
+
     def _device_for_power_feature(self, feature: FeatureName) -> AppleTV | None:
         """
         Return a connected device facade that can genuinely serve a power command.
@@ -813,6 +991,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._power_on_event.clear()
         await self._run_control_command(device.power.turn_on(), "wake")
         await self._wait_for_wake()
+
+    async def _wake_before_play(self) -> None:
+        """Wake the device before playback, unless its set plays on its HomePods only."""
+        # a set that plays on its speakers only has no session to wake its device for
+        if not self.homepods_only:
+            await self._wake_for_playback()
 
     async def _wait_for_wake(self) -> None:
         """Wait briefly for a pushed powered-on state."""
@@ -855,17 +1039,15 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self, session: SetupSession, collected: dict[str, ConfigValueType]
     ) -> None:
         """
-        Offer optional Companion (remote control) pairing, when supported.
+        Pair Companion (remote control), when supported.
 
-        Shows a skippable choice; on "set up now" it drives the PIN pairing and adds
-        the resulting credentials to ``collected`` (replacing any stored ones).
+        Drives the PIN pairing and adds the resulting credentials to ``collected``
+        (replacing any stored ones).
 
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
         """
         if not self.companion_pairing_supported:
-            return
-        if not await self._offer_optional_pairing(session, "companion_offer"):
             return
         errors: dict[str, str] | None = None
         while True:
@@ -901,7 +1083,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self, session: SetupSession, collected: dict[str, ConfigValueType]
     ) -> None:
         """
-        Offer optional MRP (playback monitoring) pairing, when supported.
+        Pair MRP (playback monitoring), when supported.
 
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
@@ -913,8 +1095,6 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return
         discovery_info, protocol = endpoint
         cred_key = self._mrp_credentials_key
-        if not await self._offer_optional_pairing(session, "mrp_offer"):
-            return
         errors: dict[str, str] | None = None
         while True:
             pairing = await self._begin_pyatv_pairing(discovery_info, protocol)
@@ -970,7 +1150,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         pairing: PairingHandler | None = None
         started = False
         try:
-            pairing = await pyatv.pair(config, protocol, self.mass.loop, name="Music Assistant")
+            pairing = await self._pyatv_pair(config, protocol)
             await pairing.begin()
             started = True
         except Exception as err:
@@ -984,6 +1164,28 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 await pairing.close()
         assert pairing is not None  # reached only when started, i.e. a live session
         return pairing
+
+    async def _pyatv_pair(self, config: AppleTVConfig, protocol: Protocol) -> PairingHandler:
+        """
+        Start a pyatv pairing session, without leaking resources on cancellation.
+
+        :param config: pyatv configuration of the device to pair.
+        :param protocol: The pyatv protocol to pair.
+        """
+        task = asyncio.ensure_future(
+            pyatv.pair(
+                config,
+                protocol,
+                self.mass.loop,
+                session=self.mass.http_session,
+                name="Music Assistant",
+            )
+        )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self.mass.create_task(_close_abandoned_pairing(task))
+            raise
 
     async def _finish_pyatv_pairing(self, pairing: PairingHandler, pin: str) -> str:
         """
@@ -1014,12 +1216,33 @@ class AirPlayControlPlayer(AirPlayPlayer):
             )
         return str(credentials)
 
-    def _apply_initial_device_state(self, device: AppleTV, source: str) -> None:
+    async def _apply_initial_device_state(self, device: AppleTV, source: str) -> None:
         """Apply power and volume snapshots exposed after connection."""
         if self._feature_available(device, FeatureName.PowerState):
             self._handle_power_update(source, device.power.power_state)
         if self._feature_available(device, FeatureName.Volume):
-            self._handle_volume_update(source, device.audio.volume)
+            self._handle_volume_update(source, await self._connected_volume(device))
+
+    async def _connected_volume(self, device: AppleTV) -> float:
+        """Return the volume level of a device that just connected."""
+        audio = device.audio
+        # MRP only pushes the volume when it changes, so until then pyatv reports 0.0. Ask the
+        # device for its level instead: pyatv has the message for it, but no API.
+        mrp_audio = audio.get(Protocol.MRP) if isinstance(audio, Relayer) else None
+        if isinstance(mrp_audio, MrpAudio) and (output_device_uid := mrp_audio.device_uid):
+            request = messages.create(protobuf.GET_VOLUME_MESSAGE)  # type: ignore[no-untyped-call]
+            protobuf.extract_inner(request).outputDeviceUID = output_device_uid
+            # pyatv raises KeyError for a request still waiting when its connection closes
+            try:
+                response = await mrp_audio.protocol.send_and_receive(
+                    request, timeout=_VOLUME_READ_TIMEOUT
+                )
+            except (*_COMMAND_ERRORS, KeyError) as err:
+                self.logger.debug("No volume answer at connect for %s: %r", self.name, err)
+            else:
+                if response.type == protobuf.GET_VOLUME_RESULT_MESSAGE:
+                    return float(protobuf.extract_inner(response).volume * 100)
+        return audio.volume
 
     def _handle_power_update(self, source: str, power_state: PowerState) -> None:
         """Apply a pushed pyatv power state."""
@@ -1047,32 +1270,41 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     def _handle_volume_update(self, source: str, volume: float) -> None:
         """Apply a pushed pyatv volume level."""
-        # MRP volume is ignored when Companion owns volume, and always on a transient
-        # tunnel: that only exposes the speaker's own volume, which Music Assistant
-        # never drives. Worse, a 0 from there latches a mute, and a muted player
-        # skips the stream volume command entirely - so every later volume change
-        # silently stops reaching the device.
-        if source == "mrp" and (self._companion_device is not None or self._uses_transient_mrp):
+        # Companion owns the volume while it is connected; MRP reports only count without it
+        if source == "mrp" and self._companion_device is not None:
+            return
+        # The volume of a home theater set is the one of its speakers. The native volume of
+        # its Apple TV is the one its own apps play at, which is not the level Music Assistant
+        # plays the set's speakers at.
+        if source != "command" and (source == "speaker") != self.carries_home_theater:
             return
         # While Music Assistant streams, volume_set drives the stream volume and
-        # deliberately leaves the native device volume alone. The two are separate
-        # knobs on a different scale, so a report about the native one must not
-        # overwrite (or persist) the level the user just set on the stream.
-        if source != "command" and self._stream_active:
+        # deliberately leaves the native device volume alone. On an Apple TV the two are
+        # separate knobs on a different scale, so a report about the native one must not
+        # overwrite (or persist) the level the user just set on the stream. A HomePod plays
+        # the stream at its one volume.
+        if source != "command" and self._stream_active and not self._follows_stream_volume:
             return
         volume_level = max(0, min(100, round(volume)))
         if volume_level == 0:
+            # Only our own mute latches: a muted player skips the stream volume command and
+            # starts every stream silent, so a 0 the device reports itself (such as an Apple
+            # TV whose audio goes to the TV) must not mute it.
+            if source != "command":
+                return
             if self._volume_before_mute is None and self._attr_volume_level:
                 self._volume_before_mute = self._attr_volume_level
             mute_changed = self._attr_volume_muted is not True
             self._attr_volume_muted = True
             if mute_changed:
                 self.update_state()
+                self._sync_bridge_volume()
             return
         mute_changed = self._attr_volume_muted is not False
         self._attr_volume_muted = False
         self._volume_before_mute = None
         self._update_native_volume(volume_level, state_changed=mute_changed)
+        self._sync_bridge_volume()
 
     def _update_native_volume(self, volume: int, *, state_changed: bool = False) -> None:
         """Update and persist a volume reported by device control."""
@@ -1082,8 +1314,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 self.update_state()
             return
         self._attr_volume_level = volume
-        self.mass.config.set_raw_player_config_value(
-            self.player_id,
+        self.mass.config.set_protocol_value(
+            self.protocol_id,
             CONF_STORED_VOLUME,
             volume,
         )
@@ -1149,7 +1381,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
             MediaType.TRACK if playing.media_type == PyatvMediaType.Music else MediaType.UNKNOWN
         )
         self._attr_current_media = PlayerMedia(
-            uri=playing.content_identifier or f"apple-device://{self.player_id}/{playing.hash}",
+            uri=playing.content_identifier or f"apple-device://{self.protocol_id}/{playing.hash}",
             media_type=media_type,
             title=playing.title or source_name,
             artist=playing.artist,
@@ -1199,7 +1431,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Return the image-proxy URL for external MRP artwork."""
         image = MediaItemImage(
             type=ImageType.THUMB,
-            path=f"{EXTERNAL_ARTWORK_PATH_PREFIX}/{self.player_id}/{artwork_id}",
+            path=f"{EXTERNAL_ARTWORK_PATH_PREFIX}/{self.protocol_id}/{artwork_id}",
             provider=self.provider_id,
             remotely_accessible=False,
         )
@@ -1254,7 +1486,10 @@ class AirPlayControlPlayer(AirPlayPlayer):
         # Without a live connection the snapshot can no longer be updated, and the
         # last one is typically an app held at paused: leaving it in place keeps
         # transport commands aimed at that app instead of the Music Assistant queue.
-        self.mark_external_source_ended()
+        if self.player is not None:
+            self.player.mark_external_source_ended()
+        else:
+            self.on_external_source_ended()
         self.update_state()
 
     def _notify_companion_state_change(self) -> None:
@@ -1340,3 +1575,19 @@ class _AirPlayPushListener(PushListener):
     def playstatus_error(self, updater: object, exception: Exception) -> None:
         """Handle an MRP push update failure."""
         self._player._handle_push_error(self._device, exception)
+
+
+def _close_abandoned_device(task: asyncio.Task[AppleTV]) -> None:
+    """Close a device that finished connecting after its caller was cancelled."""
+    if task.cancelled() or task.exception() is not None:
+        return
+    task.result().close()
+
+
+async def _close_abandoned_pairing(task: asyncio.Task[PairingHandler]) -> None:
+    """Close a pairing session that started after its caller was cancelled."""
+    try:
+        pairing = await task
+    except Exception:  # noqa: BLE001 - a failed pairing start leaves nothing to close
+        return
+    await pairing.close()

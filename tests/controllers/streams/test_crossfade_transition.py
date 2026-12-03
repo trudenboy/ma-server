@@ -6,20 +6,27 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
+import pytest
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlaybackState,
+    RepeatMode,
+)
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player_queue import PlayerQueue
 
+from music_assistant.controllers.player_queues.controller import PlayerQueuesController
+from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import audio as audio_module
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
-
-if TYPE_CHECKING:
-    import pytest
 
 TEST_PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -54,6 +61,7 @@ def _queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNamespace
         buffer=_buffer(),
         fade_in=False,
         stream_error=False,
+        tail_overlap=None,
         uri=f"test://{item_id}",
         seek_position=0,
         seconds_streamed=0,
@@ -65,6 +73,8 @@ def _queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNamespace
     return SimpleNamespace(
         queue_id="queue-1",
         queue_item_id=item_id,
+        available=True,
+        sort_index=0,
         name=name,
         media_type=MediaType.TRACK,
         media_item=None,

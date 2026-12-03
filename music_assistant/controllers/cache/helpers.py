@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast, ge
 from music_assistant.controllers.cache.constants import DEFAULT_CACHE_EXPIRATION, SerializableType
 from music_assistant.helpers.api import parse_value
 from music_assistant.helpers.json import SerializableType
+from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 
 if TYPE_CHECKING:
     from music_assistant.models.core_controller import CoreController
@@ -19,6 +20,18 @@ if TYPE_CHECKING:
 ProviderT = TypeVar("ProviderT", bound="Provider | CoreController")
 P = ParamSpec("P")
 R = TypeVar("R")
+
+# the attribute that marks a use_cache method with the category it keeps its results in
+_CATEGORY_ATTRIBUTE = "_use_cache_category"
+# per provider id and method, how often the kept results of each family of calls were
+# dropped: a call only keeps its result while that count stood still
+_drops: dict[tuple[str, str], dict[str, int]] = {}
+# one lock per provider id and method: a store checks the drop count and writes, and a drop
+# raises the count and deletes, each holding it. Kept per cache, as a lock serves the event
+# loop of one server
+_locks: WeakKeyDictionary[CacheController, dict[tuple[str, str], asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 
 
 def use_cache(
@@ -54,7 +67,7 @@ def use_cache(
         func: Callable[Concatenate[ProviderT, P], Awaitable[R]],
     ) -> Callable[Concatenate[ProviderT, P], Coroutine[Any, Any, R]]:
         @functools.wraps(func)
-        async def wrapper(self: ProviderT, *args: P.args, **kwargs: P.kwargs) -> R:
+        async def wrapper(self: ProviderT, /, *args: P.args, **kwargs: P.kwargs) -> R:
             cache = self.mass.cache
             provider_id = getattr(self, "instance_id", self.domain)
 
@@ -94,9 +107,35 @@ def use_cache(
             )
             return result
 
+        setattr(wrapper, _CATEGORY_ATTRIBUTE, category)
         return wrapper
 
     return _decorator
+
+
+async def forget_cached(method: Callable[..., Awaitable[Any]], *args: Any) -> None:
+    """
+    Drop what use_cache keeps of a method for every call that starts with the given arguments.
+
+    Calls that pass further arguments are dropped too, and what a call that started earlier
+    is still fetching is not kept. A method without use_cache keeps nothing to drop.
+
+    :param method: The method, bound to the object it keeps its results for.
+    :param args: The leading positional arguments of the calls to drop.
+    """
+    func = getattr(method, "__func__", None)
+    if (category := getattr(func, _CATEGORY_ATTRIBUTE, None)) is None:
+        return
+    bound = cast("MethodType", method)
+    owner = cast("_Cacheable", bound.__self__)
+    provider_id = _owner_id(owner)
+    family = _cache_key(bound.__name__, *args)
+    cache = owner.mass.cache
+    async with _lock(cache, provider_id, bound.__name__):
+        families = _drops.setdefault((provider_id, bound.__name__), {})
+        families[family] = families.get(family, 0) + 1
+        await cache.delete(family, category=category, provider=provider_id)
+        await cache.delete_prefix(f"{family}.", provider=provider_id, category=category)
 
 
 @dataclass(slots=True)
@@ -120,3 +159,62 @@ def _resolve_return_hint(func: Callable[..., Any]) -> Any:
     :param func: The decorated function whose return-type annotation to resolve.
     """
     return get_type_hints(func)["return"]
+
+
+def _owner_id(owner: _Cacheable) -> str:
+    """Return the provider id an object keeps its use_cache results under."""
+    return cast("str", getattr(owner, "instance_id", owner.domain))
+
+
+def _cache_key(func_name: str, *args: Any, **kwargs: Any) -> str:
+    """
+    Return the key use_cache keeps the result of a call under.
+
+    :param func_name: The name of the cached method.
+    :param args: The positional arguments of the call, its owner left out.
+    :param kwargs: The keyword arguments of the call.
+    """
+    parts = [func_name, *args, *(f"{key}{kwargs[key]}" for key in sorted(kwargs))]
+    return ".".join(map(str, parts))
+
+
+def _drop_count(provider_id: str, func_name: str, key: str) -> int:
+    """
+    Return how often the families of calls a cache key belongs to were dropped.
+
+    :param provider_id: The provider id the key is kept under.
+    :param func_name: The name of the cached method.
+    :param key: The cache key of the call.
+    """
+    if (families := _drops.get((provider_id, func_name))) is None:
+        return 0
+    return sum(
+        count for family, count in families.items() if key == family or key.startswith(f"{family}.")
+    )
+
+
+def _lock(cache: CacheController, provider_id: str, func_name: str) -> asyncio.Lock:
+    """
+    Return the lock a cache holds for the stores and drops of one method of a provider id.
+
+    :param cache: The cache the results are kept in.
+    :param provider_id: The provider id the results are kept under.
+    :param func_name: The name of the cached method.
+    """
+    locks = _locks.setdefault(cache, {})
+    if (lock := locks.get((provider_id, func_name))) is None:
+        lock = locks[(provider_id, func_name)] = asyncio.Lock()
+    return lock
+
+
+def _flight_id(provider_id: str, key: str, drops: int) -> str:
+    """
+    Return the task id of the shared fetch of a key, one for each drop count of its entry.
+
+    :param provider_id: The provider id the key is kept under.
+    :param key: The cache key of the call.
+    :param drops: How often the families of calls the key belongs to were dropped.
+    """
+    # an entry that was never dropped keeps the plain id
+    prefix = f"cache_flight#{drops}" if drops else "cache_flight"
+    return f"{prefix}.{provider_id}.{key}"

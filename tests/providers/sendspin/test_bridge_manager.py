@@ -26,9 +26,10 @@ from music_assistant.providers.sendspin.bridge_manager import SendspinBridgeMana
 class FakeBridge:
     """Minimal Sendspin bridge implementation for testing."""
 
-    def __init__(self, sendspin_server: Any) -> None:
+    def __init__(self, sendspin_server: Any, protocol: Any = None) -> None:
         """Initialize the fake bridge."""
         self.sendspin_server = sendspin_server
+        self.protocol = protocol
         self.started = False
         self.stopped = False
 
@@ -51,224 +52,30 @@ class FakeBridgeManager(SendspinBridgeManagerBase[FakeBridge]):
 
     policy_result = True
 
-    def _bridge_client_id(self, player: Any) -> str | None:
-        """Return the Sendspin client_id used to bridge the given player."""
-        return f"spb_{player.player_id}"
-
-    def _create_bridge(self, player: Any) -> FakeBridge:
-        """Create a (not yet started) bridge instance for the given player."""
-        return FakeBridge(self.sendspin_server)
-
-    def _should_have_bridge(self, player: Any) -> bool:
-        """Return whether provider policy wants a bridge for this player."""
+    def qualifies(self, protocol: Any) -> bool:
+        """Return whether provider policy wants a bridge for this protocol."""
         return self.policy_result
 
+    def _own_client_id(self, protocol: Any) -> str | None:
+        """Return the Sendspin client_id a bridge gives the device of the given protocol."""
+        return f"spb_{protocol.protocol_id}"
 
-def _make_environment() -> tuple[
-    FakeBridgeManager, MagicMock, MagicMock, dict[str, Any], dict[str, Any]
-]:
-    """
-    Build a bridge manager with a mocked MusicAssistant environment.
-
-    :return: Tuple of (manager, mass, player, registered_players, player_configs).
-    """
-    registered_players: dict[str, Any] = {}
-    player_configs: dict[str, Any] = {}
-
-    mass = MagicMock()
-    mass.subscribe = MagicMock(return_value=MagicMock())
-    sendspin_provider = MagicMock()
-    sendspin_provider.server_api = MagicMock()
-    mass.get_provider = MagicMock(
-        side_effect=lambda domain: sendspin_provider if domain == "sendspin" else None
-    )
-    mass.players.get_player = MagicMock(side_effect=registered_players.get)
-    mass.config.get = MagicMock(
-        side_effect=lambda key, default=None: player_configs.get(key, default)
-    )
-
-    async def fake_save_player_config(player_id: str, values: dict[str, Any]) -> None:
-        player_configs.setdefault(f"players/{player_id}", {}).update(values)
-
-    mass.config.save_player_config = AsyncMock(side_effect=fake_save_player_config)
-
-    provider = MagicMock()
-    provider.mass = mass
-    provider.logger = logging.getLogger("test.bridge_manager")
-
-    player = MagicMock()
-    player.player_id = "player_1"
-    player.display_name = "Test Player"
-    player.provider = provider
-    registered_players["player_1"] = player
-    provider.players = [player]
-
-    manager = FakeBridgeManager(provider)
-    return manager, mass, player, registered_players, player_configs
+    def _create_bridge(self, protocol: Any) -> FakeBridge:
+        """Create a (not yet started) bridge instance for the given protocol."""
+        return FakeBridge(self.sendspin_server, protocol)
 
 
-class TestBridgeLifecycleReconciliation:
-    """Tests for the desired-state reconciliation of Sendspin bridges."""
+class _Environment:
+    """A bridge manager with a mocked server around it."""
 
-    @pytest.mark.asyncio
-    async def test_bridge_created_when_all_conditions_met(self) -> None:
-        """Test a bridge is created for a registered, enabled player."""
-        manager, _, player, _, _ = _make_environment()
-
-        await manager.evaluate_bridge(player)
-
-        bridge = manager.get_bridge("player_1")
-        assert bridge is not None
-        assert bridge.is_registered
-
-    @pytest.mark.asyncio
-    async def test_bridge_removed_when_base_player_disabled(self) -> None:
-        """Test the bridge is torn down when the base player gets disabled."""
-        manager, _, player, _, player_configs = _make_environment()
-        await manager.evaluate_bridge(player)
-        bridge = manager.get_bridge("player_1")
-        assert bridge is not None
-
-        player_configs["players/player_1"] = {"enabled": False}
-        await manager.evaluate_bridge(player)
-
-        assert manager.get_bridge("player_1") is None
-        assert bridge.stopped
-
-    @pytest.mark.asyncio
-    async def test_bridge_removed_when_bridge_client_disabled(self) -> None:
-        """Test the bridge is torn down when its own Sendspin client gets disabled."""
-        manager, mass, player, _, player_configs = _make_environment()
-        await manager.evaluate_bridge(player)
-        assert manager.get_bridge("player_1") is not None
-
-        # a user-made disable carries the parent link the toggle was rendered under
-        player_configs["players/player_1"] = {"enabled": True}
-        player_configs["players/spb_player_1"] = {
-            "enabled": False,
-            "values": {"protocol_parent_id": "player_1"},
-        }
-        await manager.evaluate_bridge(player)
-
-        assert manager.get_bridge("player_1") is None
-        mass.config.save_player_config.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_bridge_not_created_for_unregistered_player(self) -> None:
-        """Test no bridge is created when the player is not the registered instance."""
-        manager, _, player, registered_players, _ = _make_environment()
-        del registered_players["player_1"]
-
-        await manager.evaluate_bridge(player)
-
-        assert manager.get_bridge("player_1") is None
-
-    @pytest.mark.asyncio
-    async def test_policy_denial_removes_bridge_permanently(self) -> None:
-        """Test a policy denial removes the bridge and cleans up the client config."""
-        manager, mass, player, _, player_configs = _make_environment()
-        await manager.evaluate_bridge(player)
-        assert manager.get_bridge("player_1") is not None
-
-        manager.policy_result = False
-        player_configs["players/spb_player_1"] = {"enabled": True}
-        await manager.evaluate_bridge(player)
-
-        assert manager.get_bridge("player_1") is None
-        mass.players.delete_player_config.assert_called_once_with("spb_player_1")
-
-    @pytest.mark.asyncio
-    async def test_config_event_on_bridge_client_recreates_bridge(self) -> None:
-        """Test a config event on the bridge client id re-evaluates the base player."""
-        manager, _, player, _, player_configs = _make_environment()
-        player_configs["players/player_1"] = {"enabled": True}
-        player_configs["players/spb_player_1"] = {
-            "enabled": False,
-            "values": {"protocol_parent_id": "player_1"},
-        }
-        await manager.evaluate_bridge(player)
-        assert manager.get_bridge("player_1") is None
-
-        # Re-enable the bridge client and fire the (mapped) config event
-        player_configs["players/spb_player_1"] = {"enabled": True}
-        event = MagicMock()
-        event.object_id = "spb_player_1"
-        await manager._on_player_config_updated(event)
-
-        assert manager.get_bridge("player_1") is not None
-
-    @pytest.mark.asyncio
-    async def test_stale_disabled_client_reenabled_when_parent_gone(self) -> None:
-        """Test a client disabled under a no-longer-existing parent is re-enabled."""
-        manager, mass, player, _, player_configs = _make_environment()
-        # e.g. left behind by a cascade-disable from a parent player whose
-        # config was removed (device re-setup changed its player id)
-        player_configs["players/spb_player_1"] = {
-            "enabled": False,
-            "values": {"protocol_parent_id": "cc_old_uuid"},
-        }
-
-        await manager.evaluate_bridge(player)
-
-        mass.config.save_player_config.assert_awaited_once_with("spb_player_1", {"enabled": True})
-        assert manager.get_bridge("player_1") is not None
-
-    @pytest.mark.asyncio
-    async def test_stale_disabled_client_without_parent_link_reenabled(self) -> None:
-        """Test a disabled client without any parent link is re-enabled."""
-        manager, mass, player, _, player_configs = _make_environment()
-        player_configs["players/spb_player_1"] = {"enabled": False}
-
-        await manager.evaluate_bridge(player)
-
-        mass.config.save_player_config.assert_awaited_once_with("spb_player_1", {"enabled": True})
-        assert manager.get_bridge("player_1") is not None
-
-    @pytest.mark.asyncio
-    async def test_no_heal_when_base_player_disabled(self) -> None:
-        """Test a stale client disable is left alone while the base player is disabled."""
-        manager, mass, player, _, player_configs = _make_environment()
-        player_configs["players/player_1"] = {"enabled": False}
-        player_configs["players/spb_player_1"] = {"enabled": False}
-
-        await manager.evaluate_bridge(player)
-
-        mass.config.save_player_config.assert_not_awaited()
-        assert manager.get_bridge("player_1") is None
-
-    @pytest.mark.asyncio
-    async def test_stale_bridge_rebuilt_after_sendspin_reload(self) -> None:
-        """Test a bridge bound to a replaced Sendspin server is rebuilt."""
-        manager, mass, player, _, _ = _make_environment()
-        await manager.evaluate_bridge(player)
-        old_bridge = manager.get_bridge("player_1")
-        assert old_bridge is not None
-
-        # Simulate a sendspin provider reload (new server instance)
-        new_provider = MagicMock()
-        new_provider.server_api = MagicMock()
-        mass.get_provider = MagicMock(
-            side_effect=lambda domain: new_provider if domain == "sendspin" else None
-        )
-        await manager.evaluate_bridge(player)
-
-        new_bridge = manager.get_bridge("player_1")
-        assert old_bridge.stopped
-        assert new_bridge is not None
-        assert new_bridge is not old_bridge
-        assert new_bridge.sendspin_server is new_provider.server_api
-
-
-class TestCastBridgePolicy:
-    """Tests for the Chromecast-specific bridge policy."""
-
-    @staticmethod
-    def _make_cast_environment() -> tuple[CastSendspinBridgeManager, MagicMock, MagicMock]:
-        """
-        Build a cast bridge manager with a mocked environment.
-
-        :return: Tuple of (manager, mass, cast_player).
-        """
+    def __init__(self) -> None:
+        """Build the manager and one attached protocol of its provider."""
+        # the protocols the controller holds, the protocol records, the player records
+        self.protocols: dict[str, Any] = {}
+        self.records: dict[str, dict[str, Any]] = {}
+        self.player_records: dict[str, Any] = {f"players/{PLAYER_ID}": {"enabled": True}}
+        # the protocols the server does not want attached (switched off, player disabled)
+        self.unwanted: set[str] = set()
         mass = MagicMock()
         mass.subscribe = MagicMock(return_value=MagicMock())
         mass.players.subscribe_player_state_update = MagicMock(return_value=MagicMock())
@@ -280,57 +87,69 @@ class TestCastBridgePolicy:
         mass.external_clients = external_clients
         provider = MagicMock()
         provider.mass = mass
-        provider.logger = logging.getLogger("test.cast_bridge_manager")
+        provider.get_protocol = lambda protocol_id: self.protocols.get(protocol_id)
+        provider.logger = logging.getLogger("test.bridge_manager")
+        self.provider = provider
+        self.manager = FakeBridgeManager(provider)
+        provider.bridge_manager = self.manager
+        self.protocol = self.attach(BASE_ID)
 
-        cast_player = MagicMock()
-        cast_player.player_id = "cc_player"
-        cast_player.display_name = "Cast Speaker"
-        cast_player.cast_info.is_audio_group = False
-        cast_player.cast_info.is_multichannel_group = False
-        cast_player.cast_info.mac_address = "AA:BB:CC:DD:EE:FF"
-        cast_player.device_info.manufacturer = "TestCo"
-        cast_player.device_info.model = "TestSpeaker"
-        cast_player.protocol_parent_id = "parent_1"
-        cast_player.provider = provider
-        provider.players = [cast_player]
+    def attach(self, protocol_id: str) -> Any:
+        """
+        Attach a new protocol object of the provider to the player.
 
-        manager = CastSendspinBridgeManager(provider)
-        return manager, mass, cast_player
+        :param protocol_id: Id of the protocol.
+        """
+        protocol = MagicMock()
+        protocol.protocol_id = protocol_id
+        protocol.display_name = "Test Player"
+        protocol.provider = self.provider
+        protocol.player = self.player
+        protocol._on_detach_callbacks = []
+        self.protocols[protocol_id] = protocol
+        self.player.attached_protocols[protocol_id] = protocol
+        self.provider.protocols = list(self.protocols.values())
+        return protocol
 
-    def test_hard_deny_when_device_has_airplay(self) -> None:
-        """Test the cast bridge is denied when the device has AirPlay at all."""
-        manager, mass, cast_player = self._make_cast_environment()
+    def detach(self, protocol: Any) -> None:
+        """
+        Detach a protocol the way the controller does: it runs the detach callbacks.
 
-        parent = MagicMock()
-        airplay_protocol = MagicMock()
-        # AirPlay protocol link present but NOT available (e.g. disabled by user)
-        airplay_protocol.available = False
-        parent.get_output_protocol_by_domain = MagicMock(return_value=airplay_protocol)
-        mass.players.get_player = MagicMock(return_value=parent)
+        :param protocol: The protocol object to detach.
+        """
+        self.protocols.pop(protocol.protocol_id, None)
+        self.player.attached_protocols.pop(protocol.protocol_id, None)
+        protocol.player = None
+        callbacks, protocol._on_detach_callbacks = protocol._on_detach_callbacks, []
+        for callback in callbacks:
+            callback()
 
-        assert manager._should_have_bridge(cast_player) is False
+    def store_client(self, *, underlying_id: str = BASE_ID, enabled: bool = True) -> None:
+        """
+        Store the protocol record of the bridge client, as its attach does.
 
-    def test_hard_deny_when_airplay_provider_not_loaded(self) -> None:
-        """Test the deny also applies while the airplay provider itself is not loaded."""
-        manager, mass, cast_player = self._make_cast_environment()
+        :param underlying_id: The protocol the client rides on.
+        :param enabled: Whether its output is switched on.
+        """
+        self.records[CLIENT_ID] = {
+            "protocol_id": CLIENT_ID,
+            "provider": "sendspin",
+            "player_id": PLAYER_ID,
+            "enabled": enabled,
+            "values": {CONF_UNDERLYING_PLAYER_ID: underlying_id},
+        }
 
-        parent = MagicMock()
-        # Cached airplay protocol entry from an earlier session
-        parent.get_output_protocol_by_domain = MagicMock(return_value=MagicMock())
-        mass.get_provider = MagicMock(return_value=None)
-        mass.players.get_player = MagicMock(return_value=parent)
 
-        assert manager._should_have_bridge(cast_player) is False
+async def test_bridge_created_for_an_attached_protocol() -> None:
+    """A protocol attached to its player gets a bridge while Sendspin is loaded."""
+    env = _Environment()
 
-    def test_allowed_when_device_has_no_airplay(self) -> None:
-        """Test the cast bridge is allowed when the device has no AirPlay protocol."""
-        manager, mass, cast_player = self._make_cast_environment()
+    await env.manager.evaluate_bridge(env.protocol)
 
-        parent = MagicMock()
-        parent.get_output_protocol_by_domain = MagicMock(return_value=None)
-        mass.players.get_player = MagicMock(return_value=parent)
+    bridge = env.manager.get_bridge(BASE_ID)
+    assert bridge is not None
+    assert bridge.is_registered
 
-        assert manager._should_have_bridge(cast_player) is True
 
     def test_denied_while_airplay_bridge_holds_the_other_mac_form(self) -> None:
         """Test the deny also holds before AirPlay discovery has linked the device."""
@@ -429,92 +248,74 @@ class TestCastBridgePolicy:
         cast_player.device_info.manufacturer = "Harman Luxury Audio"
         cast_player.protocol_parent_id = None
 
-        with caplog.at_level(logging.DEBUG, logger=manager.logger.name):
-            assert manager._should_have_bridge(cast_player) is False
-            assert manager._should_have_bridge(cast_player) is False
-            cast_player.device_info.manufacturer = "TestCo"
-            assert manager._should_have_bridge(cast_player) is True
-            cast_player.device_info.manufacturer = "Harman Luxury Audio"
-            assert manager._should_have_bridge(cast_player) is False
+    await env.manager.evaluate_bridge(env.protocol)
 
-        blocklist_records = [
-            record for record in caplog.records if "device is blocklisted" in record.message
-        ]
-        assert len(blocklist_records) == 2
+    assert env.manager.get_bridge(BASE_ID) is None
 
-    def test_irrelevant_state_update_does_not_schedule_evaluation(self) -> None:
-        """Test playback state updates do not re-evaluate bridge policy."""
-        manager, mass, cast_player = self._make_cast_environment()
 
-        manager._on_player_state_updated(cast_player, {"volume_level": (20, 30)})
+async def test_no_bridge_for_an_object_that_is_not_the_attached_one() -> None:
+    """An object the controller does not hold under its id gets no bridge."""
+    env = _Environment()
+    del env.protocols[BASE_ID]
 
-        mass.create_task.assert_not_called()
+    await env.manager.evaluate_bridge(env.protocol)
 
-    def test_relevant_cast_state_update_schedules_evaluation(self) -> None:
-        """Test device policy changes re-evaluate the affected Cast bridge."""
-        manager, mass, cast_player = self._make_cast_environment()
+    assert env.manager.get_bridge(BASE_ID) is None
 
-        manager._on_player_state_updated(
-            cast_player, {"device_info.model": ("Old Model", "New Model")}
-        )
 
-        mass.create_task.assert_called_once_with(
-            manager._process_pending_bridge_evaluations,
-            cast_player.player_id,
-            task_id="evaluate_chromecast_sendspin_bridge_cc_player",
-        )
+async def test_no_bridge_without_sendspin() -> None:
+    """Without the Sendspin provider there is no server to register a bridge with."""
+    env = _Environment()
+    env.mass.get_provider = MagicMock(return_value=None)
 
-    def test_parent_protocol_update_schedules_evaluation(self) -> None:
-        """Test protocol changes on a parent re-evaluate its Cast bridge."""
-        manager, mass, _ = self._make_cast_environment()
-        parent = MagicMock()
-        parent.player_id = "parent_1"
-        parent.protocol_parent_id = None
+    await env.manager.evaluate_bridge(env.protocol)
 
-        manager._on_player_state_updated(parent, {"output_protocols": ((), ("airplay",))})
+    assert env.manager.get_bridge(BASE_ID) is None
 
-        mass.create_task.assert_called_once()
 
-    def test_unregistered_parent_schedules_evaluation(self) -> None:
-        """Test removal of a protocol parent re-evaluates its Cast bridge."""
-        manager, mass, _ = self._make_cast_environment()
-        mass.players.get_player.return_value = None
-        event = MagicMock()
-        event.object_id = "parent_1"
+async def test_bridge_stops_when_its_protocol_is_detached() -> None:
+    """A device that is gone, a disabled player or an unloading provider takes the bridge along."""
+    env = _Environment()
+    await env.manager.evaluate_bridge(env.protocol)
+    bridge = env.manager.get_bridge(BASE_ID)
+    assert bridge is not None
 
-        manager._on_player_unregistered(event)
+    env.detach(env.protocol)
+    await asyncio.sleep(0)
 
-        mass.create_task.assert_called_once()
+    assert env.manager.get_bridge(BASE_ID) is None
+    assert bridge.stopped
+    env.mass.players.remove_protocol.assert_not_awaited()
 
-    def test_registered_player_event_does_not_duplicate_evaluation(self) -> None:
-        """Test regular player events remain on the filtered state-update path."""
-        manager, mass, _ = self._make_cast_environment()
-        mass.players.get_player.return_value = MagicMock()
-        event = MagicMock()
-        event.object_id = "parent_1"
 
-        manager._on_player_unregistered(event)
+async def test_protocol_attached_again_gets_a_new_bridge() -> None:
+    """The bridge of a protocol found again is built anew, after the old one went."""
+    env = _Environment()
+    await env.manager.evaluate_bridge(env.protocol)
+    old_bridge = env.manager.get_bridge(BASE_ID)
+    assert old_bridge is not None
 
-        mass.create_task.assert_not_called()
+    env.detach(env.protocol)
+    new_protocol = env.attach(BASE_ID)
+    await env.manager.evaluate_bridge(new_protocol)
 
-    @pytest.mark.asyncio
-    async def test_update_during_evaluation_triggers_trailing_reconciliation(self) -> None:
-        """Test a policy update during reconciliation is processed afterward."""
-        manager, mass, cast_player = self._make_cast_environment()
-        mass.players.get_player.return_value = cast_player
-        evaluation_count = 0
+    new_bridge = env.manager.get_bridge(BASE_ID)
+    assert old_bridge.stopped
+    assert new_bridge is not None
+    assert new_bridge.protocol is new_protocol
 
-        async def evaluate_bridge(player: Any) -> None:
-            nonlocal evaluation_count
-            evaluation_count += 1
-            if evaluation_count == 1:
-                manager._pending_bridge_evaluations.add(player.player_id)
 
-        evaluate_mock = AsyncMock(side_effect=evaluate_bridge)
-        manager.evaluate_bridge = evaluate_mock  # type: ignore[method-assign]
-        manager._pending_bridge_evaluations.add(cast_player.player_id)
+async def test_bridge_stops_when_its_output_is_switched_off() -> None:
+    """The user switching the Sendspin output off takes the bridge away, its config stays."""
+    env = _Environment()
+    await env.manager.evaluate_bridge(env.protocol)
+    bridge = env.manager.get_bridge(BASE_ID)
+    assert bridge is not None
 
-        await manager._process_pending_bridge_evaluations(cast_player.player_id)
+    env.store_client(enabled=False)
+    env.unwanted.add(CLIENT_ID)
+    # what the Sendspin protocol of the bridge asks for when it is detached
+    await evaluate_bridge_of(env.mass, BASE_ID)
 
         assert evaluate_mock.await_count == 2
         assert not manager._pending_bridge_evaluations

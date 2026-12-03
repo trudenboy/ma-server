@@ -10,9 +10,16 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Protocol
 
-from deezer_python_gql import GraphQLClientGraphQLMultiError
-from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MediaNotFoundError, UnsupportedFeaturedException
+from aiohttp import ClientError
+from deezer_python_gql import GraphQLClientError, GraphQLClientGraphQLMultiError
+from music_assistant_models.enums import ExternalID, MediaType
+from music_assistant_models.errors import (
+    InvalidDataError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    RetriesExhausted,
+    UnsupportedFeaturedException,
+)
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -28,11 +35,21 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.external_ids import (
+    barcode_to_upc,
+    is_valid_barcode,
+    is_valid_isrc,
+    normalize_external_id,
+)
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
 
 from .constants import (
     AUDIOBOOK_CHAPTERS_PAGE_SIZE,
+    AUDIOBOOK_METADATA_VERSION,
+    AUTHOR_ARTIST_PREFIX,
+    AUTHOR_NEWEST_RELEASES,
+    BOOKMARKS_CACHE_SECONDS,
     FAVORITES_PAGE_SIZE,
     PERSONAL_ALBUM_PREFIX,
     PERSONAL_ARTIST_PREFIX,
@@ -46,6 +63,9 @@ from .parsers import (
     parse_audiobook,
     parse_audiobook_chapters,
     parse_audiobook_from_album,
+    parse_audiobook_from_chapter,
+    parse_author,
+    parse_bookmark_time,
     parse_date,
     parse_gw_track,
     parse_playlist,
@@ -56,6 +76,9 @@ from .parsers import (
 )
 
 if TYPE_CHECKING:
+    from deezer_python_gql.generated.get_artist import GetArtistArtistAlbumsEdgesNode
+    from deezer_python_gql.generated.search import SearchSearchResultsArtistsEdgesNode
+
     from .provider import DeezerProvider
 
 
@@ -93,60 +116,184 @@ class DeezerMediaManager:
         self.instance_id = provider.instance_id
         self.domain = provider.domain
         self.logger = provider.logger
-        self._audiobook_ids_in_favorites: set[str] | None = None
 
-    # -- Pagination helper --
+    # -- External ID lookups --
 
-    async def _iter_paged(
-        self,
-        fetch: Callable[..., Awaitable[Any]],
-        extract: Callable[..., _Connection | None],
-    ) -> AsyncGenerator[Any]:
-        """Iterate a cursor-paginated connection, yielding edges with non-null nodes."""
-        cursor: str | None = None
-        while True:
-            result = await fetch(first=FAVORITES_PAGE_SIZE, after=cursor)
-            if result is None:
-                break
-            connection = extract(result)
-            if connection is None:
-                break
-            for edge in connection.edges:
-                if edge.node is not None:
-                    yield edge
-            if not connection.page_info.has_next_page:
-                break
-            cursor = connection.page_info.end_cursor
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Retrieve a track by ISRC."""
+        if external_id_type != ExternalID.ISRC or not is_valid_isrc(external_id):
+            return None
+        isrc = normalize_external_id(ExternalID.ISRC, external_id)
+        try:
+            track_id = await self.provider.rest_client.get_item_id(isrc, ExternalID.ISRC)
+            if track_id is None:
+                return None
+            track = await self.get_track(track_id)
+        except (
+            ClientError,
+            GraphQLClientError,
+            InvalidDataError,
+            RetriesExhausted,
+            TimeoutError,
+        ) as err:
+            raise ProviderUnavailableError(f"Deezer track lookup failed: {err}") from err
+        track_isrcs = {
+            normalize_external_id(kind, value)
+            for kind, value in track.external_ids
+            if kind == ExternalID.ISRC
+        }
+        if track.item_id != track_id:
+            raise MediaNotFoundError(f"Deezer returned track {track.item_id} instead of {track_id}")
+        if track_isrcs and isrc not in track_isrcs:
+            raise MediaNotFoundError(f"Deezer track {track_id} does not match ISRC {isrc}")
+        if not track_isrcs:
+            track.external_ids.add((ExternalID.ISRC, isrc))
+        return track
 
-    # -- Personal songs cache --
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Retrieve an album by barcode (UPC/EAN)."""
+        if external_id_type != ExternalID.BARCODE or not is_valid_barcode(external_id):
+            return None
+        upc = barcode_to_upc(external_id)
+        try:
+            album_id = await self.provider.rest_client.get_item_id(upc, ExternalID.BARCODE)
+            if album_id is None:
+                return None
+            album = await self.get_album(album_id)
+        except (
+            ClientError,
+            GraphQLClientError,
+            InvalidDataError,
+            RetriesExhausted,
+            TimeoutError,
+        ) as err:
+            raise ProviderUnavailableError(f"Deezer album lookup failed: {err}") from err
+        if album.item_id != album_id:
+            raise MediaNotFoundError(f"Deezer returned album {album.item_id} instead of {album_id}")
+        album.external_ids.add((ExternalID.BARCODE, normalize_external_id(ExternalID.BARCODE, upc)))
+        return album
 
-    @use_cache(3600 * 24)
-    async def _get_personal_songs(self) -> list[dict[str, Any]]:
-        """Fetch all user-uploaded personal songs via the GW API (cached 24h)."""
-        all_songs: list[dict[str, Any]] = []
-        start = 0
-        page_size = 500
-        while True:
-            results = await self.provider.gw_client.get_personal_songs(start=start, nb=page_size)
-            data: list[dict[str, Any]] = results.get("data", [])
-            all_songs.extend(data)
-            if len(data) < page_size:
-                break
-            start += page_size
-        return all_songs
+    # -- Recommendation bans --
+
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """
+        Ban or unban a track or artist from the user's Deezer recommendations.
+
+        A like only lifts an earlier ban, adding the item to the Deezer favorites is
+        library_add's job. Deezer can't ban albums.
+
+        :param prov_item_id: The Deezer id of the track or artist.
+        :param media_type: Media type of the item.
+        :param favorite: False to ban, True or None to unban.
+        """
+        # an author is the same artist on Deezer
+        prov_item_id = prov_item_id.removeprefix(AUTHOR_ARTIST_PREFIX)
+        if media_type == MediaType.TRACK and favorite is False:
+            await self.provider.gql_client.ban_track_from_recommendation(track_id=prov_item_id)
+        elif media_type == MediaType.TRACK:
+            await self.provider.gql_client.unban_track_from_recommendation(track_id=prov_item_id)
+        elif media_type == MediaType.ARTIST and favorite is False:
+            await self.provider.gql_client.ban_artist_from_recommendation(artist_id=prov_item_id)
+        elif media_type == MediaType.ARTIST:
+            await self.provider.gql_client.unban_artist_from_recommendation(artist_id=prov_item_id)
+
+    # -- Playlist reorder --
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of a playlist to another position (both 1-based)."""
+        playlist_tracks = await self.provider.browse_manager.get_playlist_tracks(
+            prov_playlist_id, 0
+        )
+        positions = [track.position for track in playlist_tracks]
+        if from_position not in positions or to_position not in positions:
+            msg = f"Position out of range for a playlist of {len(positions)} track(s)"
+            raise InvalidDataError(msg)
+        track_ids = [track.item_id for track in playlist_tracks]
+        to_index = positions.index(to_position)
+        track_id = track_ids.pop(positions.index(from_position))
+        track_ids.insert(to_index, track_id)
+        # Deezer places the track behind another one, or at the top without one
+        result = await self.provider.gql_client.move_track_in_playlist(
+            playlist_id=prov_playlist_id,
+            track_id=track_id,
+            after_track_id=track_ids[to_index - 1] if to_index else None,
+        )
+        if not result.move_status:
+            msg = f"Deezer did not move track {track_id} in playlist {prov_playlist_id}"
+            raise InvalidDataError(msg)
+        await self.provider.browse_manager.invalidate_playlist_cache(prov_playlist_id)
+
+    # -- Audiobook authors --
+
+    @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
+    async def get_author_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:
+        """Get audiobooks by an author."""
+        artist_id = prov_artist_id.removeprefix(AUTHOR_ARTIST_PREFIX)
+        releases, audiobook_ids = await self._get_artist_releases(artist_id)
+        return [
+            parse_audiobook_from_album(self.provider, node)
+            for node in releases
+            if node.id in audiobook_ids
+        ]
+
+    @use_cache(BOOKMARKS_CACHE_SECONDS)
+    async def get_podcast_bookmarks(self) -> dict[str, tuple[bool, int, str]]:
+        """Return the account's podcast episode bookmarks as (played, position in ms, saved at)."""
+        return await fetch_all_bookmarks(self.provider.gql_client)
 
     # -- Library retrieval --
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve all library artists from Deezer."""
-        async for edge in self._iter_paged(
-            self.provider.gql_client.get_favorite_artists,
-            lambda r: r.user_favorites.artists,
-        ):
-            item = parse_artist(self.provider, edge.node)
-            if edge.favorited_at:
-                item.date_added = parse_date(edge.favorited_at)
-            yield item
+        edges = [
+            edge
+            async for edge in self._iter_paged(
+                self.provider.gql_client.get_favorite_artists,
+                lambda r: r.user_favorites.artists,
+            )
+        ]
+        try:
+            authors, authors_without_music = await self._get_authors(
+                {
+                    edge.node.id: [
+                        release.node.id for release in edge.node.albums.edges if release.node
+                    ]
+                    for edge in edges
+                }
+            )
+        except (
+            ClientError,
+            GraphQLClientError,
+            InvalidDataError,
+            RetriesExhausted,
+            TimeoutError,
+        ) as err:
+            # without the check the type is unknown, so the library stays as it is
+            self.provider.report_skipped_sync_item(MediaType.ARTIST, None, err)
+            edges, authors, authors_without_music = [], set(), set()
+        seen_author_ids: set[str] = set()
+        for edge in edges:
+            singer = parse_artist(self.provider, edge.node)
+            # one Deezer favorite is the artist and, with audiobooks, also the author
+            items = [] if edge.node.id in authors_without_music else [singer]
+            if edge.node.id in authors:
+                favorite_author = parse_author(
+                    self.provider, edge.node.id, edge.node.name, singer.metadata, singer.favorite
+                )
+                seen_author_ids.add(favorite_author.item_id)
+                items.append(favorite_author)
+            for item in items:
+                if edge.favorited_at:
+                    item.date_added = parse_date(edge.favorited_at)
+                yield item
         # Also include artists from user-uploaded personal songs
         personal_songs = await self._get_personal_songs()
         seen_artist_names: set[str] = set()
@@ -156,29 +303,12 @@ class DeezerMediaManager:
                 if isinstance(artist, Artist) and artist.name not in seen_artist_names:
                     seen_artist_names.add(artist.name)
                     yield artist
-
-    async def _get_audiobook_ids_in_albums(self) -> set[str]:
-        """Identify which favorite album IDs are actually audiobooks."""
-        # Deezer stores audiobook favorites in the albums list, not in the
-        # dedicated (deprecated) audiobook favorites endpoint. We use
-        # check_audiobook_ids to tell them apart. Result is cached for the
-        # lifetime of this manager instance so both get_library_albums and
-        # get_library_audiobooks can share it without extra API calls.
-        if self._audiobook_ids_in_favorites is not None:
-            return self._audiobook_ids_in_favorites
-        album_ids: list[str] = []
-        async for edge in self._iter_paged(
-            self.provider.gql_client.get_favorite_albums,
-            lambda r: r.user_favorites.albums,
-        ):
-            album_ids.append(edge.node.id)
-        if not album_ids:
-            self._audiobook_ids_in_favorites = set()
-        else:
-            self._audiobook_ids_in_favorites = await self.provider.gql_client.check_audiobook_ids(
-                album_ids
-            )
-        return self._audiobook_ids_in_favorites
+        # Authors come and go with the audiobooks in the library
+        async for audiobook in self.get_library_audiobooks():
+            for author in audiobook.authors:
+                if isinstance(author, Artist) and author.item_id not in seen_author_ids:
+                    seen_author_ids.add(author.item_id)
+                    yield author
 
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Retrieve all library albums from Deezer."""
@@ -190,16 +320,12 @@ class DeezerMediaManager:
             lambda r: r.user_favorites.albums,
         ):
             all_edges.append(edge)
-        # Populate the favorites-audiobook cache (shared with get_library_audiobooks)
-        if self._audiobook_ids_in_favorites is None:
-            album_ids = [edge.node.id for edge in all_edges]
-            self._audiobook_ids_in_favorites = (
-                await self.provider.gql_client.check_audiobook_ids(album_ids)
-                if album_ids
-                else set()
-            )
+        album_ids = [edge.node.id for edge in all_edges]
+        audiobook_ids = (
+            await self.provider.gql_client.check_audiobook_ids(album_ids) if album_ids else set()
+        )
         for edge in all_edges:
-            if edge.node.id in self._audiobook_ids_in_favorites:
+            if edge.node.id in audiobook_ids:
                 continue
             item = parse_album(self.provider, edge.node)
             if edge.favorited_at:
@@ -300,6 +426,8 @@ class DeezerMediaManager:
         self.logger.debug("search called with media_types=%s", media_types)
         need_albums = MediaType.ALBUM in media_types
         need_audiobooks = MediaType.AUDIOBOOK in media_types
+        # the audiobook hits also tell which artists are authors
+        find_audiobooks = need_audiobooks or MediaType.ARTIST in media_types
 
         # Try with full limit first; on complexity error, retry with reduced limits.
         attempts = [limit, max(limit // 2, 5), 5]
@@ -309,7 +437,7 @@ class DeezerMediaManager:
                 result = await self.provider.gql_client.search(
                     query=search_query,
                     tracks_first=attempt_limit if MediaType.TRACK in media_types else 0,
-                    albums_first=attempt_limit if (need_albums or need_audiobooks) else 0,
+                    albums_first=attempt_limit if (need_albums or find_audiobooks) else 0,
                     artists_first=attempt_limit if MediaType.ARTIST in media_types else 0,
                     playlists_first=attempt_limit if MediaType.PLAYLIST in media_types else 0,
                     livestreams_first=attempt_limit if MediaType.RADIO in media_types else 0,
@@ -330,36 +458,63 @@ class DeezerMediaManager:
         search_results = SearchResults()
         if result is None:
             return search_results
+        track_nodes = (
+            [e.node for e in result.results.tracks.edges if e.node is not None]
+            if MediaType.TRACK in media_types
+            else []
+        )
+        album_nodes = (
+            [e.node for e in result.results.albums.edges if e.node is not None]
+            if need_albums or find_audiobooks
+            else []
+        )
+        check_ids: list[str] = []
+        if find_audiobooks:
+            # chapters of an audiobook count as tracks on Deezer
+            check_ids = [n.id for n in album_nodes]
+            check_ids += [n.album.id for n in track_nodes if n.album is not None]
+        audiobook_ids = (
+            await self.provider.gql_client.check_audiobook_ids(list(dict.fromkeys(check_ids)))
+            if check_ids
+            else set()
+        )
         if MediaType.TRACK in media_types:
             search_results.tracks = [
-                parse_track(self.provider, edge.node)
-                for edge in result.results.tracks.edges
-                if edge.node is not None
+                parse_track(self.provider, n)
+                for n in track_nodes
+                if not need_audiobooks or n.album is None or n.album.id not in audiobook_ids
             ]
-        if need_albums or need_audiobooks:
-            album_nodes = [e.node for e in result.results.albums.edges if e.node is not None]
-            if album_nodes and need_audiobooks:
-                album_ids = [n.id for n in album_nodes]
-                audiobook_ids = await self.provider.gql_client.check_audiobook_ids(album_ids)
-                if need_albums:
-                    search_results.albums = [
-                        parse_album(self.provider, n)
-                        for n in album_nodes
-                        if n.id not in audiobook_ids
-                    ]
-                search_results.audiobooks = [
-                    parse_audiobook_from_album(self.provider, n)
-                    for n in album_nodes
-                    if n.id in audiobook_ids
-                ]
-            elif need_albums:
-                search_results.albums = [parse_album(self.provider, n) for n in album_nodes]
+        if need_albums:
+            search_results.albums = [
+                parse_album(self.provider, n)
+                for n in album_nodes
+                if not need_audiobooks or n.id not in audiobook_ids
+            ]
+        audiobooks = [
+            parse_audiobook_from_album(self.provider, n)
+            for n in album_nodes
+            if n.id in audiobook_ids
+        ]
+        # a chapter found leads to its audiobook
+        known = {audiobook.item_id for audiobook in audiobooks}
+        for node in track_nodes:
+            if node.album is None or node.album.id not in audiobook_ids - known:
+                continue
+            known.add(node.album.id)
+            audiobooks.append(parse_audiobook_from_chapter(self.provider, node))
+        if need_audiobooks:
+            search_results.audiobooks = audiobooks
         if MediaType.ARTIST in media_types:
-            search_results.artists = [
-                parse_artist(self.provider, edge.node)
-                for edge in result.results.artists.edges
-                if edge.node is not None
-            ]
+            author_ids = {
+                author.item_id
+                for audiobook in audiobooks
+                for author in audiobook.authors
+                if isinstance(author, Artist)
+            }
+            search_results.artists = await self._search_artists(
+                [edge.node for edge in result.results.artists.edges if edge.node is not None],
+                author_ids,
+            )
         if MediaType.PLAYLIST in media_types:
             search_results.playlists = [
                 parse_playlist(self.provider, edge.node)
@@ -398,6 +553,8 @@ class DeezerMediaManager:
         if result is None:
             raise MediaNotFoundError(f"Artist {prov_artist_id} not found on Deezer")
         item = parse_artist(self.provider, result)
+        if prov_artist_id.startswith(AUTHOR_ARTIST_PREFIX):
+            item = parse_author(self.provider, result.id, result.name, item.metadata, item.favorite)
         apply_web_url(item, result)
         return item
 
@@ -489,7 +646,7 @@ class DeezerMediaManager:
         )
         return parse_podcast_episode(self.provider, result, podcast_mapping, 0, podcast_image_url)
 
-    @use_cache(3600 * 24 * 30, allow_expired_cache=True)
+    @use_cache(3600 * 24 * 30, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """Get full audiobook details by id."""
         result = await self.provider.gql_client.get_audiobook(
@@ -541,13 +698,229 @@ class DeezerMediaManager:
         episodes = await self._fetch_podcast_episodes(prov_podcast_id)
         if not episodes:
             return
-        bookmarks = await fetch_all_bookmarks(self.provider.gql_client)
+        bookmarks = await self.get_podcast_bookmarks()
         for ep in episodes:
             ep.fully_played = False
             ep.resume_position_ms = 0
+            ep.resume_position_timestamp = None
             if ep.item_id in bookmarks:
                 ep.fully_played, ep.resume_position_ms, _ = bookmarks[ep.item_id]
             yield ep
+
+    @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get albums by an artist."""
+        if prov_artist_id.startswith((PERSONAL_ARTIST_PREFIX, AUTHOR_ARTIST_PREFIX)):
+            # Personal artist has no real Deezer artist page, an author has audiobooks
+            return []
+        releases, audiobook_ids = await self._get_artist_releases(prov_artist_id)
+        return [
+            parse_album(self.provider, node) for node in releases if node.id not in audiobook_ids
+        ]
+
+    async def get_artist_topalbums(self, prov_artist_id: str) -> list[Album]:
+        """Get top albums of an artist, ranked by popularity."""
+        albums = await self.get_artist_albums(prov_artist_id)
+        return sorted(albums, key=lambda album: album.metadata.popularity or 0, reverse=True)
+
+    @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get top tracks of an artist."""
+        if prov_artist_id.startswith((PERSONAL_ARTIST_PREFIX, AUTHOR_ARTIST_PREFIX)):
+            # Personal artist has no real Deezer artist page, an author has audiobooks
+            return []
+        result = await self.provider.gql_client.get_artist(artist_id=prov_artist_id)
+        if result is None or result.top_tracks is None:
+            return []
+        all_edges = list(result.top_tracks.edges)
+        while result.top_tracks is not None and result.top_tracks.page_info.has_next_page:
+            result = await self.provider.gql_client.get_artist(
+                artist_id=prov_artist_id,
+                top_tracks_after=result.top_tracks.page_info.end_cursor,
+            )
+            if result is None or result.top_tracks is None:
+                break
+            all_edges.extend(result.top_tracks.edges)
+        tracks = [edge.node for edge in all_edges if edge.node is not None]
+        # chapters of an audiobook count as tracks on Deezer
+        audiobook_ids = await self.provider.gql_client.check_audiobook_ids(
+            list({track.album.id for track in tracks if track.album is not None})
+        )
+        return [
+            parse_track(self.provider, track)
+            for track in tracks
+            if track.album is None or track.album.id not in audiobook_ids
+        ]
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
+        """Retrieve a dynamic list of tracks based on the provided item."""
+        result = await self.provider.gql_client.get_similar_tracks(track_id=prov_track_id, nb=limit)
+        if result is None:
+            return []
+        return [parse_track(self.provider, t) for t in result.recommended_tracks if t is not None]
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
+        """Retrieve a list of artists similar to the provided artist."""
+        if prov_artist_id.startswith((PERSONAL_ARTIST_PREFIX, AUTHOR_ARTIST_PREFIX)):
+            return []
+        result = await self.provider.gql_client.get_similar_artists(
+            artist_id=prov_artist_id, first=limit
+        )
+        if result is None or result.related_artist is None:
+            return []
+        return [
+            parse_artist(self.provider, edge.node)
+            for edge in result.related_artist.edges
+            if edge.node is not None
+        ]
+
+    # -- Library mutations --
+
+    async def library_add(self, item: MediaItemType) -> bool:
+        """Add an item to the provider's library/favorites."""
+        if item.media_type == MediaType.ARTIST:
+            # an author is the same artist on Deezer
+            await self.provider.gql_client.add_artist_to_favorite(
+                artist_id=item.item_id.removeprefix(AUTHOR_ARTIST_PREFIX)
+            )
+        elif item.media_type == MediaType.ALBUM:
+            await self.provider.gql_client.add_album_to_favorite(album_id=item.item_id)
+        elif item.media_type == MediaType.TRACK:
+            await self.provider.gql_client.add_track_to_favorite(track_id=item.item_id)
+        elif item.media_type == MediaType.PLAYLIST:
+            await self.provider.gql_client.add_playlist_to_favorite(playlist_id=item.item_id)
+        elif item.media_type == MediaType.PODCAST:
+            await self.provider.gql_client.add_podcast_to_favorite(podcast_id=item.item_id)
+        elif item.media_type == MediaType.AUDIOBOOK:
+            await self.provider.gql_client.add_album_to_favorite(album_id=item.item_id)
+        else:
+            raise UnsupportedFeaturedException(
+                f"Unsupported media type for library_add: {item.media_type}"
+            )
+        return True
+
+    async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """Remove an item from the provider's library/favorites."""
+        if media_type == MediaType.ARTIST:
+            artist_id = prov_item_id.removeprefix(AUTHOR_ARTIST_PREFIX)
+            # an author is the same artist on Deezer, unless only an audiobook lists it
+            if artist_id == prov_item_id or await self._is_favorite_author(artist_id):
+                await self.provider.gql_client.remove_artist_from_favorite(artist_id=artist_id)
+        elif media_type == MediaType.ALBUM:
+            await self.provider.gql_client.remove_album_from_favorite(album_id=prov_item_id)
+        elif media_type == MediaType.TRACK:
+            await self.provider.gql_client.remove_track_from_favorite(track_id=prov_item_id)
+        elif media_type == MediaType.PLAYLIST:
+            await self.provider.gql_client.remove_playlist_from_favorite(playlist_id=prov_item_id)
+        elif media_type == MediaType.PODCAST:
+            await self.provider.gql_client.remove_podcast_from_favorite(podcast_id=prov_item_id)
+        elif media_type == MediaType.AUDIOBOOK:
+            await self.provider.gql_client.remove_album_from_favorite(album_id=prov_item_id)
+        else:
+            raise UnsupportedFeaturedException(
+                f"Unsupported media type for library_remove: {media_type}"
+            )
+        return True
+
+    # -- Playlist CRUD --
+
+    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
+        """Add track(s) to playlist."""
+        await self.provider.gql_client.add_tracks_to_playlist(
+            playlist_id=prov_playlist_id, track_ids=prov_track_ids
+        )
+        await self.provider.browse_manager.invalidate_playlist_cache(prov_playlist_id)
+
+    async def remove_playlist_tracks(
+        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
+    ) -> None:
+        """Remove track(s) from playlist."""
+        playlist_tracks = await self.provider.browse_manager.get_playlist_tracks(
+            prov_playlist_id, 0
+        )
+        track_ids = [
+            track.item_id for track in playlist_tracks if track.position in positions_to_remove
+        ]
+        if track_ids:
+            await self.provider.gql_client.remove_tracks_from_playlist(
+                playlist_id=prov_playlist_id, track_ids=track_ids
+            )
+            await self.provider.browse_manager.invalidate_playlist_cache(prov_playlist_id)
+
+    async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
+        """Create a new playlist on provider with given name."""
+        result = await self.provider.gql_client.create_playlist(
+            title=name, is_private=False, is_collaborative=False
+        )
+        if result.playlist is None:
+            msg = f"Failed to create playlist '{name}' on Deezer"
+            raise MediaNotFoundError(msg)
+        playlist = await self.provider.gql_client.get_playlist(playlist_id=result.playlist.id)
+        if playlist is None:
+            msg = f"Created playlist {result.playlist.id} not found on Deezer"
+            raise MediaNotFoundError(msg)
+        return parse_playlist(self.provider, playlist, is_editable=True)
+
+    # -- Pagination helper --
+
+    async def _iter_paged(
+        self,
+        fetch: Callable[..., Awaitable[Any]],
+        extract: Callable[..., _Connection | None],
+    ) -> AsyncGenerator[Any]:
+        """Iterate a cursor-paginated connection, yielding edges with non-null nodes."""
+        cursor: str | None = None
+        while True:
+            result = await fetch(first=FAVORITES_PAGE_SIZE, after=cursor)
+            if result is None:
+                break
+            connection = extract(result)
+            if connection is None:
+                break
+            for edge in connection.edges:
+                if edge.node is not None:
+                    yield edge
+            if not connection.page_info.has_next_page:
+                break
+            cursor = connection.page_info.end_cursor
+
+    # -- Personal songs cache --
+
+    @use_cache(3600 * 24)
+    async def _get_personal_songs(self) -> list[dict[str, Any]]:
+        """Fetch all user-uploaded personal songs via the GW API (cached 24h)."""
+        all_songs: list[dict[str, Any]] = []
+        start = 0
+        page_size = 500
+        while True:
+            results = await self.provider.gw_client.get_personal_songs(start=start, nb=page_size)
+            data: list[dict[str, Any]] = results.get("data", [])
+            all_songs.extend(data)
+            if len(data) < page_size:
+                break
+            start += page_size
+        return all_songs
+
+    # -- Library retrieval --
+
+    async def _get_audiobook_ids_in_albums(self) -> set[str]:
+        """Identify which favorite album IDs are actually audiobooks."""
+        # Deezer stores audiobook favorites in the albums list, not in the
+        # dedicated (deprecated) audiobook favorites endpoint. We use
+        # check_audiobook_ids to tell them apart.
+        album_ids: list[str] = []
+        async for edge in self._iter_paged(
+            self.provider.gql_client.get_favorite_albums,
+            lambda r: r.user_favorites.albums,
+        ):
+            album_ids.append(edge.node.id)
+        if not album_ids:
+            return set()
+        return await self.provider.gql_client.check_audiobook_ids(album_ids)
+
+    # -- Content getters --
 
     @use_cache(3600)
     async def _fetch_podcast_episodes(self, prov_podcast_id: str) -> list[PodcastEpisode]:
@@ -618,19 +991,43 @@ class DeezerMediaManager:
             episode.position = position
         return episodes
 
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True)
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get albums by an artist."""
-        if prov_artist_id.startswith(PERSONAL_ARTIST_PREFIX):
-            # Personal artist has no real Deezer artist page
-            return []
-        result = await self.provider.gql_client.get_artist(artist_id=prov_artist_id)
+    # -- Helpers --
+
+    @staticmethod
+    def _get_personal_song(song_id: str, personal_songs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Find a user upload in the supplied personal songs."""
+        for song in personal_songs:
+            if str(song["SNG_ID"]) == song_id:
+                return song
+        raise MediaNotFoundError(f"Personal song {song_id} not found")
+
+    def _get_personal_albums(
+        self, personal_songs: list[dict[str, Any]]
+    ) -> dict[tuple[str, tuple[str, ...]], Album]:
+        """Group uploaded albums and collect their artwork from the supplied songs."""
+        personal_albums: dict[tuple[str, tuple[str, ...]], Album] = {}
+        for song in personal_songs:
+            track = parse_gw_track(self.provider, song)
+            if not isinstance(track.album, Album):
+                continue
+            album_key = (track.album.name, tuple(artist.name for artist in track.album.artists))
+            if album_key in personal_albums:
+                personal_albums[album_key].metadata.update(track.album.metadata)
+            else:
+                personal_albums[album_key] = track.album
+        return personal_albums
+
+    async def _get_artist_releases(
+        self, artist_id: str
+    ) -> tuple[list[GetArtistArtistAlbumsEdgesNode], set[str]]:
+        """Get the newest releases of an artist and the ids of those that are audiobooks."""
+        result = await self.provider.gql_client.get_artist(artist_id=artist_id)
         if result is None:
-            return []
+            return [], set()
         all_edges = list(result.albums.edges)
         while result.albums.page_info.has_next_page and len(all_edges) < ARTIST_ALBUMS_LIMIT:
             result = await self.provider.gql_client.get_artist(
-                artist_id=prov_artist_id,
+                artist_id=artist_id,
                 albums_after=result.albums.page_info.end_cursor,
             )
             if result is None:
@@ -648,70 +1045,71 @@ class DeezerMediaManager:
         return sorted(albums, key=lambda album: album.metadata.popularity or 0, reverse=True)
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get top tracks of an artist."""
-        if prov_artist_id.startswith(PERSONAL_ARTIST_PREFIX):
-            # Personal artist has no real Deezer artist page
-            return []
-        result = await self.provider.gql_client.get_artist(artist_id=prov_artist_id)
-        if result is None or result.top_tracks is None:
-            return []
-        all_edges = list(result.top_tracks.edges)
-        while result.top_tracks is not None and result.top_tracks.page_info.has_next_page:
-            result = await self.provider.gql_client.get_artist(
-                artist_id=prov_artist_id,
-                top_tracks_after=result.top_tracks.page_info.end_cursor,
-            )
-            if result is None or result.top_tracks is None:
-                break
-            all_edges.extend(result.top_tracks.edges)
-        return [
-            parse_track(self.provider, edge.node) for edge in all_edges if edge.node is not None
-        ]
-
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
-        """Retrieve a dynamic list of tracks based on the provided item."""
-        result = await self.provider.gql_client.get_similar_tracks(track_id=prov_track_id, nb=limit)
+    async def _is_author_only(self, artist_id: str) -> bool:
+        """Tell whether a Deezer artist has audiobooks but no music."""
+        result = await self.provider.gql_client.get_artist(artist_id=artist_id)
         if result is None:
-            return []
-        return [parse_track(self.provider, t) for t in result.recommended_tracks if t is not None]
+            return False
+        release_ids = [edge.node.id for edge in result.albums.edges if edge.node is not None]
+        _, authors_without_music = await self._get_authors({artist_id: release_ids})
+        return artist_id in authors_without_music
 
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
-        """Retrieve a list of artists similar to the provided artist."""
-        if prov_artist_id.startswith(PERSONAL_ARTIST_PREFIX):
-            return []
-        result = await self.provider.gql_client.get_similar_artists(
-            artist_id=prov_artist_id, first=limit
+    async def _is_favorite_author(self, artist_id: str) -> bool:
+        """Tell whether a Deezer artist is in the library as author through its favorite."""
+        result = await self.provider.gql_client.get_artist(artist_id=artist_id)
+        if result is None or not result.is_favorite:
+            return False
+        release_ids = [edge.node.id for edge in result.albums.edges if edge.node is not None]
+        authors, _ = await self._get_authors({artist_id: release_ids})
+        return artist_id in authors
+
+    async def _get_authors(self, releases: dict[str, list[str]]) -> tuple[set[str], set[str]]:
+        """Return the artists with an audiobook among their newest releases, and those without music."""
+        check_audiobook_ids = self.provider.gql_client.check_audiobook_ids
+        newest = await check_audiobook_ids(
+            [i for ids in releases.values() for i in ids[:AUTHOR_NEWEST_RELEASES]]
         )
-        if result is None or result.related_artist is None:
-            return []
-        return [
-            parse_artist(self.provider, edge.node)
-            for edge in result.related_artist.edges
-            if edge.node is not None
-        ]
+        authors = {
+            artist_id
+            for artist_id, ids in releases.items()
+            if newest.intersection(ids[:AUTHOR_NEWEST_RELEASES])
+        }
+        # only an author needs the other releases checked
+        audiobooks = newest | await check_audiobook_ids(
+            [
+                i
+                for artist_id in releases
+                if artist_id in authors
+                for i in releases[artist_id][AUTHOR_NEWEST_RELEASES:]
+            ]
+        )
+        return authors, {a for a in authors if set(releases[a]) <= audiobooks}
 
-    # -- Library mutations --
-
-    async def library_add(self, item: MediaItemType) -> bool:
-        """Add an item to the provider's library/favorites."""
-        if item.media_type == MediaType.ARTIST:
-            await self.provider.gql_client.add_artist_to_favorite(artist_id=item.item_id)
-        elif item.media_type == MediaType.ALBUM:
-            await self.provider.gql_client.add_album_to_favorite(album_id=item.item_id)
-        elif item.media_type == MediaType.TRACK:
-            await self.provider.gql_client.add_track_to_favorite(track_id=item.item_id)
-        elif item.media_type == MediaType.PLAYLIST:
-            await self.provider.gql_client.add_playlist_to_favorite(playlist_id=item.item_id)
-        elif item.media_type == MediaType.PODCAST:
-            await self.provider.gql_client.add_podcast_to_favorite(podcast_id=item.item_id)
-        elif item.media_type == MediaType.AUDIOBOOK:
-            await self.provider.gql_client.add_album_to_favorite(album_id=item.item_id)
-        else:
-            raise UnsupportedFeaturedException(
-                f"Unsupported media type for library_add: {item.media_type}"
+    async def _search_artists(
+        self, nodes: list[SearchSearchResultsArtistsEdgesNode], author_ids: set[str]
+    ) -> list[Artist]:
+        """List the artist hits, and an author of an audiobook hit as author too."""
+        artists: list[Artist] = []
+        for node in nodes:
+            artist = parse_artist(self.provider, node)
+            if f"{AUTHOR_ARTIST_PREFIX}{node.id}" not in author_ids:
+                artists.append(artist)
+                continue
+            # an author is listed as artist too only if the artist page has music
+            try:
+                has_music = not await self._is_author_only(node.id)
+            except (
+                ClientError,
+                GraphQLClientError,
+                InvalidDataError,
+                RetriesExhausted,
+                TimeoutError,
+            ):
+                has_music = True
+            if has_music:
+                artists.append(artist)
+            artists.append(
+                parse_author(self.provider, node.id, node.name, artist.metadata, artist.favorite)
             )
         return True
 

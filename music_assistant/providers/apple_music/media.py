@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     Album,
@@ -14,17 +14,28 @@ from music_assistant_models.media_items import (
     Track,
 )
 
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.helpers.external_ids import (
+    barcode_to_upc,
+    is_valid_barcode,
+    is_valid_isrc,
+    normalize_external_id,
+)
 from music_assistant.helpers.track_filter import filter_tracks
 from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
 
-from .constants import ARTWORK_CACHE_EXPIRATION, PARSED_ITEM_CACHE_CHECKSUM
+from .constants import (
+    ARTWORK_CACHE_EXPIRATION,
+    PARSED_ITEM_CACHE_CHECKSUM,
+    PLAYLIST_LAST_MODIFIED_CACHE_EXPIRATION,
+)
 from .helpers.utils import is_catalog_id, is_library_id, translate_media_type_to_apple_type
 from .parsers import (
     format_artwork_url,
     parse_album,
     parse_artist,
     parse_playlist,
+    parse_station,
     parse_track,
 )
 
@@ -56,7 +67,7 @@ class AppleMusicMediaManager:
         limit: int = 5,
     ) -> SearchResults:
         """Perform search on the Apple Music catalog."""
-        endpoint = f"catalog/{self.provider._storefront}/search"
+        endpoint = f"catalog/{self.provider.storefront}/search"
         limit = min(limit, 25)
         searchresult = SearchResults()
         if not media_types:
@@ -70,6 +81,8 @@ class AppleMusicMediaManager:
             searchtypes.append("songs")
         if MediaType.PLAYLIST in media_types:
             searchtypes.append("playlists")
+        if MediaType.RADIO in media_types:
+            searchtypes.append("stations")
         if not searchtypes:
             return searchresult
         searchtype = ",".join(searchtypes)
@@ -109,12 +122,20 @@ class AppleMusicMediaManager:
                     for item in response["results"]["playlists"]["data"]
                 ),
             ]
+        if "stations" in response["results"]:
+            searchresult.radio = [
+                *searchresult.radio,
+                *(
+                    parse_station(self.provider, item)
+                    for item in response["results"]["stations"]["data"]
+                ),
+            ]
         return searchresult
 
     @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
     async def get_artist(self, prov_artist_id: str) -> Artist:
         """Get full artist details by id."""
-        endpoint = f"catalog/{self.provider._storefront}/artists/{prov_artist_id}"
+        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}"
         response = await self.api.get_data(endpoint, extend="editorialNotes")
         return cast("Artist", parse_artist(self.provider, response["data"][0]))
 
@@ -125,7 +146,7 @@ class AppleMusicMediaManager:
             endpoint = f"me/library/albums/{prov_album_id}"
             response = await self.api.get_data(endpoint, include="catalog,artists")
         else:
-            endpoint = f"catalog/{self.provider._storefront}/albums/{prov_album_id}"
+            endpoint = f"catalog/{self.provider.storefront}/albums/{prov_album_id}"
             response = await self.api.get_data(endpoint, include="artists")
         return cast("Album", parse_album(self.provider, response["data"][0]))
 
@@ -139,7 +160,7 @@ class AppleMusicMediaManager:
     async def get_playlist(
         self,
         prov_playlist_id: str,
-        is_favourite: bool = False,
+        is_favourite: bool | None = None,
         can_edit_hint: bool | None = None,
         library_id_override: str | None = None,
     ) -> Playlist:
@@ -176,7 +197,7 @@ class AppleMusicMediaManager:
         if in_library:
             endpoint = f"me/library/{apple_type}/{prov_item_id}"
         else:
-            endpoint = f"catalog/{self.provider._storefront}/{apple_type}/{prov_item_id}"
+            endpoint = f"catalog/{self.provider.storefront}/{apple_type}/{prov_item_id}"
         response = await self.api.get_data(endpoint, include="catalog")
         item_obj = response["data"][0]
         attributes = item_obj.get("attributes") or {}
@@ -187,27 +208,13 @@ class AppleMusicMediaManager:
                 attributes = catalog_data[0].get("attributes") or {}
         return format_artwork_url(attributes)
 
-    @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
-    async def _get_regular_playlist(
-        self,
-        prov_playlist_id: str,
-        is_favourite: bool = False,
-        can_edit_hint: bool | None = None,
-        library_id_override: str | None = None,
-    ) -> Playlist:
-        """Fetch and cache details for a regular (non-station) playlist."""
-        if not is_catalog_id(prov_playlist_id):
-            endpoint = f"me/library/playlists/{prov_playlist_id}"
-        else:
-            endpoint = f"catalog/{self.provider._storefront}/playlists/{prov_playlist_id}"
-        response = await self.api.get_data(endpoint)
-        return parse_playlist(
-            self.provider,
-            response["data"][0],
-            is_favourite,
-            can_edit_hint=can_edit_hint,
-            library_id_override=library_id_override,
-        )
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Retrieve track by external ID (ISRC)."""
+        if external_id_type != ExternalID.ISRC:
+            return None
 
     @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
@@ -230,13 +237,13 @@ class AppleMusicMediaManager:
             tracks.append(track)
         return tracks
 
-    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
-        """Get all playlist tracks for given playlist id."""
-        if prov_playlist_id.startswith("ra."):
-            if page > 0:
-                return []
-            return await self._get_station_tracks(prov_playlist_id)
-        return await self._get_playlist_tracks_cached(prov_playlist_id, page)
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Retrieve album by external ID (UPC/Barcode)."""
+        if external_id_type != ExternalID.BARCODE:
+            return None
 
     @use_cache(3600 * 3, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
     async def _get_playlist_tracks_cached(
@@ -262,7 +269,12 @@ class AppleMusicMediaManager:
                 result.append(parsed_track)
         return result
 
-    async def _get_station_tracks(self, station_id: str) -> list[Track]:
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the kept pages of a playlist and its change marker, so they are fetched anew."""
+        await forget_cached(self._get_playlist_last_modified, prov_playlist_id)
+        await forget_cached(self._get_playlist_tracks_cached, prov_playlist_id)
+
+    async def get_station_tracks(self, station_id: str) -> list[Track]:
         """Fetch the next batch of tracks for a radio station."""
         tracks = await self._fetch_station_tracks(station_id)
         if not tracks:
@@ -276,6 +288,112 @@ class AppleMusicMediaManager:
                 )
                 tracks = await self._fetch_station_tracks(fresh_id)
         return filter_tracks(tracks)
+
+    @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Get all album tracks for given album id."""
+        if is_library_id(prov_album_id):
+            endpoint = f"me/library/albums/{prov_album_id}/tracks"
+            response = await self.api.get_data(endpoint, include="catalog,artists")
+        else:
+            endpoint = f"catalog/{self.provider.storefront}/albums/{prov_album_id}/tracks"
+            response = await self.api.get_data(endpoint, include="artists")
+        tracks = []
+        listed: list[tuple[dict[str, Any], Track]] = []
+        for track_obj in response["data"]:
+            if "id" not in track_obj:
+                continue
+            track = parse_track(self.provider, track_obj)
+            listed.append((track_obj, track))
+            # the listing omits the album relation, so parse_track would make the album name
+            # stand in as its id; callers attach the album they asked for instead, which saves
+            # fetching it again for every album a library sync imports
+            track.album = None
+            tracks.append(track)
+        await self.provider.library_manager.mark_purchases_on_sale(listed)
+        return tracks
+
+    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+        """Get all playlist tracks for given playlist id."""
+        last_modified = await self._get_playlist_last_modified(prov_playlist_id)
+        return await self._get_playlist_tracks_cached(prov_playlist_id, page, last_modified)
+
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get a list of albums for the given artist."""
+        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/albums"
+        albums: list[Album] = []
+        try:
+            async for album in self.api.iter_all_items(endpoint):
+                if not album["id"]:
+                    continue
+                parsed = parse_album(self.provider, album)
+                if parsed:
+                    albums.append(cast("Album", parsed))
+                if len(albums) >= ARTIST_ALBUMS_LIMIT:
+                    break
+        except MediaNotFoundError:
+            self.logger.info("No albums found for artist %s", prov_artist_id)
+            return []
+        return albums
+
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM, allow_expired_cache=True)
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get a list of 10 most popular tracks for the given artist."""
+        endpoint = f"catalog/{self.provider.storefront}/artists/{prov_artist_id}/view/top-songs"
+        try:
+            response = await self.api.get_data(endpoint)
+        except MediaNotFoundError:
+            self.logger.info("No top tracks found for artist %s", prov_artist_id)
+            return []
+        return [parse_track(self.provider, track) for track in response["data"] if track["id"]]
+
+    @use_cache(cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    async def _get_regular_playlist(
+        self,
+        prov_playlist_id: str,
+        is_favourite: bool | None = None,
+        can_edit_hint: bool | None = None,
+        library_id_override: str | None = None,
+    ) -> Playlist:
+        """Fetch and cache details for a playlist."""
+        response = await self.api.get_data(self._playlist_endpoint(prov_playlist_id))
+        return parse_playlist(
+            self.provider,
+            response["data"][0],
+            is_favourite,
+            can_edit_hint=can_edit_hint,
+            library_id_override=library_id_override,
+        )
+
+    # the change marker is part of the cache key, so an unchanged playlist is served from
+    # cache for a week and a changed one refetches at once
+    @use_cache(3600 * 24 * 7, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    async def _get_playlist_tracks_cached(
+        self, prov_playlist_id: str, page: int, last_modified: str | None
+    ) -> list[Track]:
+        """Fetch and cache tracks for a playlist."""
+        if is_catalog_id(prov_playlist_id):
+            endpoint = f"catalog/{self.provider.storefront}/playlists/{prov_playlist_id}/tracks"
+        else:
+            endpoint = f"me/library/playlists/{prov_playlist_id}/tracks"
+        result: list[Track] = []
+        page_size = 100
+        offset = page * page_size
+        response = await self.api.get_data(
+            endpoint, include="artists,catalog", limit=page_size, offset=offset
+        )
+        if not response or "data" not in response:
+            return result
+        listed: list[tuple[dict[str, Any], Track]] = []
+        for index, track in enumerate(response["data"]):
+            if track and track["id"]:
+                parsed_track = parse_track(self.provider, track)
+                parsed_track.position = offset + index + 1
+                result.append(parsed_track)
+                listed.append((track, parsed_track))
+        await self.provider.library_manager.mark_purchases_on_sale(listed)
+        return result
 
     async def _fetch_station_tracks(self, station_id: str) -> list[Track]:
         """Fetch tracks for a station ID from the Apple Music API."""

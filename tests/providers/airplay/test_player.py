@@ -12,6 +12,7 @@ from music_assistant.providers.airplay.constants import (
     CONF_STREAMING_MODE,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AP2_NTP,
+    STREAMING_MODE_AP2_PTP,
     STREAMING_MODE_AUTO,
     STREAMING_MODE_RAOP,
     StreamingProtocol,
@@ -19,6 +20,10 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
+from tests.common import use_player_registry
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 # _airplay._tcp features bitmask with the AirPlay 2 feature bits set (bit 38/48).
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
@@ -31,10 +36,13 @@ ALAC_48000_24 = 1 << 21
 def _stub_raw_config(provider: MagicMock, stored: dict[str, object] | None = None) -> None:
     """Serve raw player config values from a dict instead of an (always truthy) mock."""
     values = stored if stored is not None else {}
-    provider.mass.config.get_raw_player_config_value.side_effect = (
-        lambda _player_id, key, default=None: values.get(key, default)
+    provider.mass.config.get_player_value.side_effect = lambda _player_id, key, default=None: (
+        values.get(key, default)
     )
-    provider.mass.config.set_raw_player_config_value.side_effect = lambda _player_id, key, value: (
+    provider.mass.config.get_protocol_value.side_effect = lambda _player_id, key, default=None: (
+        values.get(key, default)
+    )
+    provider.mass.config.set_protocol_value.side_effect = lambda _player_id, key, value: (
         values.__setitem__(key, value)
     )
 
@@ -58,7 +66,7 @@ def airplay_player() -> AirPlayPlayer:
     _stub_volume_scaling(provider)
     return AirPlayPlayer(
         provider=provider,
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="127.0.0.1",
         manufacturer="Test Manufacturer",
@@ -149,7 +157,7 @@ def test_macos_devices_are_disabled_by_default(
     provider = MagicMock()
     player = AirPlayPlayer(
         provider=provider,
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="127.0.0.1",
         manufacturer=manufacturer,
@@ -159,7 +167,6 @@ def test_macos_devices_are_disabled_by_default(
     )
 
     assert player.enabled_by_default is expected
-    assert provider.mass.config.create_default_player_config.call_args.args[-1] is expected
 
 
 @pytest.mark.parametrize(
@@ -246,7 +253,7 @@ def test_build_streaming_pairing_uses_discovered_ipv4_address() -> None:
     airplay_info.port = 7000
     player = AirPlayPlayer(
         provider=provider,
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="2001:db8::10",
         manufacturer="Apple",
@@ -281,7 +288,7 @@ def test_build_streaming_pairing_fails_without_ipv4_address() -> None:
     airplay_info.port = 7000
     player = AirPlayPlayer(
         provider=provider,
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="2001:db8::10",
         manufacturer="Apple",
@@ -364,7 +371,7 @@ def _make_apple_player() -> AirPlayPlayer:
     """Create an AirPlayPlayer that identifies as a genuine Apple device."""
     return AirPlayPlayer(
         provider=MagicMock(),
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Apple TV",
         address="127.0.0.1",
         manufacturer="Apple",
@@ -396,24 +403,21 @@ async def test_streaming_mode_offered_for_non_apple_airplay2(
 
 
 @pytest.mark.asyncio
-async def test_streaming_mode_on_apple_offers_no_ntp_lane() -> None:
-    """
-    Apple devices get the entry as an escape hatch, minus the NTP lane.
-
-    An Apple receiver renders silence on an NTP-timed realtime stream
-    (hardware-measured), so that lane is never offered; the compatibility
-    flow and legacy RAOP remain available as the escapes for networks where
-    the PTP ports are blocked, and pinning PTP stays possible as an explicit
-    choice of the normal lane.
-    """
+async def test_streaming_mode_on_apple_offers_every_lane() -> None:
+    """Apple devices get every lane they advertise, NTP timing included."""
     player = _make_apple_player()
     _set_discovery_info(player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
     entries = await player.get_config_entries()
     entry = next((entry for entry in entries if entry.key == CONF_STREAMING_MODE), None)
     assert entry is not None
     values = [option.value for option in entry.options]
-    assert STREAMING_MODE_AP2_NTP not in values
-    assert STREAMING_MODE_RAOP in values
+    assert values == [
+        STREAMING_MODE_AUTO,
+        STREAMING_MODE_AP2_PTP,
+        STREAMING_MODE_AP2_NTP,
+        STREAMING_MODE_AP2_COMPAT,
+        STREAMING_MODE_RAOP,
+    ]
 
 
 @pytest.mark.asyncio
@@ -468,7 +472,7 @@ def test_protocol_resolution_follows_capability(
     airplay_info.decoded_properties = airplay_props
     player = AirPlayPlayer(
         provider=MagicMock(),
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="127.0.0.1",
         manufacturer="Test Manufacturer",
@@ -486,7 +490,7 @@ def test_protocol_resolution_airplay_service_only() -> None:
     airplay_info.decoded_properties = {}
     player = AirPlayPlayer(
         provider=MagicMock(),
-        player_id="test_player",
+        protocol_id="test_player",
         display_name="Test Player",
         address="127.0.0.1",
         manufacturer="Test Manufacturer",
@@ -515,12 +519,44 @@ def test_raop_mode_applies_on_apple_with_raop_service() -> None:
     assert player.protocol_override == StreamingProtocol.RAOP
 
 
-def test_ntp_mode_ignored_on_apple_airplay2() -> None:
-    """A stray persisted NTP mode is ignored on Apple devices (the lane is never offered)."""
+def test_ntp_mode_applies_on_apple_airplay2() -> None:
+    """The NTP timing pin works on an Apple device, on the AirPlay 2 protocol."""
     player = _make_apple_player()
     _set_discovery_info(player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
     _configure_player(player, {CONF_STREAMING_MODE: STREAMING_MODE_AP2_NTP})
-    assert player.streaming_mode == STREAMING_MODE_AUTO
+    assert player.streaming_mode == STREAMING_MODE_AP2_NTP
+    assert player.protocol == StreamingProtocol.AIRPLAY2
+    assert player.protocol_override is None
+
+
+@pytest.mark.parametrize(
+    ("stored_mode", "is_local_shairport", "expected"),
+    [
+        # nqptp on this host holds the PTP ports, so Automatic takes the compat lane
+        (STREAMING_MODE_AUTO, True, STREAMING_MODE_AP2_COMPAT),
+        # an explicit pin still wins
+        (STREAMING_MODE_AP2_NTP, True, STREAMING_MODE_AP2_NTP),
+        (STREAMING_MODE_AUTO, False, STREAMING_MODE_AUTO),
+    ],
+)
+def test_local_shairport_defaults_to_compat_mode(
+    stored_mode: str, is_local_shairport: bool, expected: str
+) -> None:
+    """Automatic resolves to compatibility mode for an AirPlay 2 shairport-sync on this host."""
+    player = AirPlayPlayer(
+        provider=MagicMock(),
+        protocol_id="test_player",
+        display_name="Shairport",
+        address="192.168.1.10",
+        manufacturer="Unknown",
+        model="ShairportSync",
+        raop_discovery_info=None,
+        airplay_discovery_info=None,
+        is_local_shairport=is_local_shairport,
+    )
+    _set_discovery_info(player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(player, {CONF_STREAMING_MODE: stored_mode})
+    assert player.streaming_mode == expected
 
 
 @pytest.mark.parametrize(
@@ -980,44 +1016,71 @@ async def test_volume_mute_no_stream(airplay_player: AirPlayPlayer) -> None:
         mock_update.assert_called_once()
 
 
-def test_owns_volume_true_without_protocol_parent(airplay_player: AirPlayPlayer) -> None:
-    """A standalone AirPlay player always owns its own volume."""
+def _attach_to_player(
+    protocol: AirPlayPlayer,
+    own: object | None = None,
+    controls: dict[str, object] | None = None,
+) -> MagicMock:
+    """
+    Attach the protocol to a player mock that resolves its controls like Player does.
+
+    :param protocol: The AirPlay protocol to attach.
+    :param own: The own (native) protocol of the player, if any.
+    :param controls: Other attached protocols of the player, by id.
+    """
+    player = MagicMock(spec=Player)
+    player.player_id = "pl0123456789ab"
+    lookup = {PLAYER_CONTROL_NATIVE: own, protocol.protocol_id: protocol, **(controls or {})}
+    player.get_control_protocol.side_effect = lookup.get
+    protocol.set_player(player)
+    return player
+
+
+def test_can_group_with_skips_protocols_that_wait_for_their_player(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """Only AirPlay protocols that are attached to a player are offered as group members."""
+    attached = MagicMock(protocol_id="attached", available=True)
+    waiting = MagicMock(protocol_id="waiting", available=True, player=None)
+    offline = MagicMock(protocol_id="offline", available=False)
+    provider = cast("MagicMock", airplay_player.provider)
+    provider.get_players.return_value = [airplay_player, attached, waiting, offline]
+
+    assert airplay_player.can_group_with == {"attached"}
+
+
+def test_owns_volume_true_while_not_attached(airplay_player: AirPlayPlayer) -> None:
+    """A protocol without a player has no other interface to defer to."""
     assert airplay_player.owns_volume is True
 
 
-def test_owns_volume_true_when_parent_unresolvable(airplay_player: AirPlayPlayer) -> None:
-    """A protocol parent that no longer resolves cannot own the volume either."""
-    airplay_player.mass.players.get_player.return_value = None  # type: ignore[attr-defined]
-    airplay_player.set_protocol_parent_id("parent")
+def test_owns_volume_true_when_control_is_self(airplay_player: AirPlayPlayer) -> None:
+    """This output owns the volume when the player's control resolves to it directly."""
+    player = _attach_to_player(airplay_player)
+    player.volume_control_for_output.return_value = "test_player"
+
+    assert airplay_player.owns_volume is True
+    # the control must be resolved against this protocol as the rendering output
+    player.volume_control_for_output.assert_called_once_with(airplay_player.protocol_id)
+
+
+def test_owns_volume_true_for_the_native_protocol_of_its_player(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """An Apple TV is the native protocol of its player, so the native control is its own."""
+    player = _attach_to_player(airplay_player, own=airplay_player)
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
 
     assert airplay_player.owns_volume is True
 
 
-def test_owns_volume_true_when_parent_control_is_self(airplay_player: AirPlayPlayer) -> None:
-    """This output owns the volume when the parent's control resolves to it directly."""
-    parent = MagicMock()
-    parent.volume_control_for_output.return_value = "test_player"
-    airplay_player.mass.players.get_player.return_value = parent  # type: ignore[attr-defined]
-    airplay_player.set_protocol_parent_id("parent")
-
-    assert airplay_player.owns_volume is True
-    # the control must be resolved against this player as the rendering output
-    parent.volume_control_for_output.assert_called_once_with(airplay_player.player_id)
-
-
-def test_owns_volume_true_when_parent_control_is_bridge_on_self(
+def test_owns_volume_true_when_control_is_bridge_on_self(
     airplay_player: AirPlayPlayer,
 ) -> None:
     """This output owns the volume when the control is a bridge riding on it."""
-    parent = MagicMock()
-    parent.volume_control_for_output.return_value = "sendspin_bridge"
-    bridge = MagicMock()
-    bridge.underlying_player_id = "test_player"
-    airplay_player.mass.players.get_player.side_effect = {  # type: ignore[attr-defined]
-        "parent": parent,
-        "sendspin_bridge": bridge,
-    }.get
-    airplay_player.set_protocol_parent_id("parent")
+    bridge = MagicMock(underlying_protocol_id="test_player")
+    player = _attach_to_player(airplay_player, controls={"sendspin_bridge": bridge})
+    player.volume_control_for_output.return_value = "sendspin_bridge"
 
     assert airplay_player.owns_volume is True
 
@@ -1027,12 +1090,12 @@ def test_owns_volume_false_when_another_control_owns_it(
     airplay_player: AirPlayPlayer, control: str
 ) -> None:
     """Another control (a sibling interface, or the receiver's own native control) owns it."""
-    parent = MagicMock()
-    parent.volume_control_for_output.return_value = control
-    airplay_player.mass.players.get_player.side_effect = {  # type: ignore[attr-defined]
-        "parent": parent,
-    }.get
-    airplay_player.set_protocol_parent_id("parent")
+    player = _attach_to_player(
+        airplay_player,
+        own=MagicMock(underlying_protocol_id=None),
+        controls={"dlna_player": MagicMock(underlying_protocol_id=None)},
+    )
+    player.volume_control_for_output.return_value = control
 
     assert airplay_player.owns_volume is False
 
@@ -1138,13 +1201,10 @@ def _attach_to_native_parent(
 def test_update_volume_from_device_keeps_native_parent_feedback(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """Use DACP feedback to keep the child AirPlay volume current."""
-    parent = MagicMock()
-    parent.state.volume_level = 42
-    parent.volume_control = PLAYER_CONTROL_NATIVE
-    airplay_player.mass.players.get_player.return_value = parent  # type: ignore[attr-defined]
+    """Use DACP feedback to keep the AirPlay volume current, stored on the protocol."""
+    player = _attach_to_player(airplay_player, own=MagicMock(underlying_protocol_id=None))
+    player.volume_level = 42
     airplay_player.config.get_value.return_value = False  # type: ignore[attr-defined]
-    airplay_player.set_protocol_parent_id("parent")
     airplay_player._attr_volume_level = 57
     airplay_player.last_command_sent = time.time()
 
@@ -1152,8 +1212,8 @@ def test_update_volume_from_device_keeps_native_parent_feedback(
         airplay_player.update_volume_from_device(57)
 
     assert airplay_player._attr_volume_level == 57
-    airplay_player.mass.config.set_raw_player_config_value.assert_called_once_with(  # type: ignore[attr-defined]
-        airplay_player.player_id, CONF_STORED_VOLUME, 57
+    airplay_player.mass.config.set_protocol_value.assert_called_once_with(  # type: ignore[attr-defined]
+        airplay_player.protocol_id, CONF_STORED_VOLUME, 57
     )
     mock_update.assert_called_once()
 
@@ -1188,7 +1248,7 @@ def test_sync_volume_level_ignores_parent_volume_zero(
     Clear our mute when it is owned by a control that doesn't render this stream.
 
     The mute is a latch that only an explicit unmute clears, so a mute applied while
-    a sibling interface owned the parent would otherwise start this stream silent and
+    a sibling interface owned the player would otherwise start this stream silent and
     swallow every volume command after it.
     """
     parent = MagicMock()
@@ -1203,18 +1263,16 @@ def test_sync_volume_level_ignores_parent_volume_zero(
 
     assert airplay_player._attr_volume_muted is False
     mock_update.assert_called_once()
-    # the control must be resolved against this player as the rendering output
-    parent.mute_control_for_output.assert_called_once_with(airplay_player.player_id)
+    # the control must be resolved against this protocol as the rendering output
+    player.mute_control_for_output.assert_called_once_with(airplay_player.protocol_id)
 
 
 def test_release_foreign_mute_latch_keeps_mute_owned_by_this_output(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """Keep our own mute when this player owns the parent's mute."""
-    parent = MagicMock()
-    parent.mute_control_for_output.return_value = "test_player"
-    airplay_player.mass.players.get_player.return_value = parent  # type: ignore[attr-defined]
-    airplay_player.set_protocol_parent_id("parent")
+    """Keep our own mute when this protocol owns the player's mute."""
+    player = _attach_to_player(airplay_player)
+    player.mute_control_for_output.return_value = "test_player"
     airplay_player._attr_volume_muted = True
 
     with patch.object(AirPlayPlayer, "update_state") as mock_update:
@@ -1228,14 +1286,12 @@ def test_release_foreign_mute_latch_does_nothing_when_not_muted(
     airplay_player: AirPlayPlayer,
 ) -> None:
     """Never having latched a mute is not something to act on."""
-    parent = MagicMock()
-    airplay_player.mass.players.get_player.return_value = parent  # type: ignore[attr-defined]
-    airplay_player.set_protocol_parent_id("parent")
+    player = _attach_to_player(airplay_player)
     airplay_player._attr_volume_muted = False
 
     with patch.object(AirPlayPlayer, "update_state") as mock_update:
         airplay_player.release_foreign_mute_latch()
 
     assert airplay_player._attr_volume_muted is False
-    parent.mute_control_for_output.assert_not_called()
+    player.mute_control_for_output.assert_not_called()
     mock_update.assert_not_called()

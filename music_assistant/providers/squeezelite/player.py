@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import statistics
-import struct
 import time
-from collections import deque
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, cast
 
+from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
-from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import Preset as SlimPreset
-from aioslimproto.models import SlimEvent
 from aioslimproto.models import VisualisationType as SlimVisualisationType
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
@@ -21,10 +15,10 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     PlayerFeature,
-    PlayerType,
+    ProtocolRole,
     RepeatMode,
 )
-from music_assistant_models.errors import InvalidCommand, MusicAssistantError
+from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
     CONF_ENTRY_HTTP_PROFILE_FORCED_2,
@@ -34,16 +28,14 @@ from music_assistant.constants import (
     CONF_OUTPUT_CODEC,
     INTERNAL_PCM_FORMAT,
     VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
 )
-from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import get_mime_type
-from music_assistant.helpers.util import TaskManager
-from music_assistant.models.player import (
-    POSITION_JUMP_THRESHOLD,
-    DeviceInfo,
-    Player,
-    PlayerMedia,
-)
+from music_assistant.models.player import DeviceInfo, PlayerMedia
+from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
+from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
 from .constants import (
     CONF_ENTRY_DISPLAY,
@@ -55,31 +47,31 @@ from .constants import (
     MIN_DEVIATION_ADJUST,
     MIN_REQ_PLAYPOINTS,
     REPEATMODE_MAP,
+    SAMPLE_RATES,
     STATE_MAP,
-    SyncPlayPoint,
 )
-from .multi_client_stream import MultiClientStream
 
 if TYPE_CHECKING:
     from aioslimproto.client import SlimClient
+    from aioslimproto.models import MediaMetadata
+    from music_assistant_models.player_queue import PlayerQueue
 
     from .provider import SqueezelitePlayerProvider
+    from .sendspin_bridge import SendspinSqueezeliteBridge
 
 
-CACHE_CATEGORY_PREV_STATE = (
-    1  # category for caching previous player state (bumped to invalidate old format)
-)
+# Device models of the LMS bridge tools that expose AirPlay/Chromecast/UPnP devices as
+# squeezelite players.
+BRIDGE_TOOL_MODELS = ("raopbridge", "castbridge", "upnpbridge")
 
 PROTOCOL_ONLY_MODELS = (
     # Device models where slimproto is only a secondary protocol on a device with
     # its own (native) identity: WiiM/LinkPlay devices (ModelName=WiiM Player) and
     # the LMS bridge tools that expose AirPlay/Chromecast/UPnP devices as
-    # squeezelite players. These register as PlayerType.PROTOCOL and get linked
-    # to the device's visible player.
+    # squeezelite players. These attach as an audio protocol to the player of
+    # the device.
     "wiim",
-    "raopbridge",
-    "castbridge",
-    "upnpbridge",
+    *BRIDGE_TOOL_MODELS,
 )
 
 
@@ -89,23 +81,33 @@ def is_protocol_only_device(device_model: str) -> bool:
     return any(model.lower() in device_model_lower for model in PROTOCOL_ONLY_MODELS)
 
 
-class SqueezelitePlayer(Player):
+def is_bridge_tool(device_model: str) -> bool:
+    """Return True if the device is an LMS bridge tool for a device of another protocol."""
+    device_model_lower = device_model.lower()
+    return any(model in device_model_lower for model in BRIDGE_TOOL_MODELS)
+
+
+class SqueezelitePlayer(PlayerProtocol):
     """Squeezelite Player implementation."""
+
+    # the Sendspin bridge of this player while it has one, set by that bridge
+    sendspin_bridge: SendspinSqueezeliteBridge | None = None
+    # set once the player is set up: a state reported before that is not saved
+    _power_tracking: bool = False
 
     def __init__(
         self,
         provider: SqueezelitePlayerProvider,
-        player_id: str,
+        protocol_id: str,
         client: SlimClient,
     ) -> None:
         """Initialize the Squeezelite Player."""
-        super().__init__(provider, player_id)
+        super().__init__(provider, protocol_id)
         self.client = client
         self._provider: SqueezelitePlayerProvider = provider
         # Set static player attributes
         self._attr_supported_features = {
             PlayerFeature.PLAY_MEDIA,
-            PlayerFeature.SET_MEMBERS,
             PlayerFeature.MULTI_DEVICE_DSP,
             PlayerFeature.VOLUME_SET,
             PlayerFeature.PAUSE,
@@ -116,40 +118,60 @@ class SqueezelitePlayer(Player):
         # control; full players get native power support (slimproto power can e.g.
         # drive a GPIO/script wired to an amplifier).
         if is_protocol_only_device(client.device_model):
-            self._attr_type = PlayerType.PROTOCOL
+            self._attr_role = ProtocolRole.AUDIO
         else:
-            self._attr_type = PlayerType.PLAYER
             self._attr_supported_features.add(PlayerFeature.POWER)
-        self._attr_can_group_with = {provider.instance_id}
         max_sr = int(self.client.max_sample_rate)
+        # the lower rates only for a player that cannot play 44.1 kHz: every other player
+        # keeps getting lower rate sources resampled to 44.1 kHz and up
+        sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
         self._attr_supported_sample_rates = [
-            (sr, bd)
-            for sr in (44100, 48000, 88200, 96000, 176400, 192000)
-            if sr <= max_sr
-            for bd in (16, 24)
+            (sr, bd) for sr in sample_rates if sr <= max_sr for bd in (16, 24)
         ]
-        self.multi_client_stream: MultiClientStream | None = None
-        self._sync_playpoints: deque[SyncPlayPoint] = deque(maxlen=MIN_REQ_PLAYPOINTS)
-        self._do_not_resync_before: float = 0.0
-        self._audio_source_active: bool = False
-        self._low_latency_stream: bool = False
-        # TEMP: patch slimclient send_strm to adjust buffer thresholds
-        # this can be removed when we did a new release of aioslimproto with this change
-        # after this has been tested in beta for a while
-        client._send_strm = lambda *args, **kwargs: _patched_send_strm(
-            client, self, *args, **kwargs
-        )
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         # set presets and display
         await self._set_preset_items()
         await self._set_display()
+        # not awaited: the attach of this protocol does not wait for its Sendspin bridge
+        self.mass.create_task(evaluate_bridge_of(self.mass, self.protocol_id))
+
+    def on_player_media_updated(self) -> None:
+        """Handle callback when the current media of the player is updated."""
+        if (bridge := self.sendspin_bridge) is not None:
+            # the stream of the bridge plays on from track to track
+            bridge.update_now_playing()
+        if queue := self._active_queue():
+            self._report_repeat_shuffle(queue)
+
+    def on_queue_updated(self, queue_id: str) -> None:
+        """
+        Report repeat and shuffle to the client when the queue the player plays changes.
+
+        :param queue_id: The id of the queue that changed.
+        """
+        if (queue := self._active_queue()) and queue.queue_id == queue_id:
+            self._report_repeat_shuffle(queue)
+
+    async def on_remove(self) -> None:
+        """Handle logic when the protocol is removed for good."""
+        await self._provider.bridge_manager.remove_bridge(self.protocol_id, permanent=True)
 
     async def setup(self) -> None:
-        """Set up the player."""
-        player_id = self.client.player_id
-        self.logger.info("Player %s connected", self.client.name or player_id)
+        """Set up the player and register it."""
+        protocol_id = self.client.player_id
+        self.logger.info("Player %s connected", self.client.name or protocol_id)
         # update all dynamic attributes
         self.update_attributes()
         # restore volume state
@@ -205,6 +227,10 @@ class SqueezelitePlayer(Player):
             ),
         ]
 
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Squeezelite."""
+        return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
         await self.client.volume_set(volume_level)
@@ -215,9 +241,7 @@ class SqueezelitePlayer(Player):
 
     async def power(self, powered: bool) -> None:
         """Handle POWER command on the player."""
-        async with TaskManager(self.mass) as tg:
-            for client in self._get_sync_clients():
-                tg.create_task(client.power(powered))
+        await self.client.power(powered)
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""
@@ -235,21 +259,17 @@ class SqueezelitePlayer(Player):
 
     async def play(self) -> None:
         """Handle PLAY command on the player."""
-        async with TaskManager(self.mass) as tg:
-            for client in self._get_sync_clients():
-                tg.create_task(client.play())
+        await self.client.play()
 
     async def pause(self) -> None:
         """Handle PAUSE command on the player."""
-        async with TaskManager(self.mass) as tg:
-            for client in self._get_sync_clients():
-                tg.create_task(client.pause())
+        await self.client.pause()
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on the player."""
-        if self.synced_to:
-            msg = "A synced player cannot receive play commands directly"
-            raise InvalidCommand(msg)
+        # don't report the old stream's position until the new stream's first heartbeat
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
 
         # don't report the old stream's position until the new stream's first heartbeat
         self._attr_elapsed_time = 0
@@ -339,9 +359,8 @@ class SqueezelitePlayer(Player):
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing next media item."""
-        stream_url = await self.provider.mass.streams.resolve_stream_url(self.player_id, media)
+        stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         await self._handle_play_url_for_slimplayer(
-            self.client,
             url=stream_url,
             media=media,
             enqueue=True,
@@ -349,18 +368,9 @@ class SqueezelitePlayer(Player):
             auto_play=True,
         )
 
-    async def set_members(
-        self,
-        player_ids_to_add: list[str] | None = None,
-        player_ids_to_remove: list[str] | None = None,
-    ) -> None:
-        """Handle SET_MEMBERS command on the player."""
-        if self.synced_to:
-            # this should not happen, but guard anyways
-            raise InvalidCommand("Player is synced, cannot set members")
-        if not player_ids_to_add and not player_ids_to_remove:
-            # nothing to do
-            return
+    def release_native_playback(self) -> None:
+        """
+        End what this protocol plays itself, for a stream that takes the player over.
 
         # handle removals first
         if player_ids_to_remove:
@@ -430,14 +440,22 @@ class SqueezelitePlayer(Player):
     def handle_slim_event(self, event: SlimEvent) -> None:
         """Handle player event from slimproto server."""
         if event.type == SlimEventType.PLAYER_BUFFER_READY:
-            self.mass.create_task(self._handle_buffer_ready())
+            # the Sendspin bridge starts its own stream, at the instant of its timeline
+            if not self._plays_for_bridge:
+                self.mass.create_task(self.client.unpause_at(self.client.jiffies))
             return
 
         if event.type == SlimEventType.PLAYER_HEARTBEAT:
-            self._handle_player_heartbeat()
+            # the position of the stream of the Sendspin bridge is not one of this protocol
+            if not self._plays_for_bridge:
+                self._handle_player_heartbeat()
             return
 
-        if event.type in (SlimEventType.PLAYER_BTN_EVENT, SlimEventType.PLAYER_CLI_EVENT):
+        if event.type == SlimEventType.PLAYER_BTN_EVENT:
+            self.mass.create_task(self._handle_player_button_event(event))
+            return
+
+        if event.type == SlimEventType.PLAYER_CLI_EVENT:
             self.mass.create_task(self._handle_player_cli_event(event))
             return
 
@@ -451,7 +469,12 @@ class SqueezelitePlayer(Player):
         # Update player state from slim player
         self._attr_available = self.client.connected
         self._attr_name = self.client.name
+        was_powered = self._attr_powered
         self._attr_powered = self.client.powered
+        if self._power_tracking and self.client.connected and self._attr_powered != was_powered:
+            self.mass.config.set_protocol_value(
+                self.protocol_id, CONF_STORED_POWER, self._attr_powered
+            )
         old_state = self._attr_playback_state
         self._attr_playback_state = STATE_MAP[self.client.state]
         self._attr_volume_level = self.client.volume_level
@@ -476,62 +499,67 @@ class SqueezelitePlayer(Player):
                 artist=metadata.get("artist"),
                 image_url=metadata.get("image_url"),
                 duration=metadata.get("duration"),
-                source_id=metadata.get("source_id"),
-                queue_item_id=metadata.get("queue_item_id"),
+                source_id=cast("str | None", metadata.get("source_id")),
+                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
             )
         else:
+            self._attr_current_media = None
+        if self._plays_for_bridge:
+            # the stream of the Sendspin bridge is no media of this protocol
             self._attr_current_media = None
 
     async def _handle_play_url_for_slimplayer(
         self,
-        slimplayer: SlimClient,
         url: str,
         media: PlayerMedia,
         enqueue: bool = False,
         send_flush: bool = True,
         auto_play: bool = False,
-        is_group_playback: bool = False,
     ) -> None:
-        """Handle playback of an url on slimproto player(s)."""
-        metadata = {
-            "item_id": media.uri,
-            "title": media.title,
-            "album": media.album,
-            "artist": media.artist,
-            "image_url": media.image_url,
-            "duration": media.stream_duration or media.duration,
-            "source_id": media.source_id,
-            "queue_item_id": media.queue_item_id,
-        }
-        queue = None
-        if media.source_id and (queue := self.mass.player_queues.get(media.source_id)):
-            self.extra_data["playlist repeat"] = REPEATMODE_MAP[queue.repeat_mode]
-            self.extra_data["playlist shuffle"] = int(queue.shuffle_enabled)
-        audio_source_active = media.media_type == MediaType.AUDIO_SOURCE
-        low_latency_stream = audio_source_active or media.media_type == MediaType.RADIO
-        # set the flags on the player that owns the slimclient (may differ from self
-        # during group playback where self is the leader but slimplayer is a member)
-        target_player = self.mass.players.get_player(slimplayer.player_id)
-        if isinstance(target_player, SqueezelitePlayer):
-            target_player._audio_source_active = audio_source_active
-            target_player._low_latency_stream = low_latency_stream
-        await slimplayer.play_url(
+        """Handle playback of an url on the slimproto player."""
+        mime_type = get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0])
+        # the whole track, to match the position in the track that is reported
+        duration = media.duration or media.stream_duration
+        # MediaMetadata has no source and queue item ids; they ride along so
+        # current_media can be restored from the client
+        metadata = cast(
+            "MediaMetadata",
+            {
+                "item_id": media.uri,
+                "title": media.title,
+                "album": media.album,
+                "artist": media.artist,
+                "image_url": media.image_url,
+                "duration": None if duration is None else round(duration),
+                "source_id": media.source_id,
+                "queue_item_id": media.queue_item_id,
+            },
+        )
+        queue = self.mass.player_queues.get(media.source_id) if media.source_id else None
+        # live streams and announcements start on a smaller output buffer (tenths of a second)
+        # to cut latency; a short announcement would never fill the default 2 second one
+        low_latency_stream = media.media_type in (
+            MediaType.AUDIO_SOURCE,
+            MediaType.RADIO,
+            MediaType.ANNOUNCEMENT,
+        )
+        output_threshold = 1 if low_latency_stream else 20
+        # the stream buffer (KB) has to fill from the audio a stream hands over at once when
+        # it starts (STREAM_HEAD_START), also for a quiet passage in FLAC, or the player only
+        # starts seconds later
+        stream_threshold = 64
+        await self.client.play_url(
             url=url,
-            mime_type=get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0]),
+            mime_type=mime_type,
             metadata=metadata,
             enqueue=enqueue,
             send_flush=send_flush,
             # if autoplay=False playback will not start automatically
             # instead 'buffer ready' will be called when the buffer is full
-            # to coordinate a start of multiple synced players
             autostart=auto_play,
+            stream_threshold=stream_threshold,
+            output_threshold=output_threshold,
         )
-        # TODO: When we implement server clock sync, we can remove the pause here
-        # and rely on unpause_at + HEADROOM in the buffer_ready handler. LMS
-        # also does NOT use an explicit pause. For now, we pause here to avoid
-        # WiiM devices starting playback too early, causing huge initial drift.
-        if is_group_playback:
-            await slimplayer.pause()
         # if queue is set to single track repeat,
         # immediately set this track as the next
         # this prevents race conditions with super short audio clips (on single repeat)
@@ -539,15 +567,15 @@ class SqueezelitePlayer(Player):
         if queue and queue.repeat_mode == RepeatMode.ONE:
             self.mass.call_later(
                 0.2,
-                slimplayer.play_url(
+                self.client.play_url(
                     url=url,
-                    mime_type=get_mime_type(
-                        url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0]
-                    ),
+                    mime_type=mime_type,
                     metadata=metadata,
                     enqueue=True,
                     send_flush=False,
                     autostart=True,
+                    stream_threshold=stream_threshold,
+                    output_threshold=output_threshold,
                 ),
             )
 
@@ -561,51 +589,12 @@ class SqueezelitePlayer(Player):
         self._attr_elapsed_time = self.client.elapsed_seconds
         self._attr_elapsed_time_last_updated = time.time()
         # only involve the state machine when the reported position diverged (e.g. buffering/seek)
-        published_position = self.state.corrected_elapsed_time
+        published_position = self.player.corrected_elapsed_time if self.player is not None else None
         if (
             published_position is None
             or abs(published_position - self.client.elapsed_seconds) > POSITION_JUMP_THRESHOLD
         ):
             self.update_state()
-
-        # handle sync
-        if self.synced_to:
-            self._handle_sync()
-
-    async def _handle_buffer_ready(self) -> None:
-        """
-        Handle buffer ready event, player has buffered a (new) track.
-
-        Only used when autoplay=0 for coordinated start of synced players.
-        """
-        if self.synced_to:
-            # unpause of sync child is handled by sync master
-            return
-        if not self.group_members:
-            # not a sync group, continue
-            await self.client.unpause_at(self.client.jiffies)
-            return
-        count = 0
-        while count < 40:
-            childs_total = 0
-            childs_ready = 0
-            await asyncio.sleep(0.2)
-            for sync_child in self._get_sync_clients():
-                childs_total += 1
-                if sync_child.state == SlimPlayerState.BUFFER_READY:
-                    childs_ready += 1
-            if childs_total == childs_ready:
-                break
-            count += 1
-
-        # all child's ready (or timeout) - start play
-        async with TaskManager(self.mass) as tg:
-            for sync_client in self._get_sync_clients():
-                # NOTE: Officially you should do an unpause_at based on the player timestamp
-                # but I did not have any good results with that.
-                # Instead just start playback on all players and let the sync logic work out
-                # the delays etc.
-                tg.create_task(pause_and_unpause(sync_client, 200))
 
     async def _handle_player_cli_event(self, event: SlimEvent) -> None:
         """Process CLI Event."""
@@ -614,8 +603,7 @@ class SqueezelitePlayer(Player):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
-        queue = self.mass.player_queues.get_active_queue(self.player_id)
-        if not queue:
+        if not (queue := self._active_queue()):
             return
         if event_data.startswith("button preset_") and event_data.endswith(".single"):
             preset_id = event_data.split("preset_")[1].split(".")[0]
@@ -623,8 +611,13 @@ class SqueezelitePlayer(Player):
             if len(self.client.presets) >= preset_index + 1:
                 preset = self.client.presets[preset_index]
                 await self.mass.player_queues.play_media(queue.queue_id, preset.uri)
-        elif event_data == "button repeat":
-            if queue.repeat_mode == RepeatMode.OFF:
+        elif event_data == "button repeat" or event_data.startswith("playlist repeat"):
+            # a client such as a WiiM sends the mode it wants as its LMS number; a button,
+            # or a request without a number, cycles through the modes
+            lms_value = event_data.removeprefix("playlist repeat ")
+            if lms_value in REPEATMODE_BY_LMS_VALUE:
+                repeat_mode = REPEATMODE_BY_LMS_VALUE[lms_value]
+            elif queue.repeat_mode == RepeatMode.OFF:
                 repeat_mode = RepeatMode.ONE
             elif queue.repeat_mode == RepeatMode.ONE:
                 repeat_mode = RepeatMode.ALL
@@ -635,8 +628,13 @@ class SqueezelitePlayer(Player):
             # updates once the session's options echo lands
             self.client.extra_data["playlist repeat"] = REPEATMODE_MAP[repeat_mode]
             self.client.signal_update()
-        elif event.data == "button shuffle":
-            shuffle_enabled = not queue.shuffle_enabled
+        elif event_data == "button shuffle" or event_data.startswith("playlist shuffle"):
+            lms_value = event_data.removeprefix("playlist shuffle ")
+            # LMS shuffles by track (1) or by album (2); without a number it toggles
+            if lms_value in ("0", "1", "2"):
+                shuffle_enabled = lms_value != "0"
+            else:
+                shuffle_enabled = not queue.shuffle_enabled
             await self.mass.player_queues.set_shuffle(queue.queue_id, shuffle_enabled)
             self.client.extra_data["playlist shuffle"] = int(shuffle_enabled)
             self.client.signal_update()
@@ -651,93 +649,82 @@ class SqueezelitePlayer(Player):
                 await self.mass.player_queues.seek(queue.queue_id, int(param))
         self.logger.log(VERBOSE_LOG_LEVEL, "CLI Event: %s", event_data)
 
-    def _handle_sync(self) -> None:
-        """Synchronize audio of a sync slimplayer."""
-        sync_master_id = self.synced_to
-        if not sync_master_id:
-            # we only correct sync members, not the sync master itself
+    async def _handle_player_button_event(self, event: SlimEvent) -> None:
+        """
+        Handle a button or remote key of the device that aioslimproto passed on.
+
+        aioslimproto passes play and pause on when the device can not act on them itself,
+        such as on a stopped device: play starts playback on the player and pause toggles
+        it, which reaches the group that owns its playback. Other buttons are ignored.
+
+        :param event: The button event of the device.
+        """
+        match event.data:
+            case {"type": "butn", "button": ButtonCode.PLAY} | {
+                "type": "ir",
+                "code": RemoteCode.PLAY,
+            }:
+                command = self.mass.players.cmd_play
+            case {"type": "butn", "button": ButtonCode.PAUSE} | {
+                "type": "ir",
+                "code": RemoteCode.PAUSE,
+            }:
+                command = self.mass.players.cmd_play_pause
+            case _:
+                return
+        if self.player is None:
             return
-        if not self._provider.slimproto or not (
-            sync_master := self._provider.slimproto.get_player(sync_master_id)
-        ):
-            return  # just here as a guard as bad things can happen
+        bridge = self.sendspin_bridge
+        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
+        try:
+            await command(player_id)
+        except MusicAssistantError as err:
+            self.logger.warning(
+                "Failed to handle the play or pause button of %s: %s", self.display_name, err
+            )
 
-        if sync_master.state != SlimPlayerState.PLAYING:
-            return
-        if self.client.state != SlimPlayerState.PLAYING:
-            return
+    def _active_queue(self) -> PlayerQueue | None:
+        """Return the queue the player plays and its buttons act on."""
+        if self.player is None:
+            return None
+        # while the player plays for its Sendspin bridge, that is the queue of the player
+        # that leads its Sendspin group
+        bridge = self.sendspin_bridge
+        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
+        return self.mass.player_queues.get_active_queue(player_id)
 
-        # we collect a few playpoints of the player to determine
-        # average lag/drift so we can adjust accordingly
-        sync_playpoints = self._sync_playpoints
-
-        now = time.time()
-        if now < self._do_not_resync_before:
-            return
-
-        last_playpoint = sync_playpoints[-1] if sync_playpoints else None
-        if last_playpoint and (now - last_playpoint.timestamp) > 10:
-            # last playpoint is too old, invalidate
-            sync_playpoints.clear()
-        if last_playpoint and last_playpoint.sync_master != sync_master.player_id:
-            # this should not happen, but just in case
-            sync_playpoints.clear()
-
-        diff = int(
-            self._provider.get_corrected_elapsed_milliseconds(sync_master)
-            - self._provider.get_corrected_elapsed_milliseconds(self.client)
-        )
-
-        sync_playpoints.append(SyncPlayPoint(now, sync_master.player_id, diff))
-
-        # ignore unexpected spikes
+    def _report_repeat_shuffle(self, queue: PlayerQueue) -> None:
+        """Report repeat and shuffle of a queue in the status the client polls or is pushed."""
+        repeat = REPEATMODE_MAP[queue.repeat_mode]
+        shuffle = int(queue.shuffle_enabled)
+        extra_data = self.client.extra_data
         if (
-            sync_playpoints
-            and abs(statistics.fmean(abs(x.diff) for x in sync_playpoints) - abs(diff))
-            > DEVIATION_JUMP_IGNORE
+            extra_data.get("playlist repeat") == repeat
+            and extra_data.get("playlist shuffle") == shuffle
         ):
             return
+        extra_data["playlist repeat"] = repeat
+        extra_data["playlist shuffle"] = shuffle
+        self.client.signal_update()
 
-        min_req_playpoints = 2 if sync_master.elapsed_seconds < 2 else MIN_REQ_PLAYPOINTS
-        if len(sync_playpoints) < min_req_playpoints:
-            return
-
-        # get the average diff
-        avg_diff = statistics.fmean(x.diff for x in sync_playpoints)
-        delta = int(abs(avg_diff))
-
-        if delta < MIN_DEVIATION_ADJUST:
-            return
-
-        # resync the player by skipping ahead or pause for x amount of (milli)seconds
-        sync_playpoints.clear()
-        self._do_not_resync_before = now + 5
-        if avg_diff > MAX_SKIP_AHEAD_MS:
-            # player lagging behind more than MAX_SKIP_AHEAD_MS,
-            # we need to correct the sync_master
-            self.logger.debug("%s resync: pauseFor %sms", sync_master.name, delta)
-            self.mass.create_task(pause_and_unpause(sync_master, delta))
-        elif avg_diff > 0:
-            # handle player lagging behind, fix with skip_ahead
-            self.logger.debug("%s resync: skipAhead %sms", self.display_name, delta)
-            self.mass.create_task(self.client.skip_over(delta))
-        else:
-            # handle player is drifting too far ahead, use pause_for to adjust
-            self.logger.debug("%s resync: pauseFor %sms", self.display_name, delta)
-            self.mass.create_task(pause_and_unpause(self.client, delta))
+    @property
+    def _plays_for_bridge(self) -> bool:
+        """Return whether the stream on the player is that of its Sendspin bridge."""
+        return (bridge := self.sendspin_bridge) is not None and bridge.owns_stream
 
     async def _set_preset_items(self) -> None:
         """Set the presets for a player."""
         preset_items: list[SlimPreset] = []
         for preset_index in range(1, 11):
-            if preset_conf := self.mass.config.get_raw_player_config_value(
-                self.player_id, f"preset_{preset_index}"
+            if preset_conf := self.mass.config.get_protocol_value(
+                self.protocol_id, f"preset_{preset_index}"
             ):
                 try:
-                    media_item = await self.mass.music.get_item_by_uri(cast("str", preset_conf))
+                    preset_uri = cast("str", preset_conf)
+                    media_item = await self.mass.music.get_item_by_uri(preset_uri)
                     preset_items.append(
                         SlimPreset(
-                            uri=media_item.uri,
+                            uri=media_item.uri or preset_uri,
                             text=media_item.name,
                             icon=(
                                 self.mass.metadata.get_image_url(media_item.image)
@@ -761,13 +748,13 @@ class SqueezelitePlayer(Player):
 
     async def _set_display(self) -> None:
         """Set the display config for a player."""
-        display_enabled = self.mass.config.get_raw_player_config_value(
-            self.player_id,
+        display_enabled = self.mass.config.get_protocol_value(
+            self.protocol_id,
             CONF_ENTRY_DISPLAY.key,
             CONF_ENTRY_DISPLAY.default_value,
         )
-        visualization = self.mass.config.get_raw_player_config_value(
-            self.player_id,
+        visualization = self.mass.config.get_protocol_value(
+            self.protocol_id,
             CONF_ENTRY_VISUALIZATION.key,
             CONF_ENTRY_VISUALIZATION.default_value,
         )
@@ -775,27 +762,40 @@ class SqueezelitePlayer(Player):
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
 
-    def _get_sync_clients(self) -> Iterator[SlimClient]:
-        """Get all sync clients for a player."""
-        yield self.client
-        for member_id in self.group_members:
-            if member_id == self.player_id:  # ← Skip if it's the leader itself
-                continue
-            if self._provider.slimproto and (
-                slimplayer := self._provider.slimproto.get_player(member_id)
-            ):
-                yield slimplayer
+    def _sync_elapsed_after_flush(self) -> None:
+        """Drop an old-stream heartbeat that landed before the flush."""
+        self._attr_elapsed_time = self.client.elapsed_seconds
+        self._attr_elapsed_time_last_updated = time.time()
 
-    def _get_member_output_codec(self, member_player_id: str, media: PlayerMedia) -> str:
-        """Return the stream format to request for a sync group member."""
-        if media.media_type == MediaType.AUDIO_SOURCE:
-            member_player = self.mass.players.get_player(member_player_id)
-            if member_player and member_player.config.get_value(
-                CONF_PREFER_WAV_FOR_LIVE_SOURCES, default=False
-            ):
-                return "wav"
-        return self.mass.config.get_raw_player_config_value(
-            member_player_id, CONF_OUTPUT_CODEC, "flac"
+    def _store_volume(self) -> None:
+        """Keep the current volume in the protocol config so it survives a reconnect."""
+        volume = self.client.volume_level
+        if volume != self.mass.config.get_protocol_value(self.protocol_id, CONF_STORED_VOLUME):
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
+
+    def _report_delivered_format(self) -> None:
+        """Add the format Music Assistant streams to the player to the metadata of its stream."""
+        # the Sendspin bridge reports the format of its own stream
+        if self._plays_for_bridge or (media := self.client.current_media) is None:
+            return
+        metadata = media.metadata
+        # once, as the stream starts: the update goes to the stream requested last, which
+        # later on can be a newer one
+        if metadata.get("samplerate"):
+            return
+        source_id = cast("str | None", metadata.get("source_id"))
+        queue_item_id = cast("str | None", metadata.get("queue_item_id"))
+        if not source_id or not queue_item_id:
+            return
+        # the stream controller records the format once the player fetched the stream
+        queue_item = self.mass.player_queues.get_item(source_id, queue_item_id)
+        streamdetails = queue_item.streamdetails if queue_item else None
+        if streamdetails is None or (chain := streamdetails.audio_processing) is None:
+            return
+        player_id = self.player.player_id if self.player else self.protocol_id
+        output_format = next(
+            (output.output_format for output in chain.outputs if player_id in output.player_ids),
+            None,
         )
 
     def _sync_elapsed_after_flush(self) -> None:
@@ -847,20 +847,3 @@ async def _patched_send_strm(  # noqa: PLR0913
         output_threshold = (
             1  # amount of output buffer data before playback starts, in tenths of second
         )
-    data = struct.pack(
-        "!cc5sBcBcBBBLHL",
-        command,
-        autostart,
-        codec_details,
-        threshold,
-        spdif,
-        trans_duration,
-        trans_type,
-        flags,
-        output_threshold,
-        0,
-        replay_gain,
-        server_port,
-        server_ip,
-    )
-    await self.send_frame(b"strm", data + httpreq)

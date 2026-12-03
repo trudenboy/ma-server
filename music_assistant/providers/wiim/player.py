@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 import typing
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.errors import (
+    MusicAssistantError,
+    PlayerCommandFailed,
+    PlayerUnavailableError,
+)
 from music_assistant_models.player import DeviceInfo
 from pywiim import WiiMClient
 from wiim import PlayingStatus, WiimDevice
-from wiim.exceptions import WiimException
+from wiim.discovery import async_create_wiim_device
+from wiim.exceptions import WiimDeviceException, WiimException, WiimRequestException
 
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
@@ -33,7 +43,7 @@ from .constants import (
 from .grouping import NativeGroupRole
 
 if TYPE_CHECKING:
-    from async_upnp_client.client import UpnpService, UpnpStateVariable
+    from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
     from music_assistant_models.config_entries import ConfigEntry
 
     from .grouping import NativeGroupCoordinator
@@ -46,8 +56,34 @@ SDK_TO_MA_STATE: dict[PlayingStatus, PlaybackState] = {
     PlayingStatus.LOADING: PlaybackState.PLAYING,
 }
 
+# seconds a position read may run ahead of the time since MA handed the device its stream
+POSITION_SLACK = 2
+# seconds after the handover the time check ends, so an early app seek can't keep it armed
+POSITION_CHECK_TIMEOUT = 10
+# seconds after the device asked for its file again that its position is read back
+FILE_REQUEST_SYNC_DELAY = 1
 
-class WiimPlayer(Player):
+# seconds to wait after a first follower join for the firmware to restart the leader's stream
+JOIN_RESTART_TIMEOUT = 2
+# seconds between attempts to set up the SDK device of a speaker that is not reachable
+CONNECT_RETRY_INITIAL_DELAY = 30
+CONNECT_RETRY_MAX_DELAY = 600
+
+
+@dataclass
+class _JoinRestartWatch:
+    """The leader's stream and queue position captured when its first follower joins."""
+
+    uri: str
+    queue_id: str
+    anchor: float
+    anchor_at: float
+    speed: float
+    duration: int
+    restarted: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class WiimPlayer(PlayerProtocol):
     """Wiim Player in Music Assistant."""
 
     linkplay_backend = BACKEND_OFFICIAL
@@ -55,18 +91,32 @@ class WiimPlayer(Player):
     # the device reports a source the app released as plain 'paused', indistinguishable
     # from a real pause, so only the grace period can tell us the session is over.
     _attr_external_pause_idle_timeout = EXTERNAL_PAUSE_IDLE_TIMEOUT
+    # the source comes from the device's own input mode, and the source list leaves out
+    # the network input our stream arrives on, so a listed source (e.g. TV) is a takeover.
+    _attr_trusts_reported_source = True
 
     def __init__(
         self,
         provider: WiimProvider,
-        player_id: str,
-        device: WiimDevice,
+        protocol_id: str,
+        upnp_device: UpnpDevice,
+        description_url: str,
+        ip_address: str,
         mac_address: str | None = None,
     ) -> None:
-        """Initialize the Player."""
-        super().__init__(provider, player_id)
+        """
+        Initialize the Player.
 
-        self._attr_name = device.name
+        :param provider: The WiiM provider.
+        :param protocol_id: Id of the protocol.
+        :param upnp_device: The UPnP description of the device, as discovery probed it.
+        :param description_url: The URL of that description.
+        :param ip_address: The address the device was discovered at.
+        :param mac_address: The MAC address the device advertises, if any.
+        """
+        super().__init__(provider, protocol_id)
+
+        self._attr_name = upnp_device.friendly_name
         self._attr_type = PlayerType.PLAYER
         self._attr_supported_features = {
             PlayerFeature.PLAY_MEDIA,
@@ -79,28 +129,34 @@ class WiimPlayer(Player):
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.SELECT_SOURCE,
         }
-        self.device = device
+        self._attr_available = False
+        self._attr_needs_poll = True
+        # the SDK device, set up at every attach
+        self._device: WiimDevice | None = None
+        self._connect_task: asyncio.Task[None] | None = None
+        self._location_changed = asyncio.Event()
+        self._udn = upnp_device.udn
+        self._description_url = description_url
         self._wiim_controller = provider.wiim_controller
 
         self._attr_device_info = DeviceInfo(
-            model=device.model_name,
-            manufacturer=device.manufacturer or "WiiM",
-            software_version=device.firmware_version,
+            model=upnp_device.model_name,
+            manufacturer=upnp_device.manufacturer or "WiiM",
         )
-        self._attr_device_info.add_identifier(IdentifierType.UUID, device.udn.removeprefix("uuid:"))
-        if device.ip_address:
-            self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, device.ip_address)
+        self._attr_device_info.add_identifier(IdentifierType.UUID, self._udn.removeprefix("uuid:"))
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, ip_address)
         if mac_address:
             self._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac_address)
-
-        device.general_event_callback = self._handle_sdk_general_device_update
-        device.rendering_control_event_callback = self._handle_sdk_rendering_control_event
-        device.av_transport_event_callback = self._handle_sdk_av_transport_event
-        device.play_queue_event_callback = self._handle_sdk_play_queue_event
 
         self._last_logged_sdk_uri: str | None = None
         self._last_logged_sdk_status: PlayingStatus | None = None
         self._ma_stream_uri: str | None = None
+        # the stream URL MA last handed the device and the monotonic time it did so
+        self._ma_stream_sent: tuple[str, float] | None = None
+        # the metadata of the file MA last handed the device, while its start is to be checked
+        self._unchecked_file_metadata: str | None = None
+        self._join_restart_watch: _JoinRestartWatch | None = None
+        self._pending_join_resume: _JoinRestartWatch | None = None
         self._native_groups: NativeGroupCoordinator = provider.native_groups
         # a copy of the low-level client's detected capabilities, reused to pre-seed each
         # fresh command client so topology reads do not re-probe the device
@@ -115,19 +171,31 @@ class WiimPlayer(Player):
         return self._attr_supported_features
 
     @property
+    def fetches_files(self) -> bool:
+        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
+        return True
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
     def native_available(self) -> bool:
         """Return whether the device is currently reachable for grouping commands."""
-        return self.device.available
+        return self._device is not None and self._device.available
 
     @property
     def native_ip(self) -> str | None:
         """Return the device's current IP address, if known."""
-        return self.device.ip_address
+        if self._device is not None:
+            return self._device.ip_address
+        return self.device_info.ip_address
 
     @property
     def native_device_udn(self) -> str:
         """Return the device UDN used for official SDK grouping commands."""
-        return self.device.udn
+        return self._udn
 
     @property
     def can_group_with(self) -> set[str]:
@@ -140,7 +208,7 @@ class WiimPlayer(Player):
         # An unknown-leader follower belongs to an external group MA cannot see the leader
         # of; locking here keeps core from offering it as a grouping target for a regroup
         # the coordinator would then have to refuse.
-        return self._native_groups.is_unknown_leader_follower(self.player_id)
+        return self._native_groups.is_unknown_leader_follower(self.protocol_id)
 
     @property
     def poll_interval(self) -> int:
@@ -149,7 +217,18 @@ class WiimPlayer(Player):
 
     def is_native_group_compatible(self, other: Player) -> bool:
         """Only reachable coordinator-approved peers of either backend group natively."""
-        return other.player_id in self.can_group_with
+        return other.protocol_id in self.can_group_with
+
+    def set_location(self, ip_address: str, description_url: str) -> None:
+        """
+        Follow the speaker to the address discovery found it at.
+
+        :param ip_address: The address of the speaker.
+        :param description_url: The URL of its UPnP description at that address.
+        """
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, ip_address)
+        self._description_url = description_url
+        self._location_changed.set()
 
     def make_command_client(self) -> WiiMClient:
         """
@@ -160,8 +239,8 @@ class WiimPlayer(Player):
         commands, borrows the shared session and is never closed. Any capabilities detected
         by an earlier client are passed on so a fresh client does not re-probe the device.
         """
-        if not (ip := self.device.ip_address):
-            raise PlayerCommandFailed(f"Cannot command {self.player_id}: device address unknown")
+        if not (ip := self.native_ip):
+            raise PlayerCommandFailed(f"Cannot command {self.protocol_id}: device address unknown")
         capabilities = dict(self._command_capabilities) if self._command_capabilities else None
         return WiiMClient(ip, session=self.mass.http_session, capabilities=capabilities)
 
@@ -180,8 +259,7 @@ class WiimPlayer(Player):
         """Re-publish state after the topology coordinator changed this player's role."""
         # role/membership are derived by the coordinator, not from this player's own
         # attributes, so force a recalculation (e.g. synced_to) even when idle.
-        self.mark_state_dirty()
-        self._update_ma_state_from_sdk_cache()
+        self._update_ma_state_from_sdk_cache(force_update=True)
 
     # --- Lifecycle ---
 
@@ -197,26 +275,40 @@ class WiimPlayer(Player):
 
     async def poll(self) -> None:
         """Poll player for transport state and position updates."""
+        if self._device is None:
+            # the SDK device is still being set up
+            return
         await self._sync_position()
         await self._refresh_device_status()
         # slow, TTL-gated re-read of the native slave list (no busy polling loop)
         await self._native_groups.refresh_leader(self)
 
-    async def on_unload(self) -> None:
-        """Handle logic when the player is unloaded from the Player controller."""
-        await super().on_unload()
-        self._native_groups.unregister(self.player_id)
+    async def on_detach(self) -> None:
+        """Handle logic when the protocol is detached from its player."""
+        await super().on_detach()
+        self.mass.cancel_timer(self._position_sync_task_id)
+        if (connect_task := self._connect_task) is not None:
+            self._connect_task = None
+            connect_task.cancel()
+            # waits for the setup to end without raising how it ended: a failed setup was
+            # logged when it failed
+            await asyncio.wait([connect_task])
+        self._native_groups.unregister(self.protocol_id)
         self._native_groups.schedule_reconcile()
-        self.device.general_event_callback = None
-        self.device.av_transport_event_callback = None
-        self.device.rendering_control_event_callback = None
-        self.device.play_queue_event_callback = None
+        if (device := self._device) is None:
+            return
+        self._device = None
+        self._attr_available = False
+        device.general_event_callback = None
+        device.av_transport_event_callback = None
+        device.rendering_control_event_callback = None
+        device.play_queue_event_callback = None
         try:
-            await self._wiim_controller.remove_device(self.device.udn)
-            await self.device.disconnect()
+            await self._wiim_controller.remove_device(device.udn)
+            await device.disconnect()
         except Exception:
             self.logger.exception("Error tearing down WiiM device %s", self.name)
-        self.logger.debug("Player %s unloaded, SDK resources released", self.name)
+        self.logger.debug("Player %s detached, SDK resources released", self.name)
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return player-specific config entries."""
@@ -233,8 +325,10 @@ class WiimPlayer(Player):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media command."""
-        stream_url = await self.mass.streams.resolve_stream_url(self.player_id, media)
-        didl_metadata = create_didl_metadata(media, url=stream_url)
+        self._drop_join_restart_resume()
+        stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        serves_as_file = self.mass.streams.stream_url_serves_as_file(stream_url)
+        didl_metadata = create_didl_metadata(media, stream_url, serves_as_file)
         self.set_current_media(
             uri=stream_url,
             title=media.title,
@@ -248,19 +342,24 @@ class WiimPlayer(Player):
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
         self._ma_stream_uri = stream_url
+        self._ma_stream_sent = (stream_url, time.monotonic())
+        self._unchecked_file_metadata = didl_metadata if serves_as_file else None
         try:
             await self.device.async_play(uri=stream_url, metadata=didl_metadata)
         except WiimException as err:
             # The device never took our stream, so the guard must not outlive the attempt.
             self._ma_stream_uri = None
+            self._ma_stream_sent = None
             self._handle_command_error("play_media", err)
             return
         self._update_ma_state_from_sdk_cache()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing of the next queue item on the player."""
-        stream_url = await self.mass.streams.resolve_stream_url(self.player_id, media)
-        didl_metadata = create_didl_metadata(media, url=stream_url)
+        stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        didl_metadata = create_didl_metadata(
+            media, stream_url, self.mass.streams.stream_url_serves_as_file(stream_url)
+        )
         self.logger.debug(
             "enqueue_next_media on %s: queue_item_id=%s, uri=%s",
             self._attr_name,
@@ -288,6 +387,7 @@ class WiimPlayer(Player):
 
     async def pause(self) -> None:
         """Pause command."""
+        self._drop_join_restart_resume()
         try:
             await self.device.async_pause()
         except WiimException as err:
@@ -297,9 +397,11 @@ class WiimPlayer(Player):
 
     async def stop(self) -> None:
         """Stop command."""
+        self._drop_join_restart_resume()
         self._attr_active_source = None
         self._attr_current_media = None
         self._ma_stream_uri = None
+        self._unchecked_file_metadata = None
         try:
             await self.device.async_stop()
         except WiimException as err:
@@ -309,10 +411,20 @@ class WiimPlayer(Player):
 
     async def seek(self, position: int) -> None:
         """Seek to position in seconds."""
+        # a seek on the device runs ahead of the time since the handover
+        self._ma_stream_sent = None
         try:
             await self.device.async_seek(position)
         except WiimException as err:
             self._handle_command_error("seek", err)
+
+    def on_file_requested_again(self) -> None:
+        """Read the position back after the device resumed or seeked by itself."""
+        # the device sends no event for a seek of its own, which would leave the old position
+        # on display until the next poll
+        self.mass.call_later(
+            FILE_REQUEST_SYNC_DELAY, self._sync_position, task_id=self._position_sync_task_id
+        )
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
@@ -363,8 +475,9 @@ class WiimPlayer(Player):
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
         """Handle SET_MEMBERS command on the player."""
-        queue = self.mass.player_queues.get(self.player_id)
-        pq_data = self.mass.player_queues.queue_data_or_none(self.player_id) if queue else None
+        queue_id = self._queue_id
+        queue = self.mass.player_queues.get(queue_id) if queue_id else None
+        pq_data = self.mass.player_queues.queue_data_or_none(queue_id) if queue_id else None
         entry_sdk_uri = self.device.current_media.uri if self.device.current_media else None
         self.logger.debug(
             "set_members entry on %s: add=%s, remove=%s | "
@@ -380,9 +493,13 @@ class WiimPlayer(Player):
             entry_sdk_uri,
             self.device.playing_status,
         )
+        self._join_restart_watch = self._create_join_restart_watch(player_ids_to_add)
         try:
             await self._native_groups.set_members(self, player_ids_to_add, player_ids_to_remove)
         finally:
+            # a restart that fired before a later follower failed still needs the resume
+            await self._resume_after_join_restart()
+            self._join_restart_watch = None
             exit_sdk_uri = self.device.current_media.uri if self.device.current_media else None
             self.logger.debug(
                 "set_members exit on %s: sdk.current_uri=%s, sdk.playing_status=%s, "
@@ -418,6 +535,15 @@ class WiimPlayer(Player):
             except ValueError:
                 pass
             else:
+                watch = self._join_restart_watch
+                media = self.device.current_media
+                if (
+                    watch
+                    and sdk_status == PlayingStatus.LOADING
+                    and media
+                    and media.uri == watch.uri
+                ):
+                    watch.restarted.set()
                 if sdk_status in (
                     PlayingStatus.PLAYING,
                     PlayingStatus.PAUSED,
@@ -446,18 +572,91 @@ class WiimPlayer(Player):
 
     # --- Private helpers ---
 
-    def _update_ma_state_from_sdk_cache(self) -> None:
-        """Update MA state from SDK's cache/HTTP poll attributes."""
+    @property
+    def _queue_id(self) -> str | None:
+        """Return the id of the queue of the player this protocol is attached to."""
+        return self.player.player_id if self.player is not None else None
+
+    async def _connect(self) -> None:
+        """Set up the SDK device and follow its events."""
+        self._device = device = await self._create_device()
+        device.general_event_callback = self._handle_sdk_general_device_update
+        device.rendering_control_event_callback = self._handle_sdk_rendering_control_event
+        device.av_transport_event_callback = self._handle_sdk_av_transport_event
+        device.play_queue_event_callback = self._handle_sdk_play_queue_event
+        await self._wiim_controller.add_device(device)
+        self._attr_device_info.model = device.model_name
+        self._attr_device_info.manufacturer = device.manufacturer or "WiiM"
+        self._attr_device_info.software_version = device.firmware_version
+        self._attr_source_list = [
+            INPUT_MODE_SOURCES[mode_name]
+            for mode_name in device.supported_input_modes
+            if mode_name in INPUT_MODE_SOURCES and mode_name != SOURCE_NETWORK
+        ]
+        self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_AIRPLAY])
+        self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_SPOTIFY])
+        self._attr_source_list.append(PASSIVE_SOURCES[SOURCE_UNKNOWN])
+        # read the live topology before the availability goes out, then reconcile so any
+        # leader that already lists this device, or that it leads, self-heals regardless
+        # of discovery order.
+        await self._native_groups.refresh_leader(self, force=True)
+        self._native_groups.schedule_reconcile()
+        self._update_ma_state_from_sdk_cache()
+
+    async def _create_device(self) -> WiimDevice:
+        """Create the SDK device, retrying with a growing delay while it is not reachable."""
+        delay = CONNECT_RETRY_INITIAL_DELAY
+        while True:
+            self._location_changed.clear()
+            ip_address = self.native_ip
+            create = asyncio.ensure_future(
+                async_create_wiim_device(
+                    self._description_url,
+                    self.mass.http_session_no_ssl,
+                    host=ip_address,
+                    local_host=await self.mass.streams.get_source_ip(ip_address),
+                    polling_interval=60,
+                )
+            )
+            try:
+                return await asyncio.shield(create)
+            except asyncio.CancelledError:
+                # a detach cancelled the setup: release the device it still creates
+                create.add_done_callback(self._disconnect_abandoned_device)
+                raise
+            except (WiimRequestException, WiimDeviceException) as err:
+                self.logger.warning("Failed to initialize WiiM device at %s: %s", ip_address, err)
+            with contextlib.suppress(TimeoutError):
+                # a new location is tried at once
+                await asyncio.wait_for(self._location_changed.wait(), delay)
+            delay = min(delay * 2, CONNECT_RETRY_MAX_DELAY)
+
+    def _disconnect_abandoned_device(self, create: asyncio.Future[WiimDevice]) -> None:
+        """
+        Disconnect an SDK device whose setup finished after the protocol was detached.
+
+        :param create: The finished setup of the device.
+        """
+        if not create.cancelled() and create.exception() is None:
+            self.mass.create_task(create.result().disconnect())
+
+    def _update_ma_state_from_sdk_cache(self, force_update: bool = False) -> None:
+        """
+        Update MA state from SDK's cache/HTTP poll attributes.
+
+        :param force_update: Recalculate the player state even when nothing reported changed.
+        """
         was_available = self._attr_available
-        self._attr_available = self.device.available
+        self._attr_available = self.native_available
         self._republish_peers_if_availability_changed(was_available)
-        if self.device.name != self._attr_name:
-            self._attr_name = self.device.name
+        if self._device is not None and self._device.name != self._attr_name:
+            self._attr_name = self._device.name
+        self._update_channel_layout()
 
         if not self._attr_available:
             self._attr_current_media = None
             self._attr_active_source = None
-            self.update_state()
+            self.update_state(force_update=force_update)
             return
 
         self._update_volume_from_sdk_cache()
@@ -465,8 +664,8 @@ class WiimPlayer(Player):
         # The coordinator is the single native topology authority across both backends; this
         # mapper only reads the role, never writes it. The self-follower signal is fed from a
         # live group read on the poll/event refresh path.
-        if self._native_groups.role_of(self.player_id) == NativeGroupRole.FOLLOWER:
-            self._publish_follower_state()
+        if self._native_groups.role_of(self.protocol_id) == NativeGroupRole.FOLLOWER:
+            self._publish_follower_state(force_update)
             return
 
         media = self.device.current_media
@@ -478,19 +677,20 @@ class WiimPlayer(Player):
             self._attr_playback_state = new_state
 
         # Group members
-        self._attr_group_members = self._native_groups.members_of(self.player_id)
+        self._attr_group_members = self._native_groups.members_of(self.protocol_id)
 
         if play_mode and play_mode != SOURCE_NETWORK and play_mode in INPUT_MODE_SOURCES:
             self._attr_active_source = INPUT_MODE_SOURCES[play_mode].id
         elif play_mode == SOURCE_NETWORK:
             # the queue is registered just after the player, so an early poll can precede it
-            ma_queue = self.mass.player_queues.get(self.player_id)
+            queue_id = self._queue_id
+            ma_queue = self.mass.player_queues.get(queue_id) if queue_id else None
             if device_uri == "wiimu_airplay":
                 self._attr_active_source = SOURCE_AIRPLAY
             elif device_uri.startswith("spotify:"):
                 self._attr_active_source = SOURCE_SPOTIFY
             elif ma_queue and ma_queue.current_item:
-                self._attr_active_source = self.player_id
+                self._attr_active_source = queue_id
             else:
                 self._attr_active_source = SOURCE_UNKNOWN
         else:
@@ -502,7 +702,7 @@ class WiimPlayer(Player):
         elif self._attr_active_source in PASSIVE_SOURCES:
             source_display_name = PASSIVE_SOURCES[self._attr_active_source].name
 
-        is_ma_source = self._attr_active_source == self.player_id
+        is_ma_source = self._queue_id is not None and self._attr_active_source == self._queue_id
         sdk_has_metadata = bool(media and (media.title or media.artist or media.album))
 
         if self._attr_active_source is None:
@@ -522,7 +722,7 @@ class WiimPlayer(Player):
             )
 
         self._log_sdk_state_change()
-        self.update_state()
+        self.update_state(force_update=force_update)
 
     def _resolve_playback_state(
         self, device_uri: str, play_mode: str | None
@@ -562,7 +762,8 @@ class WiimPlayer(Player):
             and new_sdk_status == self._last_logged_sdk_status
         ):
             return
-        ma_queue = self.mass.player_queues.get(self.player_id)
+        queue_id = self._queue_id
+        ma_queue = self.mass.player_queues.get(queue_id) if queue_id else None
         self.logger.debug(
             "WiiM state changed on %s: uri=%r->%r, status=%s->%s | queue.current_item_id=%s",
             self._attr_name,
@@ -618,6 +819,39 @@ class WiimPlayer(Player):
             self._attr_elapsed_time_last_updated = time.time()
         self._update_ma_state_from_sdk_cache()
 
+    async def _hand_over_file_again(
+        self, stream_url: str, position: int, since_sent: float
+    ) -> bool:
+        """
+        Hand the device its file again when it does not load it at its first byte.
+
+        The start of a file is checked until the device plays it or got it a second time.
+
+        :param stream_url: The URL of the stream MA handed the device, which it reports.
+        :param position: The position in seconds the device reports for that stream.
+        :param since_sent: Seconds since MA handed the device the stream.
+        :return: Whether the file was handed over again.
+        """
+        metadata = self._unchecked_file_metadata
+        if metadata is None:
+            return False
+        if position <= since_sent:
+            if self.device.playing_status == PlayingStatus.PLAYING:
+                self._unchecked_file_metadata = None
+            return False
+        # The firmware loads a new stream where an earlier seek on the device went, and drops
+        # it when that is past its end. It does so once, so a second handover starts right.
+        self.logger.debug(
+            "%s loads its new stream at %s s, handing it over again", self._attr_name, position
+        )
+        self._unchecked_file_metadata = None
+        self._ma_stream_sent = (stream_url, time.monotonic())
+        try:
+            await self.device.async_play(uri=stream_url, metadata=metadata)
+        except WiimException as err:
+            self._handle_command_error("play_media", err)
+        return True
+
     def _handle_command_error(self, action: str, err: WiimException) -> None:
         """Handle a command error by logging and refreshing state."""
         self.logger.warning("Command '%s' failed on %s: %s", action, self._attr_name, err)
@@ -630,8 +864,12 @@ class WiimPlayer(Player):
         if was_available != self._attr_available:
             self._native_groups.schedule_republish()
 
-    def _publish_follower_state(self) -> None:
-        """Publish the volume-only state of a native follower and clear its playback."""
+    def _publish_follower_state(self, force_update: bool = False) -> None:
+        """
+        Publish the volume-only state of a native follower and clear its playback.
+
+        :param force_update: Recalculate the player state even when nothing reported changed.
+        """
         # MA derives a follower's playback from the leader, so this player publishes only its
         # own volume/mute and manages no members. Clear the follower-owned state first so the
         # active-output clear below (which publishes immediately) never emits the stale
@@ -642,22 +880,19 @@ class WiimPlayer(Player):
         self._attr_active_source = None
         self._attr_current_media = None
         self._attr_group_members = []
-        if self.active_output_protocol is not None:
-            self.set_active_output_protocol(None)
-        self.update_state()
+        if self.player is not None and self.player.active_output_protocol is not None:
+            self.player.set_active_output_protocol(None)
+        self.update_state(force_update=force_update)
 
     def _schedule_topology_refresh(self) -> None:
         """Force one live topology + self-role re-read, deduplicated over Slave-event bursts."""
         # abort_existing=False deduplicates on the shared task_id: while a forced read is in
         # flight, further events neither start a second read (leading-edge throttle) nor
         # cancel the running one, so a burst neither hammers the device nor starves
-        # reconciliation. Passing the coroutine function lets the runtime drop a deduplicated
-        # call cleanly.
+        # reconciliation.
         self.mass.create_task(
-            self._native_groups.refresh_leader,
-            self,
-            task_id=f"wiim_topology_{self.player_id}",
-            force=True,
+            self._native_groups.refresh_leader(self, force=True),
+            task_id=f"wiim_topology_{self.protocol_id}",
         )
 
     def _update_volume_from_sdk_cache(self) -> None:

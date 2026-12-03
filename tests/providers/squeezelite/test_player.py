@@ -14,10 +14,15 @@ from aioslimproto.models import SlimEvent
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerType
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_OUTPUT_CODEC,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
+from music_assistant.constants import PlaybackQuality
+from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
+from music_assistant.providers.squeezelite.constants import (
+    CONF_ENTRY_DISPLAY,
+    CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_POWER,
+    CONF_STORED_VOLUME,
+    DEFAULT_PLAYER_VOLUME,
+    REPEATMODE_MAP,
 )
 from music_assistant.providers.squeezelite.constants import (
     CONF_STORED_VOLUME,
@@ -27,82 +32,79 @@ from music_assistant.providers.squeezelite.player import SqueezelitePlayer, is_p
 from tests.common import use_real_create_task
 
 
-async def test_squeezelite_prefers_wav_for_live_sources_by_default() -> None:
+def test_squeezelite_plays_live_sources_as_wav_by_default() -> None:
     """Squeezelite players default to the known-compatible low-latency WAV path."""
-
-    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-        return
-        yield  # pragma: no cover - makes this an async generator
-
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
-    player.mass = mass = MagicMock()
-    mass.music.playlists.iter_library_items = _no_library_items
-    mass.music.radio.iter_library_items = _no_library_items
+    player._config = MagicMock(get_value=MagicMock(return_value=None))
 
-    entries = await player.get_config_entries()
-    entry = next(entry for entry in entries if entry.key == CONF_PREFER_WAV_FOR_LIVE_SOURCES)
-
-    assert (
-        entry.default_value == CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED.default_value
-    )
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
 
-def _member_player(*, prefer_wav_for_live_sources: bool) -> MagicMock:
-    """Return a mocked member player with the given effective WAV preference."""
-    member = MagicMock()
-    member.config.get_value.side_effect = lambda key, default=None: (
-        prefer_wav_for_live_sources if key == CONF_PREFER_WAV_FOR_LIVE_SOURCES else default
-    )
-    return member
+def test_a_player_defaults_to_lossless_uncompressed() -> None:
+    """A player the user picked no playback quality for is streamed lossless, uncompressed."""
+    player = SqueezelitePlayer.__new__(SqueezelitePlayer)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
     """Return an uninitialized SqueezelitePlayer alongside its mocked mass instance."""
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
     player.mass = mass = MagicMock()
+    player._protocol_id = "p1"
+    player._player = None
+    player._provider = MagicMock(get_protocol=lambda pid: mass.players.get_protocol(pid))
     return player, mass
 
 
-def test_group_audio_source_uses_wav_when_member_prefers_it() -> None:
-    """A sync group member that opted into low-latency WAV gets WAV for AudioSource media."""
+@pytest.mark.parametrize(
+    ("media_type", "expected"),
+    [
+        (MediaType.RADIO, (64, 1)),
+        (MediaType.AUDIO_SOURCE, (64, 1)),
+        (MediaType.ANNOUNCEMENT, (64, 1)),
+        (MediaType.TRACK, (64, 20)),
+    ],
+)
+async def test_live_streams_start_on_a_smaller_buffer(
+    media_type: MediaType, expected: tuple[int, int]
+) -> None:
+    """Radio, AudioSource and announcement streams start on a smaller buffer, also when repeated."""
     player, mass = _player_with_mocked_mass()
-    mass.players.get_player.return_value = _member_player(prefer_wav_for_live_sources=True)
-
-    codec = player._get_member_output_codec(
-        "member_1", PlayerMedia(uri="fake://x", media_type=MediaType.AUDIO_SOURCE)
+    mass.player_queues.get.return_value = MagicMock(
+        repeat_mode=RepeatMode.ONE, shuffle_enabled=False
     )
+    player.client = slimplayer = MagicMock()
+    slimplayer.play_url = AsyncMock()
 
-    assert codec == "wav"
-    mass.config.get_raw_player_config_value.assert_not_called()
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/stream.flac",
+        media=PlayerMedia(uri="fake://x", media_type=media_type, source_id="queue_1"),
+    )
+    # the repeat-one re-enqueue is scheduled, not awaited here
+    mass.call_later.call_args.args[1].close()
+
+    assert slimplayer.play_url.call_count == 2
+    for play_call in slimplayer.play_url.call_args_list:
+        thresholds = (play_call.kwargs["stream_threshold"], play_call.kwargs["output_threshold"])
+        assert thresholds == expected
 
 
-def test_group_audio_source_falls_back_to_output_codec_when_disabled() -> None:
-    """A sync group member that disabled the WAV preference uses its configured output codec."""
+async def test_a_quiet_track_fills_the_stream_buffer_from_its_head_start() -> None:
+    """A player can start on the audio a stream hands over at once, also for a quiet track."""
     player, mass = _player_with_mocked_mass()
-    mass.players.get_player.return_value = _member_player(prefer_wav_for_live_sources=False)
-    mass.config.get_raw_player_config_value.return_value = "aac"
+    mass.player_queues.get.return_value = None
+    player.client = slimplayer = MagicMock()
+    slimplayer.play_url = AsyncMock()
 
-    codec = player._get_member_output_codec(
-        "member_1", PlayerMedia(uri="fake://x", media_type=MediaType.AUDIO_SOURCE)
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/stream.flac",
+        media=PlayerMedia(uri="fake://x", media_type=MediaType.TRACK, source_id="queue_1"),
     )
 
-    assert codec == "aac"
-    mass.config.get_raw_player_config_value.assert_called_once_with(
-        "member_1", CONF_OUTPUT_CODEC, "flac"
-    )
-
-
-def test_group_regular_track_ignores_wav_preference() -> None:
-    """Regular track playback in a sync group always uses the member's configured codec."""
-    player, mass = _player_with_mocked_mass()
-    mass.config.get_raw_player_config_value.return_value = "flac"
-
-    codec = player._get_member_output_codec(
-        "member_1", PlayerMedia(uri="fake://x", media_type=MediaType.TRACK)
-    )
-
-    assert codec == "flac"
-    mass.players.get_player.assert_not_called()
+    stream_threshold_kb = slimplayer.play_url.call_args.kwargs["stream_threshold"]
+    head_start = STREAM_HEAD_START[PacingProfile.BUFFERED]
+    assert stream_threshold_kb <= head_start * PLAIN_TONE_FLAC_KB_PER_SECOND
 
 
 @pytest.mark.parametrize(

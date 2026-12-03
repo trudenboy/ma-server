@@ -2,30 +2,39 @@
 MusicAssistant PlayerController.
 
 Handles all logic to control supported players,
-which are provided by Player Providers.
+whose devices are provided by Player Providers.
 
-Note that the PlayerController has a concept of a 'player' and a 'playerstate'.
-The Player is the actual object that is provided by the provider,
-which incorporates the (unaltered) state of the player (e.g. volume, state, etc)
-and functions for controlling the player (e.g. play, pause, etc).
+Note that the PlayerController has a concept of a 'player', a 'protocol' and a 'playerstate'.
+The Player is what users and clients see, one per device, and is owned by this controller.
+A protocol is the object a provider registers for its device, which this controller
+attaches to a player: it incorporates the (unaltered) state the device reports
+(e.g. volume, state, etc) and the functions for controlling the device (e.g. play, pause, etc).
 
-The playerstate is the (final) state of the player, including any user customizations
-and transformations that are applied to the player.
+The playerstate is the (final) state of the player, derived from what its protocols
+report, including any user customizations and transformations that are applied to it.
 The playerstate is the object that is exposed to the outside world (via the API).
+
+The controller is composed of one mixin per concern, over the registry in base.py:
+- lifecycle.py: attaching and detaching protocols, creating, removing, enabling and
+  disabling players
+- protocol_linking.py: finding the player a protocol belongs to
+- merging.py: merging two players, taking a protocol off its player
+- state_updates.py: publishing the state of a player and acting on its changes
+- config_changes.py: what a changed player, protocol or DSP config does
+- locks.py: the player command locks
+- playback.py, outputs.py, audio_sources.py, power.py, volume.py, group_commands.py,
+  sleep_timer.py and announcements.py: the player commands
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
-from music_assistant_models.auth import Scope
-from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.constants import (
     PLAYER_CONTROL_FAKE,
@@ -61,24 +70,7 @@ from music_assistant_models.player import PlayerOptionValueType
 from music_assistant_models.player_control import PlayerControl
 
 from music_assistant.constants import (
-    ATTR_ACTIVE_SOURCE,
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
-    ATTR_AVAILABLE,
-    ATTR_ENABLED,
-    ATTR_FAKE_MUTE,
-    ATTR_FAKE_POWER,
-    ATTR_FAKE_VOLUME,
-    ATTR_GROUP_MEMBERS,
-    ATTR_GROUP_VOLUME_SNAPSHOT,
-    ATTR_LAST_POLL,
-    ATTR_MUTE_CONTROL,
-    ATTR_MUTE_LOCK,
-    ATTR_POWER_CONTROL,
-    ATTR_POWERED,
-    ATTR_PREVIOUS_VOLUME,
-    ATTR_SUPPORTED_FEATURES,
-    ATTR_VOLUME_CONTROL,
-    ATTR_VOLUME_TARGET,
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_AUTO_PLAY,
     CONF_CACHED_ARP_MAC,
@@ -98,7 +90,6 @@ from music_assistant.constants import (
     CONF_REPORTED_MAC,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_STEP,
-    VERBOSE_LOG_LEVEL,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -115,23 +106,20 @@ from music_assistant.helpers.util import (
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.player import Player, PlayerMedia, PlayerState
 from music_assistant.models.player_provider import PlayerProvider
-from music_assistant.models.plugin import PluginProvider, SourceControlValue
 
 from .announcements import AnnouncementsMixin
 from .audio_sources import AudioSourceMixin, AudioSourceSession
 from .constants import PlayerLockPurpose
 from .helpers import handle_player_command, is_own_client_player, wait_for_power_on
 from .protocol_linking import ProtocolLinkingMixin
+from .sleep_timer import SleepTimerMixin
+from .state_updates import StateUpdatesMixin
+from .volume import VolumeMixin
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from music_assistant_models.config_entries import (
-        CoreConfig,
-        PlayerConfig,
-    )
-    from music_assistant_models.player import OutputProtocol
-    from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.json import SerializableType
@@ -174,15 +162,49 @@ UNGROUP_ON_POWER_OFF_TYPES = {PlayerType.PLAYER, PlayerType.STEREO_PAIR}
 _SENTINEL: Any = object()
 
 
-class PlayerController(AnnouncementsMixin, AudioSourceMixin, ProtocolLinkingMixin, CoreController):
-    """Controller holding all logic to control registered players."""
+class PlayerController(
+    PlayerLifecycleMixin,
+    ProtocolLinkingMixin,
+    PlayerMergingMixin,
+    StateUpdatesMixin,
+    ConfigChangesMixin,
+    PlayerLocksMixin,
+    PlaybackMixin,
+    OutputsMixin,
+    PlayerAudioSourcesMixin,
+    PowerMixin,
+    VolumeMixin,
+    GroupCommandsMixin,
+    SleepTimerMixin,
+    AnnouncementsMixin,
+):
+    """Controller holding all logic to control the players it owns."""
 
     domain: str = "players"
+    engine_settings = (EngineSetting(EngineKind.SPEECH, CONF_ANNOUNCE_TTS_ENGINE),)
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
         super().__init__(mass)
         self._players: dict[str, Player] = {}
+        # the registered protocol objects that are attached to their player, or held while
+        # it is not known yet which player they belong to, by their id
+        self._protocols: dict[str, PlayerProtocol] = {}
+        # the protocol objects the providers hold that are not attached: detached, or not
+        # attached as their player is disabled or the user switched the protocol off
+        self._unattached: weakref.WeakValueDictionary[str, PlayerProtocol] = (
+            weakref.WeakValueDictionary()
+        )
+        # the attach that is setting up a protocol, by protocol id
+        self._attaching: dict[str, _Attach] = {}
+        # the ids of the players that are being removed, which no protocol attaches to
+        self._removing: set[str] = set()
+        # when each player provider was last loaded (monotonic), by instance id
+        self._providers_loaded_at: dict[str, float] = {}
+        # when each protocol that needs polling was last polled, by protocol id
+        self._last_polls: dict[str, float] = {}
+        # the player id behind every legacy id of the stored players
+        self._legacy_ids: dict[str, str] = {}
         self._controls: dict[str, PlayerControl] = {}
         self.manifest.name = "Player Controller"
         self.manifest.description = (
@@ -196,12 +218,19 @@ class PlayerController(AnnouncementsMixin, AudioSourceMixin, ProtocolLinkingMixi
         self._task_held_locks: dict[int, set[str]] = {}
         # Lock to prevent race conditions during player registration
         self._register_lock = asyncio.Lock()
-        # Track pending protocol player evaluations (delayed to allow all protocols to register)
+        # the end of the wait of every held protocol whose identifiers may still arrive
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
-        # Serialize delayed evaluations to prevent race conditions
-        self._delayed_evaluation_lock = asyncio.Lock()
         # Live external AudioSource playing on a player, keyed on player_id
         self._source_sessions: dict[str, AudioSourceSession] = {}
+        # the wait of each command for the switched-off members of a player, with the id
+        # of that player and of those members: cancelling it calls the wait off
+        self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}
+        # the commands that wait for a player to start up after its power control was
+        # switched on, by player id
+        self._power_on_waits: dict[str, _PowerOnWait] = {}
+        # the players whose power control, which cuts their power, read off or was
+        # switched off, by player id: whether their power counts as cut by now
+        self._power_cuts: dict[str, bool] = {}
         # Subscribers for player state updates (called with player + changed_values)
         self._state_update_subscribers: list[
             Callable[[Player, dict[str, tuple[Any, Any]]], None]
@@ -292,19 +321,12 @@ class PlayerController(AnnouncementsMixin, AudioSourceMixin, ProtocolLinkingMixi
 
     async def setup(self, config: CoreConfig) -> None:
         """Async initialize of module."""
-        self._repair_protocol_parent_links()
+        self._build_legacy_id_index()
         self._poll_task = self.mass.create_task(self._poll_players())
-        self.mass.tasks.register_scheduled_task(
-            task_id="fix_group_member_configs",
-            name="Fix sync group member configurations",
-            handler=self._fix_group_member_configs,
-            schedule=TaskSchedule.weekly(
-                days_of_week=[0],
-                hour=4,
-                minute=0,
-            ),
-            initial_delay=300,
-        )
+
+    async def post_setup(self) -> None:
+        """Bring back the stored players, before any provider registers a protocol."""
+        await self._restore_players()
 
     async def close(self) -> None:
         """Cleanup on exit."""
@@ -322,21 +344,56 @@ class PlayerController(AnnouncementsMixin, AudioSourceMixin, ProtocolLinkingMixi
         """Return diagnostics info for this controller to include in diagnostics reports."""
         players = list(self._players.values())
         return {
-            "players_synced": sum(player.state.synced_to is not None for player in players),
-            "players_with_active_group": sum(
-                player.state.active_group is not None for player in players
-            ),
+            "players_synced": sum(player.synced_to is not None for player in players),
+            "players_with_active_group": sum(player.active_group is not None for player in players),
             "announcements_in_progress": sum(
                 bool(player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)) for player in players
             ),
             "pending_protocol_evaluations": len(self._pending_protocol_evaluations),
+            # how the players are made up, without anything that names them
+            "player_protocols": [
+                {
+                    "type": player.type.value,
+                    "available": player.available,
+                    "protocols": [
+                        {
+                            "domain": protocol.domain,
+                            "role": protocol.role.value,
+                            "available": protocol.available,
+                            "active": protocol.active,
+                        }
+                        for protocol in player.protocols
+                    ],
+                }
+                for player in players
+            ],
         }
 
     async def on_provider_loaded(self, provider: PlayerProvider) -> None:
         """Handle logic when a provider is loaded."""
+        self._providers_loaded_at[provider.instance_id] = time.monotonic()
 
     async def on_provider_unload(self, provider: PlayerProvider) -> None:
-        """Handle logic when a provider is (about to get) unloaded."""
+        """
+        Handle logic when a provider is (about to get) unloaded.
+
+        Its protocols are detached: the players stay, on what their other protocols offer.
+        """
+        # a discovery that was asked for must not run against the instance that goes
+        self.mass.cancel_timer(f"discover_players_{provider.instance_id}")
+        for protocol in list(self._protocols.values()):
+            if protocol.provider.instance_id == provider.instance_id:
+                await self.unregister(protocol.protocol_id)
+
+    def on_provider_manifests_changed(self) -> None:
+        """
+        Handle a provider manifest that was registered or removed while the server runs.
+
+        A player without protocols says in its state whether its provider is installed.
+        """
+        for player in self._players.values():
+            if not player.attached_protocols:
+                self.trigger_player_update(player.player_id)
 
     @property
     def providers(self) -> list[PlayerProvider]:

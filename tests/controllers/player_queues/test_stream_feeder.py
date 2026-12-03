@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -15,10 +15,26 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
+import music_assistant.controllers.streams.audio_buffer as buffer_mod
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.players import locks as players_locks
+from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from tests.common import bare_player_controller
+from tests.controllers.streams.stream_slot_rig import (
+    QUEUE_ID,
+    SESSION_ID,
+    SlotRig,
+    allow_starts,
+    given_up,
+    realtime_capture,
+)
+
+if TYPE_CHECKING:
+    from music_assistant.controllers.players import PlayerController
+    from music_assistant.mass import MusicAssistant
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -43,11 +59,11 @@ async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer
         await release_wait.wait()
         yield
 
-    player_state = SimpleNamespace(
+    player = SimpleNamespace(
         playback_state=PlaybackState.IDLE,
+        fake_paused=False,
         active_source="q1",
     )
-    player = SimpleNamespace(state=player_state)
 
     mass = MagicMock()
     mass.players = MagicMock()
@@ -87,7 +103,7 @@ async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer
     assert wait_entered.is_set()
     mass.players.enqueue_next_media.assert_not_awaited()
 
-    player_state.playback_state = PlaybackState.PLAYING
+    player.playback_state = PlaybackState.PLAYING
     release_wait.set()
     await enqueue_task
 
@@ -246,27 +262,74 @@ async def test_prepare_next_uses_the_speculative_capacity_budget() -> None:
         reason="prepare_next",
         capacity_wait_timeout=STREAM_SLOT_WAIT_TIMEOUT,
         allow_provider_match=False,
+        take_over_slots=False,
     )
     assert mass.create_task.call_args.kwargs == {
         "task_id": "prepare_next_audio_buffer_queue-1",
+        "task_name": "prepare_next_audio_buffer_queue-1",
         "abort_existing": True,
     }
 
 
+async def test_prepare_next_waits_for_capacity_as_long_as_the_caller_allows() -> None:
+    """A caller that knows when the next item is due can let the preparation wait longer."""
+    controller, next_item, mass = _controller_with_next_item()
+    mass.streams.audio.get_audio_buffer = AsyncMock()
+
+    controller.prepare_next_audio_buffer("queue-1", "current", capacity_wait_timeout=30.0)
+    await mass.create_task.call_args.args[0]
+
+    mass.streams.audio.get_audio_buffer.assert_awaited_once_with(
+        next_item,
+        reason="prepare_next",
+        capacity_wait_timeout=30.0,
+        allow_provider_match=False,
+        take_over_slots=False,
+    )
+
+
+async def _prepare_and_hold(
+    rig: SlotRig, playing: QueueItem
+) -> tuple[asyncio.Task[None], asyncio.Event]:
+    """
+    Start the preparation of "track 1" and hold the first audio of its source back.
+
+    :param rig: The rig whose queue plays.
+    :param playing: The track that plays before "track 1".
+    :return: The preparation, which waits for that audio with its source open, and the event
+        that lets the audio through.
+    """
+    opened = asyncio.Event()
+    first_audio = asyncio.Event()
+
+    async def _held_back() -> AsyncGenerator[bytes]:
+        opened.set()
+        await first_audio.wait()
+        async for chunk in realtime_capture():
+            yield chunk
+
+    rig.sources["track 1"] = _held_back
+    preparation = rig.queues.prepare_next_audio_buffer(QUEUE_ID, playing.queue_item_id)
+    assert preparation is not None
+    await asyncio.wait_for(opened.wait(), 1)
+    return preparation, first_audio
+
+
 @pytest.mark.parametrize(
-    ("is_buffering", "expect_cleared"),
-    [(True, True), (False, False)],
-    ids=["still_filling", "completed"],
+    ("still_next", "expect_released"),
+    [(False, True), (True, False)],
+    ids=["no_longer_next", "still_next"],
 )
 async def test_an_aborted_prepare_releases_its_half_filled_source(
-    is_buffering: bool, expect_cleared: bool
+    rig: SlotRig, still_next: bool, expect_released: bool
 ) -> None:
-    """Aborting a prewarm must free its slot instead of pinning it until the inactivity sweep."""
-    controller, next_item, mass = _controller_with_next_item()
-    buffer = MagicMock()
-    buffer.is_buffering = is_buffering
-    buffer.clear = AsyncMock()
-    started = asyncio.Event()
+    """An aborted prewarm frees its slot when its track no longer plays next, and only then."""
+    playing, prepared, later = rig.play("track 0", "track 1", "track 2")
+    preparation, _first_audio = await _prepare_and_hold(rig, playing)
+    half_filled = rig.buffer(prepared)
+    if not still_next:
+        # the track leaves the queue behind its back, so only the abort can release its audio
+        rig.queues._queue_data[QUEUE_ID].items = [playing, later]
 
     async def _hang(*_args: object, **_kwargs: object) -> None:
         # the producer is already running and owns a source slot at this point
@@ -281,9 +344,11 @@ async def test_an_aborted_prepare_releases_its_half_filled_source(
     await started.wait()
     prepare_task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await prepare_task
+        await preparation
 
-    assert buffer.clear.await_count == (1 if expect_cleared else 0)
+    assert await given_up(half_filled) is expect_released
+    assert rig.fills(half_filled) is not expect_released
+    assert rig.slot_free() is expect_released
 
 
 async def test_prepare_next_gives_up_softly_on_a_capacity_failure() -> None:

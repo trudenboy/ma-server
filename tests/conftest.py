@@ -8,13 +8,13 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models import helpers as models_helpers
-from zeroconf.asyncio import AsyncZeroconf
 
 from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.community_catalog import CommunityCatalogController
 from music_assistant.controllers.config import ConfigController
 from music_assistant.mass import MusicAssistant
 from tests.common import (
@@ -80,32 +80,29 @@ def isolate_models_global_cache() -> Generator[None]:
     models_helpers._global_cache.clear()
 
 
+@pytest.fixture(autouse=True)
+def isolate_matching_options() -> Generator[None]:
+    """
+    Reset the library matching options between tests.
+
+    The music controller hands its matching options to the compare helpers as module-level
+    state, which a test that turns one on would otherwise leave on for later tests.
+    """
+    yield
+    set_keep_remasters_apart(False)
+
+
+@pytest.fixture
+def keep_remasters_apart() -> None:
+    """Turn on the matching option that keeps remastered versions apart."""
+    set_keep_remasters_apart(True)
+
+
 @pytest.fixture(name="caplog")
 def caplog_fixture(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
     """Set log level to debug for tests using the caplog fixture."""
     caplog.set_level(logging.DEBUG)
     return caplog
-
-
-def _create_mock_zeroconf() -> MagicMock:
-    """
-    Create a mock AsyncZeroconf that prevents real network I/O.
-
-    Uses spec=AsyncZeroconf to ensure the mock only has valid attributes,
-    preventing it from being mistakenly registered as an API handler.
-    """
-    mock_zc = MagicMock(spec=AsyncZeroconf)
-    # Set up nested zeroconf object with proper spec
-    mock_inner_zc = NonCallableMagicMock()
-    mock_inner_zc.cache = NonCallableMagicMock()
-    mock_inner_zc.cache.cache = {}  # Empty cache - no discovered services
-    mock_zc.zeroconf = mock_inner_zc
-    # Set up async methods
-    mock_zc.async_register_service = AsyncMock()
-    mock_zc.async_update_service = AsyncMock()
-    mock_zc.async_unregister_service = AsyncMock()
-    mock_zc.async_close = AsyncMock()
-    return mock_zc
 
 
 @pytest.fixture
@@ -191,6 +188,17 @@ async def mass_minimal(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]
         yield mass_instance
 
 
+@pytest.fixture
+async def music_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
+    """
+    Create a Music Assistant instance with only library storage and a fresh database.
+
+    :param tmp_path: Temporary directory for test data.
+    """
+    async with _music_mass_context(tmp_path) as mass_instance:
+        yield mass_instance
+
+
 @pytest.fixture(scope="class")
 async def music_mass_class(
     tmp_path_factory: pytest.TempPathFactory,
@@ -228,6 +236,8 @@ async def _minimal_mass_context(
     await mass_instance.config.setup()
     mass_instance.discovery = DiscoveryController(mass_instance)
     mass_instance.cache = CacheController(mass_instance)
+    mass_instance.translations = TranslationController(mass_instance)
+    mass_instance.community_catalog = CommunityCatalogController(mass_instance)
 
     try:
         yield mass_instance
@@ -286,9 +296,17 @@ async def _music_mass_context(
         mass_instance.metadata = MagicMock()
         mass_instance.metadata.schedule_update_metadata = MagicMock()
         mass_instance.metadata.invalidate_image_cache = AsyncMock()
+        # real custom image storage on top of the mocked metadata controller
+        image_store = ImageProxyMixin()
+        image_store.mass = mass_instance
+        image_store.invalidate_image_cache = mass_instance.metadata.invalidate_image_cache  # type: ignore[method-assign]
+        mass_instance.metadata.store_custom_image = image_store.store_custom_image
+        mass_instance.metadata.delete_custom_image = image_store.delete_custom_image
+        mass_instance.metadata.is_custom_image = image_store.is_custom_image
         mass_instance.webserver = MagicMock()
         mass_instance.webserver.auth.list_users = AsyncMock(return_value=[])
 
+        mass_instance.statistics = StatisticsController(mass_instance)
         mass_instance.music = MusicController(mass_instance)
         music_config = await mass_instance.config.get_core_config(mass_instance.music.domain)
         await mass_instance.music.setup(music_config)

@@ -12,6 +12,7 @@ from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    ItemMapping,
     MediaItemImage,
     ProviderMapping,
     Track,
@@ -29,6 +30,12 @@ ARTIST_MBID = "aa1b2c3d-1c99-4c1b-b0f1-9f2c1b2a3d44"
 ARTIST_IMAGE = "http://images/artist1.jpg"
 
 
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass: MusicAssistant) -> MusicAssistant:
+    """Run on a library-only instance: these tests only touch the library."""
+    return music_mass
+
+
 def _artist_stub() -> Artist:
     """Return the bare artist providers embed in their track payloads."""
     return Artist(
@@ -43,6 +50,33 @@ def _artist_stub() -> Artist:
             )
         },
     )
+
+
+def _track_on_album(
+    item_id: str, artist_item_id: str, artist_name: str, album: Album, in_library: bool = True
+) -> Track:
+    """Return a provider track on the given album, credited to a single artist."""
+    track = create_track("spotify_1", item_id, name=item_id, isrc=f"ISRC{item_id}")
+    for mapping in track.provider_mappings:
+        mapping.in_library = in_library
+    track.artists = UniqueList(
+        [
+            Artist(
+                item_id=artist_item_id,
+                provider="spotify_1",
+                name=artist_name,
+                provider_mappings={
+                    ProviderMapping(
+                        item_id=artist_item_id,
+                        provider_domain="spotify",
+                        provider_instance="spotify_1",
+                    )
+                },
+            )
+        ]
+    )
+    track.album = album
+    return track
 
 
 def _detailed_artist() -> Artist:
@@ -124,6 +158,151 @@ async def test_track_overwrite_keeps_other_provider_artist_mapping(mass: MusicAs
         "spotify_1",
         "tidal_1",
     }
+
+
+async def test_track_overwrite_keeps_the_library_artist(mass: MusicAssistant) -> None:
+    """An overwriting track update links its artist without rewriting the library artist."""
+    artist = await _add_artist_with_two_spellings(mass)
+    db_track = await mass.music.tracks.add_item_to_library(create_track("spotify_1", "track1"))
+
+    update = create_track("spotify_1", "track1")
+    update.artists = UniqueList(
+        [ItemMapping(item_id="tchaikovsky_short", provider="spotify_1", name="Tchaikovsky")]
+    )
+    stored = await mass.music.tracks.update_item_in_library(
+        db_track.item_id, update, overwrite=True
+    )
+
+    await _assert_artist_unchanged(mass, artist)
+    assert [x.item_id for x in stored.artists] == [artist.item_id]
+
+
+async def test_album_overwrite_keeps_the_library_artist(mass: MusicAssistant) -> None:
+    """An overwriting album update links its artist without rewriting the library artist."""
+    artist = await _add_artist_with_two_spellings(mass)
+    db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
+
+    update = create_album("spotify_1", "album1")
+    update.artists = UniqueList([_short_spelling()])
+    stored = await mass.music.albums.update_item_in_library(
+        db_album.item_id, update, overwrite=True
+    )
+
+    await _assert_artist_unchanged(mass, artist)
+    assert [x.item_id for x in stored.artists] == [artist.item_id]
+
+
+async def test_item_overwrite_adds_a_new_mbid_to_the_library_artist(mass: MusicAssistant) -> None:
+    """An update whose artist carries a new MusicBrainz id adds it to the library artist."""
+    artist = await _add_artist_with_two_spellings(mass)
+    db_track = await mass.music.tracks.add_item_to_library(create_track("spotify_1", "track1"))
+    spelling = _short_spelling()
+    spelling.mbid = ARTIST_MBID
+
+    update = create_track("spotify_1", "track1")
+    update.artists = UniqueList([spelling])
+    await mass.music.tracks.update_item_in_library(db_track.item_id, update, overwrite=True)
+
+    refreshed = await mass.music.artists.get_library_item(artist.item_id)
+    assert refreshed.external_ids == {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+    assert refreshed.name == artist.name
+    assert refreshed.sort_name == artist.sort_name
+
+
+async def test_item_overwrite_keeps_the_stored_mbid_of_the_library_artist(
+    mass: MusicAssistant,
+) -> None:
+    """An update whose artist carries another MusicBrainz id leaves the stored one."""
+    artist = await _add_artist_with_two_spellings(mass)
+    await mass.music.artists.set_external_ids(
+        artist.item_id, {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+    )
+    db_track = await mass.music.tracks.add_item_to_library(create_track("spotify_1", "track1"))
+    spelling = _short_spelling()
+    spelling.mbid = "11111111-2222-3333-4444-555555555555"
+
+    update = create_track("spotify_1", "track1")
+    update.artists = UniqueList([spelling])
+    await mass.music.tracks.update_item_in_library(db_track.item_id, update, overwrite=True)
+
+    refreshed = await mass.music.artists.get_library_item(artist.item_id)
+    assert refreshed.external_ids == {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+
+
+async def test_item_overwrite_links_a_new_spelling_matched_by_mbid(
+    mass: MusicAssistant,
+) -> None:
+    """An update whose artist is a new spelling matched by MusicBrainz id adds it as a mapping."""
+    artist = await _add_artist_with_two_spellings(mass)
+    await mass.music.artists.set_external_ids(
+        artist.item_id, {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+    )
+    db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
+    new_spelling = Artist(
+        item_id="tchaikovsky_new",
+        provider="spotify_1",
+        name="Tchaikovsky",
+        provider_mappings={_spotify_mapping("tchaikovsky_new")},
+    )
+    new_spelling.mbid = ARTIST_MBID
+
+    update = create_album("spotify_1", "album1")
+    update.artists = UniqueList([new_spelling])
+    stored = await mass.music.albums.update_item_in_library(
+        db_album.item_id, update, overwrite=True
+    )
+
+    refreshed = await mass.music.artists.get_library_item(artist.item_id)
+    assert {x.item_id for x in refreshed.provider_mappings} == {
+        *(x.item_id for x in artist.provider_mappings),
+        "tchaikovsky_new",
+    }
+    assert refreshed.name == artist.name
+    assert refreshed.sort_name == artist.sort_name
+    assert [x.item_id for x in stored.artists] == [artist.item_id]
+
+
+async def test_item_overwrite_keeps_the_ids_of_an_artist_matched_by_mbid(
+    mass: MusicAssistant,
+) -> None:
+    """A new spelling matched by MusicBrainz id adds no id of a type the library artist holds."""
+    artist = await _add_artist_with_two_spellings(mass)
+    await mass.music.artists.set_external_ids(
+        artist.item_id, {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+    )
+    db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
+    new_spelling = Artist(
+        item_id="tchaikovsky_new",
+        provider="spotify_1",
+        name="Tchaikovsky",
+        provider_mappings={_spotify_mapping("tchaikovsky_new")},
+        external_ids={(ExternalID.DISCOGS, "9999")},
+    )
+    new_spelling.mbid = ARTIST_MBID
+
+    update = create_album("spotify_1", "album1")
+    update.artists = UniqueList([new_spelling])
+    await mass.music.albums.update_item_in_library(db_album.item_id, update, overwrite=True)
+
+    refreshed = await mass.music.artists.get_library_item(artist.item_id)
+    assert refreshed.external_ids == {*artist.external_ids, (ExternalID.MB_ARTIST, ARTIST_MBID)}
+    assert "tchaikovsky_new" in {x.item_id for x in refreshed.provider_mappings}
+    assert refreshed.name == artist.name
+
+
+async def test_item_overwrite_without_new_artist_ids_writes_no_artist(
+    mass: MusicAssistant,
+) -> None:
+    """An update whose artists bring nothing new leaves the library artists untouched."""
+    await _add_artist_with_two_spellings(mass)
+    db_track = await mass.music.tracks.add_item_to_library(create_track("spotify_1", "track1"))
+
+    update = create_track("spotify_1", "track1")
+    update.artists = UniqueList([_short_spelling()])
+    with patch.object(mass.music.artists, "_update_library_item", AsyncMock()) as artist_update:
+        await mass.music.tracks.update_item_in_library(db_track.item_id, update, overwrite=True)
+
+    artist_update.assert_not_called()
 
 
 async def test_overwrite_update_replaces_artist_details(mass: MusicAssistant) -> None:

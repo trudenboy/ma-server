@@ -87,6 +87,7 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, dict[str, list
     )
     mass.streams.config.get_value.return_value = VolumeNormalizationMode.FALLBACK_DYNAMIC.value
     mass.config.get_player_config = AsyncMock(return_value=MagicMock())
+    mass.player_queues.queue_data_or_none.return_value = None
     return controller, captured
 
 
@@ -100,7 +101,7 @@ def _make_queue_item() -> MagicMock:
     streamdetails.queue_id = "queue_1"
     streamdetails.target_loudness = TARGET_LOUDNESS
     streamdetails.loudness = None
-    queue_item = MagicMock()
+    queue_item = MagicMock(userid=None)
     queue_item.media_type = MediaType.TRACK
     queue_item.streamdetails = streamdetails
     queue_item.name = "Track B"

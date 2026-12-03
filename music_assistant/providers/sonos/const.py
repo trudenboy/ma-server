@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+from typing import NamedTuple
+
 from aiosonos.api.models import PlayBackState as SonosPlayBackState
 from music_assistant_models.enums import PlaybackState, PlayerFeature
 
@@ -25,17 +28,23 @@ PLAYER_FEATURES_BASE = {
 }
 
 SOURCE_LINE_IN = "line_in"
+# the line-in of a speaker of the household, followed by the id of that speaker: one id on
+# every speaker, so a group member that follows its coordinator finds it in its own list
+SOURCE_LINE_IN_OF = f"{SOURCE_LINE_IN}@"
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
 SOURCE_UNKNOWN = "unknown"
 SOURCE_TV = "tv"
 SOURCE_RADIO = "radio"
+# a Music Assistant session this server did not start, such as another server's
+SOURCE_MUSIC_ASSISTANT = "music_assistant"
 
 PLAYER_SOURCE_MAP = {
     SOURCE_LINE_IN: PlayerSource(
         id=SOURCE_LINE_IN,
         name="Line-in",
         passive=False,
+        is_input=True,
         can_play_pause=False,
         can_next_previous=False,
         can_seek=False,
@@ -44,6 +53,7 @@ PLAYER_SOURCE_MAP = {
         id=SOURCE_TV,
         name="TV",
         passive=False,
+        is_input=True,
         can_play_pause=False,
         can_next_previous=False,
         can_seek=False,
@@ -71,6 +81,15 @@ PLAYER_SOURCE_MAP = {
         can_play_pause=True,
         can_next_previous=True,
         can_seek=True,
+    ),
+    SOURCE_MUSIC_ASSISTANT: PlayerSource(
+        id=SOURCE_MUSIC_ASSISTANT,
+        name="Music Assistant",
+        passive=True,
+        can_play_pause=True,
+        can_next_previous=True,
+        # a Music Assistant queue offers no seeking on Sonos
+        can_seek=False,
     ),
 }
 

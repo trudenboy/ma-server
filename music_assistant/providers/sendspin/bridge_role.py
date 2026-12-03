@@ -15,6 +15,7 @@ callbacks instead of a WebSocket connection.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from aiosendspin.models.core import ServerStateMessage
@@ -68,6 +69,7 @@ class BridgePlayerRole(Role):
         self._on_volume_change_cb: Callable[[int], None] | None = None
         self._on_mute_change_cb: Callable[[bool], None] | None = None
         self._on_stream_start_cb: Callable[[], None] | None = None
+        self._on_stream_clear_cb: Callable[[], None] | None = None
         self._on_stream_end_cb: Callable[[], None] | None = None
         self._on_explicit_stop_cb: Callable[[], None] | None = None
         self._audio_requirements: AudioRequirements | None = None
@@ -149,6 +151,13 @@ class BridgePlayerRole(Role):
 
     def get_audio_requirements(self) -> AudioRequirements | None:
         """Return audio requirements for PushStream."""
+        requirements = self._audio_requirements
+        if requirements is None:
+            return None
+        channel_id = self._client.group.get_channel_for_player(self._client.client_id)
+        if requirements.channel_id == channel_id:
+            return requirements
+        self._audio_requirements = replace(requirements, channel_id=channel_id)
         return self._audio_requirements
 
     def set_timing(self, *, required_lead_time_ms: int, min_buffer_ms: int) -> None:
@@ -247,6 +256,12 @@ class BridgePlayerRole(Role):
         LOGGER.debug("BridgePlayerRole stream started for client %s", self._client.client_id)
         if self._on_stream_start_cb:
             self._on_stream_start_cb()
+
+    def on_stream_clear(self) -> None:
+        """Log a stream clear and invoke the stream-clear callback."""
+        LOGGER.debug("BridgePlayerRole stream cleared for client %s", self._client.client_id)
+        if self._on_stream_clear_cb:
+            self._on_stream_clear_cb()
 
     def on_stream_end(self) -> None:
         """Log stream end and invoke the stream-end callback."""

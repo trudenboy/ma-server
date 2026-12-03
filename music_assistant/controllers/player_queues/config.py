@@ -4,11 +4,13 @@ Config-entry schema for the Player Queues controller.
 Two related schemas are built from shared builders:
 
 * the **core-module** entries — the *global* queue-controller defaults: the per-media-type enqueue
-  behaviour, plus the global smart-shuffle / autoplay / crossfade / volume-normalization settings.
+  behaviour, plus the global smart-shuffle / autoplay / crossfade / volume-normalization settings
+  and the pause timeout.
 * the **per-queue** entries — the same feature settings, but each headline setting gains a "global"
   option (its default) that follows the matching global value, mirroring the ``log_level`` "GLOBAL"
-  pattern. The smart-shuffle recency windows and the crossfade duration are global-only (they can't
-  sensibly follow-or-override per queue), so they appear only in the core schema.
+  pattern. The smart-shuffle recency windows, the crossfade duration and the pause timeout are
+  global-only (they can't sensibly follow-or-override per queue), so they appear only in the core
+  schema.
 
 Kept separate from the controller so the schema reads as one self-contained unit; the controller
 exposes these through thin delegators.
@@ -66,19 +68,22 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_OPTION_PODCAST_EPISODE,
     CONF_DEFAULT_ENQUEUE_OPTION_SOUND_EFFECT,
     CONF_DEFAULT_ENQUEUE_OPTION_TRACK,
+    CONF_DEFAULT_ENQUEUE_ORDER_ARTIST,
     CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
     CONF_DEFAULT_ENQUEUE_SELECT_ARTIST,
     CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
     CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK,
+    CONF_PAUSE_TIMEOUT,
     CONF_SMART_SHUFFLE_ARTIST_RECENCY,
     CONF_SMART_SHUFFLE_DUPLICATE_GAP,
     CONF_SMART_SHUFFLE_ENABLED,
-    CONF_SMART_SHUFFLE_LABEL,
+    CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
     ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE,
+    PAUSE_TIMEOUT_RANGE,
     PLAY_ACTION_PLAY_FROM_HERE,
     PLAY_ACTION_PLAY_TRACK,
     PLAY_ACTION_TRACK_DEFAULT_VALUE,
@@ -88,6 +93,7 @@ from music_assistant.controllers.player_queues.constants import (
     SMART_SHUFFLE_DUPLICATE_GAP_OPTIONS,
     SMART_SHUFFLE_SONG_RECENCY_DEFAULT,
     SMART_SHUFFLE_SONG_RECENCY_OPTIONS,
+    ArtistOrder,
 )
 
 if TYPE_CHECKING:
@@ -100,7 +106,8 @@ CATEGORY_CLICK_ACTIONS = "click_actions"
 CATEGORY_SMART_SHUFFLE = "smart_shuffle"
 CATEGORY_AUTOPLAY = "autoplay"
 CATEGORY_CROSSFADE = "crossfade"
-CATEGORY_AUDIO = "audio"
+CATEGORY_VOLUME_NORMALIZATION = "volume_normalization"
+CATEGORY_PLAYBACK = "playback"
 
 
 def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
@@ -110,7 +117,7 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     These are the queue-controller-wide defaults: the per-media-type enqueue behaviour, the click
     actions clients apply to a media item, plus the global smart-shuffle, autoplay, crossfade and
     volume-normalization settings that individual queues follow (via their "global" option) or
-    override.
+    override, and how long a queue may stay paused before it is stopped.
 
     Kept option-free (the global autoplay-playlist dropdown is populated by the config controller
     when serving the entries to the UI) so this stays cheap for the config parse/value path.
@@ -118,12 +125,13 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     """
     return (
-        *_enqueue_default_entries(),
         *_click_action_entries(),
+        *_enqueue_default_entries(),
         *_smart_shuffle_entries(per_queue=False),
         *_autoplay_entries(mass, None, per_queue=False),
         *_crossfade_entries(mass, per_queue=False),
         _volume_normalization_entry(per_queue=False),
+        _pause_timeout_entry(),
     )
 
 
@@ -161,6 +169,7 @@ def _onoff_entry(
     per_queue: bool,
     global_default: str,
     reload_on_change: bool = False,
+    advanced: bool = False,
 ) -> ConfigEntry:
     """
     Build an enabled/disabled select entry, adding the "global" option for the per-queue variant.
@@ -173,6 +182,7 @@ def _onoff_entry(
     :param reload_on_change: When True, changing the per-queue value restarts that queue's playback
         so the change applies immediately (a global change is left to apply on the next track, to
         avoid a disruptive reload of the whole queues core controller).
+    :param advanced: When True, the entry only shows with the advanced settings.
     """
     options = [ConfigValueOption(CONF_VALUE_ENABLED), ConfigValueOption(CONF_VALUE_DISABLED)]
     if per_queue:
@@ -184,11 +194,12 @@ def _onoff_entry(
         default_value=CONF_VALUE_GLOBAL if per_queue else global_default,
         category=category,
         requires_reload=per_queue and reload_on_change,
+        advanced=advanced,
     )
 
 
 def _enqueue_default_entries() -> list[ConfigEntry]:
-    """Per-media-type enqueue defaults: which tracks to select, and how to enqueue them."""
+    """Per-media-type enqueue defaults: how to enqueue them, and which tracks to select."""
     enqueue_options = [
         ConfigValueOption(QueueOption.PLAY.value),
         ConfigValueOption(QueueOption.REPLACE.value),
@@ -202,6 +213,7 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             options=enqueue_options,
             category=CATEGORY_DEFAULT_ENQUEUE_OPTION,
             hidden=hidden,
+            advanced=True,
         )
 
     return [
@@ -247,6 +259,41 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             CONF_DEFAULT_ENQUEUE_OPTION_SOUND_EFFECT, QueueOption.REPLACE.value, hidden=True
         ),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_FOLDER, QueueOption.REPLACE.value, hidden=True),
+        ConfigEntry(
+            key=CONF_DEFAULT_ENQUEUE_SELECT_ARTIST,
+            type=ConfigEntryType.STRING,
+            default_value=ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE,
+            options=[
+                ConfigValueOption("top_tracks"),
+                ConfigValueOption("library_tracks"),
+                ConfigValueOption("prefer_library"),
+                ConfigValueOption("library_album_tracks"),
+            ],
+            category=CATEGORY_ITEMS_TO_SELECT,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_DEFAULT_ENQUEUE_ORDER_ARTIST,
+            type=ConfigEntryType.STRING,
+            default_value=ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
+            options=[
+                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS.value),
+                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS.value),
+                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE.value),
+            ],
+            category=CATEGORY_ITEMS_TO_SELECT,
+        ),
+        ConfigEntry(
+            key=CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
+            type=ConfigEntryType.STRING,
+            default_value=ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
+            options=[
+                ConfigValueOption("library_tracks"),
+                ConfigValueOption("all_tracks"),
+            ],
+            category=CATEGORY_ITEMS_TO_SELECT,
+            advanced=True,
+        ),
     ]
 
 
@@ -296,16 +343,18 @@ def _click_action_entries() -> list[ConfigEntry]:
 def _smart_shuffle_entries(*, per_queue: bool) -> list[ConfigEntry]:
     """Smart-shuffle entries: the enabled toggle (per-queue overridable) + global-only tuning."""
     entries = [
-        ConfigEntry(
-            key=CONF_SMART_SHUFFLE_LABEL,
-            type=ConfigEntryType.LABEL,
-            category=CATEGORY_SMART_SHUFFLE,
-        ),
         _onoff_entry(
             CONF_SMART_SHUFFLE_ENABLED,
             CATEGORY_SMART_SHUFFLE,
             per_queue=per_queue,
             global_default=CONF_VALUE_DISABLED,
+        ),
+        _onoff_entry(
+            CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
+            CATEGORY_SMART_SHUFFLE,
+            per_queue=per_queue,
+            global_default=CONF_VALUE_DISABLED,
+            advanced=True,
         ),
     ]
     if per_queue:
@@ -318,11 +367,13 @@ def _smart_shuffle_entries(*, per_queue: bool) -> list[ConfigEntry]:
             CONF_SMART_SHUFFLE_SONG_RECENCY,
             SMART_SHUFFLE_SONG_RECENCY_OPTIONS,
             SMART_SHUFFLE_SONG_RECENCY_DEFAULT,
+            advanced=True,
         ),
         _recency_entry(
             CONF_SMART_SHUFFLE_ARTIST_RECENCY,
             SMART_SHUFFLE_ARTIST_RECENCY_OPTIONS,
             SMART_SHUFFLE_ARTIST_RECENCY_DEFAULT,
+            advanced=True,
         ),
         _recency_entry(
             CONF_SMART_SHUFFLE_DUPLICATE_GAP,
@@ -361,6 +412,9 @@ def _autoplay_entries(
         ConfigValueOption(AutoplayMode.SIMILAR.value, disabled=not similar_available),
         ConfigValueOption(AutoplayMode.LIBRARY.value),
         ConfigValueOption(AutoplayMode.PLAYLIST.value),
+        ConfigValueOption(
+            AutoplayMode.SIMILAR_ARTISTS.value, disabled=not similar_artists_available
+        ),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
@@ -457,8 +511,20 @@ def _volume_normalization_entry(*, per_queue: bool) -> ConfigEntry:
     # a per-queue change restarts playback so the (re)baked gain filter applies right away
     return _onoff_entry(
         CONF_VOLUME_NORMALIZATION,
-        CATEGORY_AUDIO,
+        CATEGORY_VOLUME_NORMALIZATION,
         per_queue=per_queue,
         global_default=CONF_VALUE_ENABLED,
         reload_on_change=True,
+    )
+
+
+def _pause_timeout_entry() -> ConfigEntry:
+    """Global-only: the seconds a queue may stay paused before it is stopped."""
+    return ConfigEntry(
+        key=CONF_PAUSE_TIMEOUT,
+        type=ConfigEntryType.INTEGER,
+        range=PAUSE_TIMEOUT_RANGE,
+        default_value=DEFAULT_PAUSE_TIMEOUT,
+        category=CATEGORY_PLAYBACK,
+        advanced=True,
     )

@@ -9,10 +9,13 @@ import pytest
 from music_assistant_models.enums import ExternalID, ImageType
 from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
+    ItemMapping,
     MediaItemImage,
     ProviderMapping,
     UniqueList,
 )
+
+from music_assistant.controllers.music.media.album_tracks import select_album_tracks
 
 from .helpers import create_album, create_track
 
@@ -23,6 +26,12 @@ if TYPE_CHECKING:
 
 RELEASE_GROUP_MBID = "7d4d1f70-1c99-4c1b-b0f1-9f2c1b2a3d44"
 ALBUM_IMAGE = "http://images/album1.jpg"
+
+
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass_with_cache: MusicAssistant) -> MusicAssistant:
+    """Run on a library-only instance with a cache store: album listings are cached."""
+    return music_mass_with_cache
 
 
 def _detailed_album(item_id: str = "album1") -> Album:
@@ -70,6 +79,27 @@ async def test_overwrite_update_replaces_artists(mass: MusicAssistant) -> None:
 
     refreshed = await mass.music.albums.get_library_item(db_album.item_id)
     assert [artist.name for artist in refreshed.artists] == ["Other Artist"]
+
+
+async def test_overwrite_update_keeps_artists_when_lookup_fails(mass: MusicAssistant) -> None:
+    """A failing artist lookup during an overwrite update must not clear the stored artists."""
+    db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
+
+    update = create_album(
+        "spotify_1", "album1", artist_name="Other Artist", artist_item_id="other_artist"
+    )
+    with (
+        patch.object(
+            mass.music.artists,
+            "get_or_add_library_artist_id",
+            AsyncMock(side_effect=MediaNotFoundError("lookup failed")),
+        ),
+        pytest.raises(MediaNotFoundError),
+    ):
+        await mass.music.albums.update_item_in_library(db_album.item_id, update, overwrite=True)
+
+    refreshed = await mass.music.albums.get_library_item(db_album.item_id)
+    assert [artist.name for artist in refreshed.artists] == ["Test Artist"]
 
 
 async def test_track_overwrite_keeps_album_artists(mass: MusicAssistant) -> None:

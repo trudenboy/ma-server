@@ -23,7 +23,7 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
 )
 
-from music_assistant.mass import MusicAssistant
+from music_assistant.mass import PROVIDER_RETRY_JITTER, MusicAssistant
 
 INSTANCE_ID = "spotify--test"
 

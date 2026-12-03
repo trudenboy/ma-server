@@ -1,7 +1,8 @@
 """Test the ytmusicapi call wrapper's handling of a signed-out session."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import ytmusicapi

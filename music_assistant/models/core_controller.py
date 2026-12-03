@@ -17,10 +17,13 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry, CoreConfig
 
     from music_assistant.helpers.json import SerializableType
+    from music_assistant.helpers.plugin_engines import EngineSetting
     from music_assistant.mass import MusicAssistant
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
+
+CORE_DOCS_URL = "https://music-assistant.io/settings/core/"
 
 
 class CoreController:
@@ -32,6 +35,8 @@ class CoreController:
     # up to date by the config controller, so internal code can read config values
     # (including entry defaults) without rebuilding the config entries
     config: CoreConfig
+    # the AI engine settings of this module, listed on the AI settings page
+    engine_settings: ClassVar[tuple[EngineSetting, ...]] = ()
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
@@ -46,6 +51,7 @@ class CoreController:
             codeowners=["@music-assistant"],
             stage=ProviderStage.STABLE,
             icon="puzzle-outline",
+            documentation=f"{CORE_DOCS_URL}#{self.domain.replace('_', '-')}",
             builtin=True,
             allow_disable=False,
         )

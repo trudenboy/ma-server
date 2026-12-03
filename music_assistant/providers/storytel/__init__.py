@@ -37,6 +37,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -46,10 +47,12 @@ from .constants import (
     CACHE_CATEGORY_PODCAST,
     CACHE_CATEGORY_PODCAST_EPISODE,
     CACHE_CATEGORY_PODCAST_EPISODES,
+    CACHE_EXPIRATION_AUDIOBOOK,
+    CACHE_EXPIRATION_PODCAST,
+    CACHE_EXPIRATION_PODCAST_EPISODE,
+    CACHE_EXPIRATION_PODCAST_EPISODES,
     CONF_KIDS_MODE,
     CONF_LANGUAGES,
-    CONF_PASSWORD,
-    CONF_USERNAME,
     DEFAULT_LANGUAGES,
 )
 from .storytel_helper import StorytelHelper
@@ -64,6 +67,15 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+SUPPORTED_FEATURES = {
+    ProviderFeature.LIBRARY_AUDIOBOOKS,
+    ProviderFeature.LIBRARY_AUDIOBOOKS_EDIT,
+    ProviderFeature.LIBRARY_PODCASTS,
+    ProviderFeature.LIBRARY_PODCASTS_EDIT,
+    ProviderFeature.RECOMMENDATIONS,
+    ProviderFeature.SEARCH,
+}
 
 
 def _unwrap_single_exception(err: ExceptionGroup[Exception]) -> BaseException:
@@ -207,7 +219,9 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
 
         Accepts the same args/kwargs as the base MusicProvider constructor.
         """
-        super().__init__(mass=mass, manifest=manifest, config=config)
+        super().__init__(
+            mass=mass, manifest=manifest, config=config, supported_features=SUPPORTED_FEATURES
+        )
         self._api: StorytelHelper | None = None
         # Whether to use Kids mode for bookmarks
         self._kids_mode: bool = bool(self.get_setup_value(CONF_KIDS_MODE))
@@ -220,18 +234,6 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
         if self._api is None:
             raise SetupFailedError("Storytel provider API not initialized")
         return self._api
-
-    @property
-    def supported_features(self) -> set[ProviderFeature]:
-        """Return the supported features by this provider."""
-        return {
-            ProviderFeature.LIBRARY_AUDIOBOOKS,
-            ProviderFeature.LIBRARY_AUDIOBOOKS_EDIT,
-            ProviderFeature.LIBRARY_PODCASTS,
-            ProviderFeature.LIBRARY_PODCASTS_EDIT,
-            ProviderFeature.RECOMMENDATIONS,
-            ProviderFeature.SEARCH,
-        }
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
@@ -295,7 +297,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
         return True
 
     # -------------------
-    # Library: Audiobooks
+    # Library - Audiobooks
     # -------------------
 
     @handle_login_failed_generator
@@ -346,6 +348,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_AUDIOBOOK,
             data=media_item.to_dict(),
+            expiration=CACHE_EXPIRATION_AUDIOBOOK,
         )
         return cast("Audiobook", media_item)
 
@@ -422,7 +425,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
         # Set bookmark position to the media duration if the item was fully played and the duration is known. Otherwise, use the provided position.
         bookmark_position = position
         if fully_played and isinstance(media_item, (Audiobook, PodcastEpisode)):
-            bookmark_position = media_item.duration
+            bookmark_position = int(media_item.duration)
         try:
             await self.api.set_bookmark(
                 consumable_id,
@@ -462,6 +465,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_PODCAST,
             data=podcast.to_dict(),
+            expiration=CACHE_EXPIRATION_PODCAST,
         )
         return podcast
 
@@ -496,6 +500,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_PODCAST_EPISODE,
             data=podcast_episode.to_dict(),
+            expiration=CACHE_EXPIRATION_PODCAST_EPISODE,
         )
         return cast("PodcastEpisode", podcast_episode)
 
@@ -567,6 +572,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                     provider=self.instance_id,
                     category=CACHE_CATEGORY_PODCAST_EPISODES,
                     data=podcast_episodes,
+                    expiration=CACHE_EXPIRATION_PODCAST_EPISODES,
                 )
             async with TaskGroup() as tg:
                 live_tasks: list[Task[PodcastEpisode | None]] = []

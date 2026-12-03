@@ -30,9 +30,12 @@ from music_assistant.constants import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
+    set_current_user,
+    set_impersonated_user,
 )
 from music_assistant.helpers.api import api_command
-from music_assistant.models.core_controller import CoreController
+from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
+from music_assistant.models.core_controller import CORE_DOCS_URL, CoreController
 
 from .constants import (
     ACTIVE_TASK_ID,
@@ -83,6 +86,7 @@ class TasksController(CoreController):
         self.manifest.name = "Background tasks"
         self.manifest.description = "Manage long running scheduled, user and system tasks."
         self.manifest.icon = "playlist-play"
+        self.manifest.documentation = f"{CORE_DOCS_URL}#background-tasks-configuration"
         self._tasks: dict[str, ManagedTask] = {}
         self._pending_task_ids: deque[str] = deque()
         self._log_handler: TaskLogHandler | None = None
@@ -771,6 +775,12 @@ class TasksController(CoreController):
         )
         token = ACTIVE_TASK_ID.set(task_info.id)
         context_token = ACTIVE_TASK_CONTEXT.set(task_context)
+        # a managed task is a server-side job: it inherits the context of whoever queued it
+        # or of the task that finished before it, so it must not act as that user nor
+        # make its requests with that caller's throttler priority
+        set_current_user(None)
+        set_impersonated_user(None)
+        set_request_priority(RequestPriority.LOW)
         try:
             await managed.handler()
         except asyncio.CancelledError:

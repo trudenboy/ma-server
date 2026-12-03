@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
 from music_assistant_models.media_items import (
+    Album,
     Artist,
     AudioFormat,
     ItemMapping,
@@ -17,7 +18,12 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.metadata import MetaDataController
+from music_assistant.controllers.metadata.constants import (
+    CACHE_EXPIRATION_RADIO_ARTWORK,
+    CACHE_EXPIRATION_RADIO_ARTWORK_MISS,
+)
 from music_assistant.providers.musicbrainz import MusicBrainzReleaseGroup
+from music_assistant.providers.musicbrainz.models import MusicBrainzArtist
 
 
 def _artist(name: str) -> Artist | ItemMapping:
@@ -25,9 +31,9 @@ def _artist(name: str) -> Artist | ItemMapping:
     return ItemMapping(item_id=name, provider="library", name=name)
 
 
-def _release_group(title: str) -> MusicBrainzReleaseGroup:
-    """Build a minimal release group with the given title."""
-    return MusicBrainzReleaseGroup(id=title, title=title)
+def _release_group(title: str, primary_type: str | None = None) -> MusicBrainzReleaseGroup:
+    """Build a minimal release group with the given title and type."""
+    return MusicBrainzReleaseGroup(id=title, title=title, primary_type=primary_type)
 
 
 def _controller() -> MetaDataController:
@@ -100,13 +106,37 @@ class TestGetThumbImage:
     def test_returns_only_thumb(self) -> None:
         """A THUMB image is returned in isolation, dropping other image types."""
         ctrl = _controller()
-        thumb = MediaItemImage(type=ImageType.THUMB, path="thumb.jpg", provider="theaudiodb")
+        thumb = MediaItemImage(
+            type=ImageType.THUMB,
+            path="https://img/thumb.jpg",
+            provider="theaudiodb",
+            remotely_accessible=True,
+        )
         fanart = MediaItemImage(type=ImageType.FANART, path="fanart.jpg", provider="theaudiodb")
         metadata = MediaItemMetadata(images=UniqueList([fanart, thumb]))
         result = ctrl._get_thumb_image(metadata)
         assert result is not None
         assert result.images is not None
         assert list(result.images) == [thumb]
+
+    def test_local_thumb_is_served_through_the_image_proxy(self) -> None:
+        """A THUMB that is a local file is returned as its image proxy URL."""
+        ctrl = _controller()
+        ctrl.get_image_url = MagicMock(return_value="http://ma/imageproxy/abc")  # type: ignore[method-assign]
+        thumb = MediaItemImage(
+            type=ImageType.THUMB, path="Radiohead/folder.jpg", provider="local_metadata"
+        )
+        result = ctrl._get_thumb_image(MediaItemMetadata(images=UniqueList([thumb])))
+        assert result is not None
+        assert list(result.images or []) == [
+            MediaItemImage(
+                type=ImageType.THUMB,
+                path="http://ma/imageproxy/abc",
+                provider="library",
+                remotely_accessible=True,
+            )
+        ]
+        ctrl.get_image_url.assert_called_once_with(thumb, prefer_proxy=True)
 
     def test_returns_none_without_thumb(self) -> None:
         """Metadata with only non-THUMB images yields None."""

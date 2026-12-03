@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING
+from contextlib import aclosing, suppress
+from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import CrossfadeMode
 
@@ -14,6 +16,7 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     SmartFade,
     SmartFadeNotApplicable,
     StandardCrossFade,
+    VoiceOverFade,
 )
 from music_assistant.helpers.audio import align_audio_to_frame_boundary, strip_silence
 from music_assistant.models.smart_fades import (
@@ -27,6 +30,9 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.controller import StreamsController
+
+# marks the end of the mix stream on the pump queue (a chunk is always bytes)
+_MIX_DONE = object()
 
 
 class SmartFadesMixer:

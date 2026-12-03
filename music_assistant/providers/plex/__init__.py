@@ -5,25 +5,33 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import warnings
 from asyncio import Task, TaskGroup
 from collections.abc import Awaitable
 from datetime import MAXYEAR, MINYEAR, UTC, datetime
+from math import isfinite
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
+from urllib.parse import urlencode
+from uuid import uuid4
 
+import aiohttp
 import plexapi.exceptions
 import plexapi.utils
 import requests
 import urllib3.exceptions
 from music_assistant_models.config_entries import (
     ConfigEntry,
+    ConfigValueOption,
     ProviderConfig,
 )
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
+    EventType,
     ImageType,
     MediaType,
+    PlaybackState,
     ProviderFeature,
     StreamType,
 )
@@ -31,6 +39,7 @@ from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
+    MusicAssistantError,
     SetupFailedError,
 )
 from music_assistant_models.media_items import (
@@ -57,13 +66,21 @@ from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 from plexapi.audio import Album as PlexAlbum
 from plexapi.audio import Artist as PlexArtist
 from plexapi.audio import Track as PlexTrack
-from plexapi.base import PlexObject
+from plexapi.base import PlexObject, PlexPartialObject
 from plexapi.myplex import MyPlexAccount
 from plexapi.playlist import Playlist as PlexPlaylist
 from plexapi.server import PlexServer
 
-from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS, UNKNOWN_ARTIST
+from music_assistant.constants import (
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DEFAULT_AUDIOBOOK_PODCAST_GENRE,
+    LOUDNESS_MEASUREMENT_MIN_LUFS,
+    UNKNOWN_ARTIST,
+)
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.tasks.context import report_current_task_failure
+from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.tags import async_parse_tags, clean_mbid
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
@@ -84,6 +101,8 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_STREAM_QUALITY,
+    CONF_SYNC_ON_LIBRARY_CHANGE,
     ERR_ARTIST_INVALID_ID,
     ERR_ARTIST_NOT_FOUND,
     ERR_AUTH_FAILED,
@@ -94,9 +113,16 @@ from music_assistant.providers.plex.constants import (
     ERR_TRACK_NOT_FOUND,
     FAKE_ARTIST_PREFIX,
     MAX_TOP_TRACKS,
+    METADATA_BATCH_SIZE,
     MIX_CACHE_EXPIRATION,
     MIX_ITEM_PREFIX,
+    NOTIFICATION_RECONNECT_DELAY,
     RECOMMENDATIONS_HUB_PARAMS,
+    STREAM_QUALITY_96,
+    STREAM_QUALITY_128,
+    STREAM_QUALITY_192,
+    STREAM_QUALITY_320,
+    STREAM_QUALITY_ORIGINAL,
 )
 from music_assistant.providers.plex.helpers import (
     AUDIOBOOK_FEATURES,
@@ -113,9 +139,11 @@ from music_assistant.providers.plex.helpers import (
     get_favorite_from_rating,
     get_musicbrainz_id,
     get_thumbnail_images,
+    is_library_scan_finished,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
 )
+from music_assistant.providers.plex.playback_reporter import PlexPlaybackReporter
 
 # Public surface of the provider package. With mypy's no_implicit_reexport,
 # names imported into this module (e.g. CONF_LIBRARY_ID from .constants) are
@@ -127,8 +155,10 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 
+    from music_assistant_models.event import MassEvent
+    from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
     from plexapi.library import LibraryMediaTag as PlexCollection
     from plexapi.library import MusicSection as PlexMusicSection
@@ -147,6 +177,12 @@ PODCAST_EPISODE_PREFIX = "podcast_episode:"
 AUDIOBOOK_PREFIX = "audiobook:"
 CHAPTER_PREFIX = "Chapter"
 EPISODE_PREFIX = "Episode"
+PLEX_LOUDNESS_REFERENCE_LUFS = -18.0
+THUMB_PATH_PATTERN = re.compile(r"/library/metadata/[0-9]+/thumb/[0-9]+")
+# every artwork path the provider stores: item thumbnails and playlist or collection composites
+ARTWORK_PATH_PATTERN = re.compile(
+    r"/(?:library/metadata|library/collections|playlists)/[0-9]+/(?:thumb|composite)/[0-9]+"
+)
 
 
 async def setup(
@@ -157,6 +193,7 @@ async def setup(
     if not (config.setup_data.get(CONF_AUTH_TOKEN) or config.get_value(CONF_AUTH_TOKEN)):
         raise LoginFailed(ERR_INVALID_CREDENTIALS)
 
+    configure_plex_identity(mass.server_id)
     return PlexProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
@@ -176,6 +213,29 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     _plex_library: PlexMusicSection = None
     _myplex_account: MyPlexAccount = None
     _baseurl: str
+    _notification_task: asyncio.Task[None] | None = None
+    _unsubscribe_sync_completed: Callable[[], None] | None = None
+    _content_changed_at: str | None = None
+    _recheck_after_sync: bool = False
+    _verify_ssl: bool = True
+
+    def __init__(
+        self,
+        mass: MusicAssistant,
+        manifest: ProviderManifest,
+        config: ProviderConfig,
+        supported_features: set[ProviderFeature] | None = None,
+    ) -> None:
+        """
+        Initialize the Plex provider.
+
+        :param mass: The MusicAssistant instance.
+        :param manifest: The provider manifest.
+        :param config: The provider configuration.
+        :param supported_features: The features the provider supports.
+        """
+        super().__init__(mass, manifest, config, supported_features)
+        self.playback_reporter = PlexPlaybackReporter(self)
 
     @property
     def instance_name_postfix(self) -> str | None:
@@ -220,6 +280,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
         )
 
+        entries.append(
+            ConfigEntry(
+                key=CONF_STREAM_QUALITY,
+                type=ConfigEntryType.STRING,
+                default_value=STREAM_QUALITY_ORIGINAL,
+                options=[
+                    ConfigValueOption(STREAM_QUALITY_ORIGINAL),
+                    ConfigValueOption(STREAM_QUALITY_96),
+                    ConfigValueOption(STREAM_QUALITY_128),
+                    ConfigValueOption(STREAM_QUALITY_192),
+                    ConfigValueOption(STREAM_QUALITY_320),
+                ],
+            )
+        )
+
         # rating/favorite sync configuration
         entries.append(
             ConfigEntry(
@@ -245,6 +320,16 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 type=ConfigEntryType.FLOAT,
                 default_value=0.0,
                 range=(0, 10),
+                category="sync_options",
+            )
+        )
+
+        # library sync configuration
+        entries.append(
+            ConfigEntry(
+                key=CONF_SYNC_ON_LIBRARY_CHANGE,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
                 category="sync_options",
             )
         )
@@ -277,6 +362,12 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         logging.getLogger("plexapi").setLevel(self.logger.level + 10)
 
         library_name = extract_library_name(str(self.get_setup_value(CONF_LIBRARY_ID)))
+        # an http local server has nothing to verify
+        self._verify_ssl = (
+            bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
+            if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
+            else True
+        )
 
         def connect() -> PlexServer:
             try:
@@ -285,15 +376,6 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                     bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
                     if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
                     else False
-                )
-                # Add Music Assistant client identification headers
-                session.headers.update(
-                    {
-                        "X-Plex-Client-Identifier": self.instance_id,
-                        "X-Plex-Product": "Music Assistant",
-                        "X-Plex-Platform": "Music Assistant",
-                        "X-Plex-Version": self.mass.version,
-                    }
                 )
                 local_server_protocol = (
                     "https" if self.get_setup_value(CONF_LOCAL_SERVER_SSL) else "http"
@@ -355,6 +437,25 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         # behind by a previous type on load (idempotent - a no-op once nothing is stale)
         await self._cleanup_stale_library_mappings()
 
+    async def loaded_in_mass(self) -> None:
+        """Call after the provider has been loaded."""
+        await super().loaded_in_mass()
+        if self.config.get_value(CONF_SYNC_ON_LIBRARY_CHANGE):
+            self._content_changed_at = await self._get_content_changed_at()
+            self._notification_task = self.mass.create_task(self._watch_library_changes())
+            self._unsubscribe_sync_completed = self.mass.subscribe(
+                self._on_music_sync_completed, EventType.MUSIC_SYNC_COMPLETED
+            )
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """Handle unload/close of the provider."""
+        self.playback_reporter.stop()
+        if self._notification_task:
+            self._notification_task.cancel()
+        if self._unsubscribe_sync_completed:
+            self._unsubscribe_sync_completed()
+        await super().unload(is_removed)
+
     @property
     def is_streaming_provider(self) -> bool:
         """
@@ -380,9 +481,19 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             return PODCAST_FEATURES.copy()
         return self._supported_features.copy()
 
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Return the full image URL including the auth token."""
+    async def resolve_image(self, path: str) -> str | bytes | None:
+        """Return the full image URL including the auth token, or None for non-artwork paths."""
+        if ARTWORK_PATH_PATTERN.fullmatch(path) is None:
+            return None
         return str(self._plex_server.url(path, True))
+
+    def accepts_stored_image_path(self, path: str) -> bool:
+        """
+        Return whether path is shaped like the thumbnail of a Plex library item.
+
+        :param path: The stored image path.
+        """
+        return THUMB_PATH_PATTERN.fullmatch(path) is not None
 
     @use_cache(3600)  # Cache for 1 hour
     async def search(
@@ -452,7 +563,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve all library artists from Plex Music."""
         artists_obj = await self._run_async(self._plex_library.all)
-        for artist in artists_obj:
+        async for artist in self._load_full_metadata(artists_obj):
             parsed = await self._parse_or_skip(self._parse_artist, artist, MediaType.ARTIST)
             if parsed is not None:
                 yield parsed
@@ -460,7 +571,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Retrieve all library albums from Plex Music."""
         albums_obj = await self._run_async(self._plex_library.albums)
-        for album in albums_obj:
+        async for album in self._load_full_metadata(albums_obj):
             parsed = await self._parse_or_skip(self._parse_album, album, MediaType.ALBUM)
             if parsed is not None:
                 yield parsed
@@ -503,7 +614,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
             if not batch:
                 break
-            for plex_track in batch:
+            async for plex_track in self._load_full_metadata(batch):
                 parsed = await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
                 if parsed is not None:
                     yield parsed
@@ -664,6 +775,22 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         resume_position_ms = await self._calc_resume_position_ms(plex_album, fully_played)
         return fully_played, resume_position_ms, timestamp
+
+    async def on_playback_progress(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        prov_item_id: str,
+        state: PlaybackState,
+    ) -> None:
+        """
+        Report the playback of a track this provider streamed to the Plex server.
+
+        :param report: The playback progress report; ``player_id`` names the playing player.
+        :param prov_item_id: The Plex key of the streamed item.
+        :param state: The playback state of the item on the player.
+        """
+        if report.media_type == MediaType.TRACK:
+            await self.playback_reporter.report(report, prov_item_id, state)
 
     async def on_played(
         self,
@@ -872,7 +999,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             tracks_key = f"{mix_key}&type={plexapi.utils.searchType('track')}"
             plex_tracks = await self._run_async(self._plex_library.fetchItems, tracks_key)
             random.shuffle(plex_tracks)
-            for plex_track in plex_tracks:
+            async for plex_track in self._load_full_metadata(plex_tracks):
                 if (
                     track := await self._parse_or_skip(
                         self._parse_track, plex_track, MediaType.TRACK
@@ -885,11 +1012,15 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         plex_playlist: PlexPlaylist = await self._get_data(prov_playlist_id, PlexPlaylist)
         if not (playlist_items := await self._run_async(plex_playlist.items)):
             return result
-        for plex_track in playlist_items:
+        plex_position = 0
+        async for plex_track in self._load_full_metadata(playlist_items):
+            plex_position += 1
             if (
                 track := await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
             ) is not None:
-                track.position = len(result) + 1
+                # the place in the Plex playlist, not a count of parsed tracks: the edit
+                # methods address entries by it, so a skipped entry must not shift the rest
+                track.position = plex_position
                 result.append(track)
         return result
 
@@ -948,7 +1079,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 "Retrieved %d similar tracks for track %s", len(tracks), prov_track_id
             )
             return tracks
-        except Exception as err:
+        except (
+            MusicAssistantError,
+            plexapi.exceptions.PlexApiException,
+            requests.exceptions.RequestException,
+        ) as err:
             self.logger.warning("Error getting similar tracks for %s: %s", prov_track_id, err)
         return []
 
@@ -978,6 +1113,9 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             raise MediaNotFoundError(ERR_TRACK_NOT_FOUND.format(item_id=item_id))
 
         media: PlexMedia = plex_track.media[0]
+        if not media.parts:
+            msg = f"Track {item_id} has no playable media parts"
+            raise MediaNotFoundError(msg)
 
         content_type = (
             ContentType.try_parse(media.container) if media.container else ContentType.UNKNOWN
@@ -985,6 +1123,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         media_part: PlexMediaPart = media.parts[0]
         audio_streams = media_part.audioStreams()
         audio_stream: PlexAudioStream | None = audio_streams[0] if audio_streams else None
+        loudness = _get_plex_loudness(audio_stream) if audio_stream else None
 
         stream_details = StreamDetails(
             item_id=plex_track.key,
@@ -999,10 +1138,31 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             data=plex_track,
             can_seek=True,
             allow_seek=True,
+            verify_ssl=self._verify_ssl,
         )
+        if loudness:
+            stream_details.loudness, stream_details.loudness_album = loudness
+            self.mass.create_task(
+                self.mass.streams.audio_analysis.set_track_loudness(
+                    item_id=plex_track.key,
+                    provider_instance_id_or_domain=self.instance_id,
+                    loudness=stream_details.loudness,
+                    loudness_album=stream_details.loudness_album,
+                )
+            )
+
+        if (
+            (quality_bitrate := self._get_stream_quality_bitrate())
+            and audio_stream
+            and media_part.size is not None
+        ):
+            stream_details.path = self._get_transcode_url(plex_track, quality_bitrate)
+            stream_details.stream_type = StreamType.HLS
+            stream_details.audio_format.content_type = ContentType.OPUS
+            stream_details.audio_format.bit_rate = quality_bitrate
+            return stream_details
 
         download_url = self._plex_server.url(f"{media_part.key}?download=1", True)
-
         if content_type != ContentType.M4A:
             stream_details.path = download_url
             if audio_stream and audio_stream.samplingRate:
@@ -1011,7 +1171,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 stream_details.audio_format.bit_depth = audio_stream.bitDepth
 
         else:
-            media_info = await async_parse_tags(download_url)
+            media_info = await async_parse_tags(download_url, verify_ssl=self._verify_ssl)
             stream_details.path = download_url
             stream_details.audio_format.channels = media_info.channels
             stream_details.audio_format.content_type = ContentType.try_parse(media_info.format)
@@ -1034,13 +1194,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         return await asyncio.to_thread(_refresh_plex_token)
 
-    async def set_favorite(self, prov_item_id: str, media_type: MediaType, favorite: bool) -> None:
-        """Set favorite status by setting rating in Plex."""
-        if favorite:
-            # Set like rating
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """
+        Set favorite status by setting rating in Plex.
+
+        :param prov_item_id: The Plex item id to rate.
+        :param media_type: Media type of the item.
+        :param favorite: True for the like rating, False for the unlike rating, None to
+            clear the rating altogether.
+        """
+        rating: float | None = None
+        if favorite is True:
             rating = cast("float", self.config.get_value(CONF_PLEX_LIKE_RATING))
-        else:
-            # Set unlike rating
+        elif favorite is False:
             rating = cast("float", self.config.get_value(CONF_PLEX_UNLIKE_RATING))
 
         if media_type == MediaType.TRACK:
@@ -1049,6 +1217,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             plex_item = await self._get_data(prov_item_id, PlexAlbum)
         else:
             return
+        # plexapi resets the item's rating when it is given none
         await self._run_async(plex_item.rate, rating)
         self.logger.debug(
             "Set Plex rating to %s for %s with ID %s (ratingKey: %s)",
@@ -1057,6 +1226,85 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             prov_item_id,
             plex_item.ratingKey,
         )
+
+    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
+        """
+        Add tracks to the end of a playlist.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param prov_track_ids: The Plex keys of the tracks, in the order to add them.
+        :raises InvalidDataError: The playlist is a smart playlist, collection or mix.
+        """
+        plex_playlist = await self._get_editable_playlist(prov_playlist_id)
+        if plex_tracks := await self._get_tracks_to_add(prov_track_ids):
+            await self._run_async(plex_playlist.addItems, plex_tracks)
+
+    async def remove_playlist_tracks(
+        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
+    ) -> None:
+        """
+        Remove the tracks at the given positions from a playlist.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param positions_to_remove: The positions of the tracks to remove, 1-based.
+        :raises InvalidDataError: A position is outside the playlist, or the playlist is a
+            smart playlist, collection or mix.
+        """
+        plex_playlist, entries = await self._get_editable_playlist_entries(prov_playlist_id)
+        positions = sorted(set(positions_to_remove))
+        if positions and not 1 <= positions[0] <= positions[-1] <= len(entries):
+            msg = f"Position out of range for a playlist of {len(entries)} item(s)"
+            raise InvalidDataError(msg)
+        for position in positions:
+            await self._run_async(
+                self._plex_server.query,
+                f"{plex_playlist.key}/items/{entries[position - 1].playlistItemID}",
+                method=self._plex_server._session.delete,
+            )
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """
+        Move one track of a playlist to another position.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param from_position: The current position of the track, 1-based.
+        :param to_position: The position the track ends up at after the move, 1-based.
+        :raises InvalidDataError: A position is outside the playlist, or the playlist is a
+            smart playlist, collection or mix.
+        """
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of a playlist as one block to another position.
+
+        :param prov_playlist_id: The Plex key of the playlist.
+        :param positions: The current positions of the tracks, 1-based.
+        :param to_position: The position the block's first track ends up at, 1-based. None
+            moves the tracks to the end of the playlist.
+        :raises InvalidDataError: A position is outside the playlist, the block does not fit,
+            or the playlist is a smart playlist, collection or mix.
+        """
+        plex_playlist, entries = await self._get_editable_playlist_entries(prov_playlist_id)
+        if to_position is None:
+            to_position = len(entries) - len(positions) + 1
+        order = list(entries)
+        for from_position, step_to_position in playlist_block_move_steps(
+            len(entries), positions, to_position
+        ):
+            entry = order.pop(from_position - 1)
+            order.insert(step_to_position - 1, entry)
+            # Plex puts an entry at the top when it is not told what to put it after
+            move_key = f"{plex_playlist.key}/items/{entry.playlistItemID}/move"
+            if step_to_position > 1:
+                move_key += f"?after={order[step_to_position - 2].playlistItemID}"
+            await self._run_async(
+                self._plex_server.query, move_key, method=self._plex_server._session.put
+            )
 
     def _get_library_type(self) -> str:
         """Return the configured library type, defaulting to music."""
@@ -1083,13 +1331,64 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             for db_row in rows:
                 try:
                     await controller.remove_provider_mappings(db_row["item_id"], self.instance_id)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - one stale mapping must not stop the cleanup
                     self.logger.warning(
                         "Failed to remove stale %s provider mapping for %s: %s",
                         media_type.value,
                         db_row["item_id"],
                         err,
                     )
+
+    def _get_stream_quality_bitrate(self) -> int | None:
+        """Return the configured Plex transcode bitrate, if enabled."""
+        quality = str(self.config.get_value(CONF_STREAM_QUALITY) or STREAM_QUALITY_ORIGINAL)
+        if quality == STREAM_QUALITY_ORIGINAL:
+            return None
+        if quality in {
+            STREAM_QUALITY_96,
+            STREAM_QUALITY_128,
+            STREAM_QUALITY_192,
+            STREAM_QUALITY_320,
+        }:
+            return int(quality)
+        self.logger.warning("Invalid Plex stream quality configured: %s", quality)
+        return None
+
+    def _get_transcode_url(self, plex_track: PlexTrack, quality_bitrate: int) -> str:
+        """Return a Plex transcode URL for the requested bitrate."""
+        protocol = "hls"
+        audio_codec = "opus"
+        profile_extra = (
+            f"add-transcode-target(type=musicProfile&context=streaming&protocol={protocol}"
+            f"&container=mpegts&audioCodec={audio_codec})"
+            f"+add-limitation(scope=musicCodec&scopeName={audio_codec}&type=upperBound"
+            f"&name=audio.bitrate&value={quality_bitrate}&replace=true)"
+            f"+add-limitation(scope=musicCodec&scopeName={audio_codec}&type=lowerBound"
+            f"&name=audio.bitrate&value={quality_bitrate}&replace=true)"
+        )
+        params = {
+            "path": plex_track.key,
+            "mediaIndex": 0,
+            "partIndex": 0,
+            "minAudioBitrate": quality_bitrate,
+            "maxAudioBitrate": quality_bitrate,
+            "musicBitrate": quality_bitrate,
+            "directStreamAudio": 0,
+            "mediaBufferSize": 12288,
+            "session": str(uuid4()),
+            "protocol": protocol,
+            "directPlay": 0,
+            "directStream": 0,
+            "hasMDE": 1,
+            "X-Plex-Platform": "Chrome",
+            "X-Plex-Client-Profile-Extra": profile_extra,
+        }
+        return str(
+            self._plex_server.url(
+                f"/music/:/transcode/universal/start.m3u8?{urlencode(params)}",
+                True,
+            )
+        )
 
     async def _rank_artist_tracks(self, plex_artist: PlexArtist) -> list[PlexTrack]:
         """
@@ -1110,6 +1409,66 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 best_per_title[title] = plex_track
         return sorted(best_per_title.values(), key=lambda track: track.ratingCount, reverse=True)
 
+    async def _watch_library_changes(self) -> None:
+        """Start a sync whenever Plex reports that the content of this library changed."""
+        url = f"{self._baseurl.replace('http', 'ws', 1)}/:/websockets/notifications"
+        while True:
+            try:
+                async with self.mass.http_session.ws_connect(
+                    url,
+                    headers=self._plex_server._headers(),
+                    ssl=bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT)),
+                    heartbeat=30,
+                ) as socket:
+                    async for message in socket:
+                        if message.type == aiohttp.WSMsgType.TEXT and is_library_scan_finished(
+                            message.json()
+                        ):
+                            await self._sync_if_library_changed()
+            except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as err:
+                self.logger.debug(
+                    "Plex notifications unavailable: %s. Reconnecting in %ss",
+                    err,
+                    NOTIFICATION_RECONNECT_DELAY,
+                )
+            await asyncio.sleep(NOTIFICATION_RECONNECT_DELAY)
+
+    async def _sync_if_library_changed(self) -> None:
+        """Start a sync if the content of this library changed since the last check."""
+        # the notification does not say which library was scanned, and every scan bumps
+        # scannedAt even when it finds nothing, so compare contentChangedAt instead
+        changed_at = await self._get_content_changed_at()
+        if changed_at is not None and changed_at == self._content_changed_at:
+            return
+        if any(
+            task.metadata.get("provider_instance") == self.instance_id
+            for task in self.mass.music.active_sync_tasks
+        ):
+            # a sync that is already queued or running ignores the request and may have read
+            # this library before the scan finished, so check again once it is done
+            self._recheck_after_sync = True
+            return
+        self._content_changed_at = changed_at
+        await self.mass.music.start_sync(providers=[self.instance_id])
+
+    async def _on_music_sync_completed(self, _event: MassEvent) -> None:
+        """Check the library again if it changed while it was being synced."""
+        if self._recheck_after_sync:
+            self._recheck_after_sync = False
+            await self._sync_if_library_changed()
+
+    async def _get_content_changed_at(self) -> str | None:
+        """Return when Plex last saw the content of this library change, if available."""
+        try:
+            sections = await self._run_async(self._plex_server.query, "/library/sections")
+        except (plexapi.exceptions.PlexApiException, requests.RequestException) as err:
+            self.logger.debug("Could not read the Plex library content version: %s", err)
+            return None
+        for directory in sections.findall("Directory"):
+            if directory.get("key") == str(self._plex_library.key):
+                return cast("str | None", directory.get("contentChangedAt"))
+        return None
+
     async def _run_async(
         self, call: Callable[Param, RetType], *args: Param.args, **kwargs: Param.kwargs
     ) -> RetType:
@@ -1122,6 +1481,105 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         except plexapi.exceptions.NotFound as err:
             raise MediaNotFoundError(ERR_ITEM_NOT_FOUND.format(item_id=key)) from err
         return cast("PlexObjectT", results)
+
+    async def _load_full_metadata(self, items: list[PlexObjectT]) -> AsyncGenerator[PlexObjectT]:
+        """
+        Yield the given listing results with their full metadata, in the same order.
+
+        :param items: Partial objects as returned by a library listing.
+        """
+        # the include params plexapi itself sends when it reloads a single item
+        params = {
+            key: value
+            for key, value in PlexPartialObject._INCLUDES.items()
+            if value not in (False, 0, "0")
+        }
+        for start in range(0, len(items), METADATA_BATCH_SIZE):
+            chunk = items[start : start + METADATA_BATCH_SIZE]
+            full_items = await self._run_async(
+                self._plex_library.fetchItems,
+                list(dict.fromkeys(item.ratingKey for item in chunk)),
+                params=params,
+                container_size=METADATA_BATCH_SIZE,
+            )
+            by_key = {item.ratingKey: item for item in full_items}
+            for item in chunk:
+                if (full_item := by_key.get(item.ratingKey)) is None:
+                    yield item
+                    continue
+                # plexapi does not treat a multi-key result as a full object, so without
+                # this it would still reload each item on the first attribute it lacks
+                full_item._autoReload = False
+                yield full_item
+
+    async def _get_editable_playlist(self, prov_playlist_id: str) -> PlexPlaylist:
+        """
+        Return the Plex playlist with the given id, if its tracks can be edited.
+
+        :param prov_playlist_id: The playlist id on this provider.
+        :raises InvalidDataError: The id is a smart playlist, collection or mix.
+        """
+        if prov_playlist_id.startswith((COLLECTION_ID_PREFIX, MIX_ITEM_PREFIX)):
+            msg = f"Plex playlist {prov_playlist_id} is a collection or mix and can not be edited"
+            raise InvalidDataError(msg)
+        plex_playlist: PlexPlaylist = await self._get_data(prov_playlist_id, PlexPlaylist)
+        if plex_playlist.smart:
+            msg = f"Plex playlist {prov_playlist_id} is a smart playlist and can not be edited"
+            raise InvalidDataError(msg)
+        return plex_playlist
+
+    async def _get_editable_playlist_entries(
+        self, prov_playlist_id: str
+    ) -> tuple[PlexPlaylist, list[PlexTrack]]:
+        """
+        Return an editable Plex playlist with its entries in playlist order.
+
+        The entry at index n is the track get_playlist_tracks lists at position n + 1.
+
+        :param prov_playlist_id: The playlist id on this provider.
+        :raises InvalidDataError: The id is a smart playlist, collection or mix.
+        """
+        plex_playlist = await self._get_editable_playlist(prov_playlist_id)
+        # Edits address an entry by its playlistItemID. A ratingKey names the track, and
+        # plexapi's removeItems and moveItem resolve it to the first entry holding that
+        # track, which is the wrong one when a playlist holds the same track twice.
+        entries = cast("list[PlexTrack]", await self._run_async(plex_playlist.items))
+        return plex_playlist, entries
+
+    async def _get_tracks_to_add(self, prov_track_ids: list[str]) -> list[PlexTrack]:
+        """
+        Return the Plex tracks with the given ids, in the given order.
+
+        An id Plex does not know is left out and reported as a failure of the current task.
+
+        :param prov_track_ids: The Plex keys of the tracks.
+        """
+        rating_keys: dict[str, int] = {}
+        for prov_track_id in prov_track_ids:
+            rating_key = prov_track_id.rsplit("/", 1)[-1]
+            if rating_key.isdecimal():
+                rating_keys[prov_track_id] = int(rating_key)
+        wanted = list(dict.fromkeys(rating_keys.values()))
+        found: dict[int, PlexTrack] = {}
+        for start in range(0, len(wanted), METADATA_BATCH_SIZE):
+            try:
+                plex_tracks = await self._run_async(
+                    self._plex_library.fetchItems,
+                    wanted[start : start + METADATA_BATCH_SIZE],
+                    PlexTrack,
+                )
+            except plexapi.exceptions.NotFound:
+                # Plex answers a request in which no key is known with a 404
+                continue
+            found.update((int(plex_track.ratingKey), plex_track) for plex_track in plex_tracks)
+        result: list[PlexTrack] = []
+        for prov_track_id in prov_track_ids:
+            if (plex_track := found.get(rating_keys.get(prov_track_id, -1))) is None:
+                self.logger.warning("Can't add %s to playlist - item not found", prov_track_id)
+                report_current_task_failure(f"Can't add {prov_track_id} to playlist: not found")
+                continue
+            result.append(plex_track)
+        return result
 
     def _get_item_mapping(self, media_type: MediaType, key: str, name: str) -> ItemMapping:
         """Get item mapping for a given media type, key, and name."""
@@ -1158,7 +1616,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         if library_items := await self.mass.music.artists.get_library_items_by_query(
             search=artist_name, provider_filter=[self.instance_id]
         ):
-            return ItemMapping.from_item(library_items[0])
+            # Make sure it was a full match since get_library_items_by_query()
+            # matches on substrings
+            for item in library_items:
+                if compare_strings(item.name, artist_name, strict=True):
+                    return ItemMapping.from_item(item)
 
         artist_id = FAKE_ARTIST_PREFIX + artist_name
         return Artist(
@@ -1285,7 +1747,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         )
         # Check if album rating meets the configured threshold for favorites
         favorite_threshold = cast("float", self.config.get_value(CONF_PLEX_FAVORITE_THRESHOLD))
-        if (favorite := get_favorite_from_rating(plex_album, favorite_threshold)) is not None:
+        unlike_rating = cast("float", self.config.get_value(CONF_PLEX_UNLIKE_RATING))
+        if (
+            favorite := get_favorite_from_rating(plex_album, favorite_threshold, unlike_rating)
+        ) is not None:
             album.favorite = favorite
 
         if plex_album.year:
@@ -1529,7 +1994,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         )
         # Check if track rating meets the configured threshold for favorites
         favorite_threshold = cast("float", self.config.get_value(CONF_PLEX_FAVORITE_THRESHOLD))
-        if (favorite := get_favorite_from_rating(plex_track, favorite_threshold)) is not None:
+        unlike_rating = cast("float", self.config.get_value(CONF_PLEX_UNLIKE_RATING))
+        if (
+            favorite := get_favorite_from_rating(plex_track, favorite_threshold, unlike_rating)
+        ) is not None:
             track.favorite = favorite
 
         if plex_track.originalTitle and plex_track.originalTitle != plex_track.grandparentTitle:
@@ -1695,6 +2163,9 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             podcast.metadata.release_date = datetime(plex_album.year, 1, 1, tzinfo=UTC)
         if images := get_thumbnail_images(plex_album, self.instance_id):
             podcast.metadata.images = images
+        podcast.metadata.genres = {genre.tag for genre in plex_album.genres or [] if genre.tag} or {
+            DEFAULT_AUDIOBOOK_PODCAST_GENRE
+        }
         if include_episodes:
             podcast.total_episodes = await self._count_podcast_episodes(plex_album)
         return podcast
@@ -1869,6 +2340,26 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         content_type = (
             ContentType.try_parse(first_container) if first_container else ContentType.UNKNOWN
         )
+        if (
+            (quality_bitrate := self._get_stream_quality_bitrate())
+            and len(parts) == 1
+            and (plex_track := self._get_single_transcodable_track(plex_tracks, item_id))
+        ):
+            return StreamDetails(
+                provider=self.instance_id,
+                item_id=item_id,
+                media_type=MediaType.AUDIOBOOK,
+                audio_format=AudioFormat(
+                    content_type=ContentType.OPUS,
+                    bit_rate=quality_bitrate,
+                ),
+                stream_type=StreamType.HLS,
+                duration=int(total_duration),
+                path=self._get_transcode_url(plex_track, quality_bitrate),
+                can_seek=True,
+                allow_seek=True,
+                verify_ssl=self._verify_ssl,
+            )
 
         return StreamDetails(
             provider=self.instance_id,
@@ -1880,6 +2371,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             path=parts[0].path if len(parts) == 1 else parts,
             can_seek=True,
             allow_seek=True,
+            verify_ssl=self._verify_ssl,
         )
 
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
@@ -1958,7 +2450,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                             item.type,
                             hub.title,
                         )
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - one unparsable item must not drop the whole hub
                     self.logger.debug(
                         "Failed to parse item (type: %s) in hub '%s': %s",
                         getattr(item, "type", "unknown"),
@@ -2013,6 +2505,49 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
         return parts, total_duration, first_container
 
+    def _get_single_playable_track(
+        self, plex_tracks: list[PlexTrack], item_id: str
+    ) -> PlexTrack | None:
+        """Return the only playable Plex track, if there is exactly one."""
+        playable_tracks: list[PlexTrack] = []
+        for plex_track in plex_tracks:
+            if self._track_media_or_log(plex_track, item_id) is not None:
+                playable_tracks.append(plex_track)
+        return playable_tracks[0] if len(playable_tracks) == 1 else None
+
+    def _get_single_transcodable_track(
+        self, plex_tracks: list[PlexTrack], item_id: str
+    ) -> PlexTrack | None:
+        """Return the only Plex track with the metadata needed for transcoding."""
+        playable_track = self._get_single_playable_track(plex_tracks, item_id)
+        if playable_track and self._track_is_transcodable(playable_track, item_id):
+            return playable_track
+        return None
+
+    def _track_is_transcodable(self, plex_track: PlexTrack, item_id: str) -> bool:
+        """Return whether the Plex track has the metadata needed for transcoding."""
+        media = self._track_media_or_log(plex_track, item_id)
+        if media is None:
+            return False
+        media_part: PlexMediaPart = media.parts[0]
+        if not media_part.audioStreams():
+            self.logger.debug(
+                "Skipping Plex transcode for '%s' (key=%s) in %s: no audio streams",
+                plex_track.title,
+                plex_track.key,
+                item_id,
+            )
+            return False
+        if media_part.size is None:
+            self.logger.debug(
+                "Skipping Plex transcode for '%s' (key=%s) in %s: no media size",
+                plex_track.title,
+                plex_track.key,
+                item_id,
+            )
+            return False
+        return True
+
     def _track_media_or_log(self, plex_track: PlexTrack, item_id: str) -> PlexMedia | None:
         """Return the first PlexMedia for a track, or log and return None if unavailable."""
         if not plex_track.media:
@@ -2061,16 +2596,55 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             ContentType.try_parse(media.container) if media.container else ContentType.UNKNOWN
         )
         media_part: PlexMediaPart = media.parts[0]
+        audio_streams = media_part.audioStreams()
+        audio_stream = audio_streams[0] if audio_streams else None
         download_url = self._plex_server.url(f"{media_part.key}?download=1", True)
+        stream_type = StreamType.HTTP
+        audio_format = AudioFormat(content_type=content_type)
+        if (
+            (quality_bitrate := self._get_stream_quality_bitrate())
+            and audio_stream
+            and media_part.size is not None
+        ):
+            download_url = self._get_transcode_url(plex_track, quality_bitrate)
+            stream_type = StreamType.HLS
+            audio_format.content_type = ContentType.OPUS
+            audio_format.bit_rate = quality_bitrate
 
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
             media_type=MediaType.PODCAST_EPISODE,
-            audio_format=AudioFormat(content_type=content_type),
-            stream_type=StreamType.HTTP,
-            duration=plex_track.duration,
+            audio_format=audio_format,
+            stream_type=stream_type,
+            duration=int(plex_track.duration / 1000) if plex_track.duration else None,
             path=download_url,
             can_seek=True,
             allow_seek=True,
+            verify_ssl=self._verify_ssl,
         )
+
+
+def _get_plex_loudness(audio_stream: PlexAudioStream) -> tuple[float, float | None] | None:
+    """Return valid track and optional album loudness from a Plex audio stream."""
+    value = getattr(audio_stream, "loudness", None)
+    if not isinstance(value, int | float | str):
+        return None
+    try:
+        loudness = float(value)
+    except ValueError:
+        return None
+    if not isfinite(loudness) or loudness <= LOUDNESS_MEASUREMENT_MIN_LUFS:
+        return None
+
+    album_loudness: float | None = None
+    album_gain = getattr(audio_stream, "albumGain", None)
+    if isinstance(album_gain, int | float | str):
+        try:
+            album_loudness = PLEX_LOUDNESS_REFERENCE_LUFS - float(album_gain)
+        except ValueError:
+            pass
+        else:
+            if not isfinite(album_loudness) or album_loudness <= LOUDNESS_MEASUREMENT_MIN_LUFS:
+                album_loudness = None
+    return round(loudness, 2), round(album_loudness, 2) if album_loudness is not None else None

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.cache import use_cache
@@ -16,7 +16,7 @@ from .helpers.utils import is_catalog_id, is_library_id, translate_media_type_to
 from .parsers import parse_album, parse_artist, parse_playlist, parse_track
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterable
 
     from music_assistant_models.media_items import Album, Artist, MediaItemType, Playlist
 
@@ -124,37 +124,6 @@ class AppleMusicLibraryManager:
         async for track in self._flush_library_only_tracks(library_only_items):
             yield track
 
-    def _track_has_weak_album_mapping(self, track: Track) -> bool:
-        """Return True for missing or name-only album mapping."""
-        if not track.album:
-            return True
-        album_item_id = track.album.item_id
-        return (
-            album_item_id == track.album.name
-            and not is_library_id(album_item_id)
-            and not is_catalog_id(album_item_id)
-        )
-
-    def _apply_album_detail(
-        self,
-        item: dict[str, Any],
-        parsed_track: Track,
-        detail: dict[str, Any],
-        is_favourite: bool | None,
-    ) -> Track:
-        """Return the detail-based track when it resolves the album the listing lacked."""
-        detailed_track = parse_track(self.provider, detail, is_favourite)
-        if self._track_has_weak_album_mapping(detailed_track):
-            # Keep detail album fallback if list had no album.
-            if not parsed_track.album and detailed_track.album:
-                return detailed_track
-            self.logger.debug(
-                "Library song %s still has no resolvable album mapping after detail fetch",
-                item["id"],
-            )
-            return parsed_track
-        return detailed_track
-
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
         """Retrieve playlists from the provider."""
         endpoint = "me/library/playlists"
@@ -168,7 +137,7 @@ class AppleMusicLibraryManager:
             playlist_library_item_ids, MediaType.PLAYLIST
         )
         for item in playlist_items:
-            is_favourite = rating_library_response.get(item["id"], False)
+            is_favourite = rating_library_response.get(item["id"])
             # Fetch catalog metadata, but keep library ID for write operations.
             if item["attributes"]["hasCatalog"]:
                 playlist = await self.provider.media_manager.get_playlist(
@@ -204,7 +173,9 @@ class AppleMusicLibraryManager:
         """Remove item from library."""
         self.logger.debug(
             "Deleting items from your library is not yet supported by the Apple Music API. "
-            f"Skipping deletion of {media_type} - {prov_item_id}."
+            "Skipping deletion of %s - %s.",
+            media_type,
+            prov_item_id,
         )
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
@@ -231,18 +202,53 @@ class AppleMusicLibraryManager:
         )
         raise MusicAssistantError(message)
 
-    async def set_favorite(self, prov_item_id: str, media_type: MediaType, favorite: bool) -> None:
-        """Set the favorite status of an item."""
-        data = {
-            "type": "ratings",
-            "attributes": {"value": 1 if favorite else -1},
-        }
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """
+        Set the favorite status of an item.
+
+        :param prov_item_id: The Apple Music item id to rate.
+        :param media_type: Media type of the item.
+        :param favorite: True to rate it up, False to rate it down, None to drop the rating.
+        """
         item_type = translate_media_type_to_apple_type(media_type)
         if is_catalog_id(prov_item_id):
             endpoint = f"me/ratings/{item_type}/{prov_item_id}"
         else:
             endpoint = f"me/ratings/library-{item_type}/{prov_item_id}"
+        if favorite is None:
+            # an item that was never rated has no rating to delete
+            with suppress(MediaNotFoundError):
+                await self.api.delete_data(endpoint)
+            return
+        data = {
+            "type": "ratings",
+            "attributes": {"value": 1 if favorite else -1},
+        }
         await self.api.put_data(endpoint, data=data)
+
+    async def mark_purchases_on_sale(self, tracks: Iterable[tuple[dict[str, Any], Track]]) -> None:
+        """
+        Mark the purchases among the given tracks available when Apple still sells them.
+
+        A purchase parses as unavailable, as its metadata cannot tell whether Apple still
+        sells it. Purchases whose lookup fails stay unavailable for now.
+
+        :param tracks: Library-song items as Apple lists them, each with its parsed track.
+        """
+        purchases = [
+            (purchased_id, track) for item, track in tracks if (purchased_id := _purchased_id(item))
+        ]
+        if not purchases:
+            return
+        on_sale = await self._get_purchases_on_sale({purchased_id for purchased_id, _ in purchases})
+        for purchased_id, track in purchases:
+            if purchased_id not in on_sale:
+                continue
+            for mapping in track.provider_mappings:
+                if mapping.provider_instance == self.instance_id:
+                    mapping.available = True
 
     async def _flush_catalog_tracks(
         self, library_items_by_catalog_id: dict[str, dict[str, Any]]
@@ -368,7 +374,7 @@ class AppleMusicLibraryManager:
                         continue
 
                 # Found a match! Update favorite status and return
-                track.favorite = is_favourite or False
+                track.favorite = is_favourite
                 self.logger.debug(
                     "Found replacement catalog track %s for deprecated library track %s",
                     track.item_id,
@@ -407,9 +413,10 @@ class AppleMusicLibraryManager:
                 if self._track_has_weak_album_mapping(track)
             ]
         )
+        tracks: list[tuple[dict[str, Any], Track]] = []
         for item, parsed_track in parsed_tracks:
             if (detail := details.get(item["id"])) is None:
-                yield parsed_track
+                tracks.append((item, parsed_track))
                 continue
             track = self._apply_album_detail(
                 item, parsed_track, detail, rating_response.get(item["id"])

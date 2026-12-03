@@ -14,9 +14,11 @@ Note:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime
+from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
@@ -30,15 +32,25 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
+    ProviderUnavailableError,
     ResourceTemporarilyUnavailable,
 )
-from music_assistant_models.media_items import AudioFormat, MediaItemType, Podcast, PodcastEpisode
+from music_assistant_models.media_items import (
+    AudioFormat,
+    MediaItemTranscriptCue,
+    MediaItemType,
+    Podcast,
+    PodcastEpisode,
+)
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
     find_episode_stream_url,
+    find_episode_transcripts,
     get_cached_podcast,
     get_episode_positions,
     get_stream_url_and_guid_from_episode,
@@ -49,7 +61,21 @@ from music_assistant.helpers.podcast_parsers import (
 )
 from music_assistant.models.music_provider import MusicProvider
 
-from .client import EpisodeActionDelete, EpisodeActionNew, EpisodeActionPlay, GPodderClient
+from .client import (
+    EpisodeAction,
+    EpisodeActionDelete,
+    EpisodeActionNew,
+    EpisodeActionPlay,
+    GPodderClient,
+)
+from .helpers import (
+    ActionIndex,
+    action_time,
+    apply_action,
+    find_action,
+    index_actions,
+    iter_episodes,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
@@ -59,25 +85,28 @@ if TYPE_CHECKING:
 
 # Config for "classic" gpodder api
 CONF_URL = "url"
-CONF_USERNAME = "username"
-CONF_PASSWORD = "password"
 CONF_DEVICE_ID = "device_id"
 
 # Config for nextcloud
-CONF_TOKEN_NC = "token"
+CONF_TOKEN_NC = "token"  # noqa: S105 - config key
 CONF_URL_NC = "url_nc"
 
 # General config
-CONF_VERIFY_SSL = "verify_ssl"
 CONF_MAX_NUM_EPISODES = "max_num_episodes"
 
 
 # category 0 holds the individual parsed podcasts, see CACHE_CATEGORY_PODCAST_FEED
 CACHE_CATEGORY_OTHER = 1
-CACHE_KEY_TIMESTAMP = (
-    "timestamp"  # tuple of two ints, timestamp_subscriptions and timestamp_actions
-)
-CACHE_KEY_FEEDS = "feeds"  # list[str] : all available rss feed urls
+# list of ints: timestamp_subscriptions, timestamp_actions and the episode limit of that sync;
+# the actions timestamp marks what the sync wrote to the playlog, the previous key ("timestamp")
+# was also moved by listings
+CACHE_KEY_TIMESTAMP = "sync_timestamps"
+CACHE_KEY_FEEDS = "feeds"  # list[str] : rss feed urls of the last completed sync
+
+# lets one pass over the library share the account's episode actions; cleared on every save
+ACTIONS_CACHE_SECONDS = 60
+# feeds refreshed at the same time during a library sync
+FEED_REFRESH_CONCURRENCY = 5
 
 SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
@@ -156,7 +185,13 @@ class GPodder(MusicProvider):
             self.timestamp_subscriptions: int = 0
             self.timestamp_actions: int = 0
         else:
-            self.timestamp_subscriptions, self.timestamp_actions = timestamps
+            self.timestamp_subscriptions, self.timestamp_actions = timestamps[:2]
+        # a broader episode limit can expose episodes whose actions the sync skipped
+        prev_limit = timestamps[2] if timestamps is not None and len(timestamps) >= 3 else None
+        if prev_limit is None or (
+            prev_limit != 0 and (self.max_episodes == 0 or self.max_episodes > prev_limit)
+        ):
+            self.timestamp_actions = 0
 
         self.logger.debug(
             "Our timestamps are (subscriptions, actions)  (%s, %s)",
@@ -195,29 +230,24 @@ class GPodder(MusicProvider):
         if subscriptions is None:
             return
 
-        for feed_url in subscriptions.add:
-            self.feeds.add(feed_url)
-        for feed_url in subscriptions.remove:
-            try:
-                self.feeds.remove(feed_url)
-            except KeyError:
-                # a podcast might have been added and removed in our absence...
-                continue
-
-        episode_actions, timestamp_action = await self._client.get_episode_actions()
-        for feed_url in self.feeds:
+        feeds = self.feeds | set(subscriptions.add)
+        # a podcast might have been added and removed in our absence...
+        feeds.difference_update(subscriptions.remove)
+        history: list[EpisodeActionPlay | EpisodeActionNew | EpisodeActionDelete] = []
+        if self.timestamp_actions and (new_feeds := feeds - self.feeds):
+            # a feed not in the last completed sync needs its whole history, fetched before
+            # the incremental request so an action arriving in between is not applied twice
+            history, _ = await self._client.get_episode_actions()
+            history = [x for x in history if x.podcast in new_feeds]
+        episode_actions, timestamp_action = await self._client.get_episode_actions(
+            since=self.timestamp_actions
+        )
+        episode_actions += history
+        actions_by_podcast = index_actions(episode_actions)
+        # a feed that fails to refresh counts as new again, so its history is not lost
+        synced_feeds: set[str] = set()
+        async for feed_url, parsed_podcast in self._refresh_feeds(list(feeds)):
             self.logger.debug("Adding podcast with feed %s to library", feed_url)
-            # parse podcast
-            try:
-                parsed_podcast = await refresh_cached_podcast(
-                    mass=self.mass,
-                    provider_instance_id=self.instance_id,
-                    feed_url=feed_url,
-                    max_episodes=self.max_episodes,
-                )
-            except MediaNotFoundError as err:
-                self.report_skipped_sync_item(MediaType.PODCAST, feed_url, err)
-                continue
 
             # playlog
             # be safe, if there should be multiple episodeactions. client already sorts
@@ -262,7 +292,7 @@ class GPodder(MusicProvider):
                                 provider_instance_id=self.instance_id,
                             )
 
-            # cache
+            synced_feeds.add(feed_url)
             yield parse_podcast(
                 feed_url=feed_url,
                 parsed_feed=parsed_podcast,
@@ -270,6 +300,7 @@ class GPodder(MusicProvider):
                 domain=self.domain,
             )
 
+        self.feeds = synced_feeds
         self.timestamp_subscriptions = subscriptions.timestamp
         if timestamp_action is not None:
             self.timestamp_actions = timestamp_action
@@ -287,36 +318,21 @@ class GPodder(MusicProvider):
             domain=self.domain,
         )
 
-    async def get_podcast_episodes(
-        self, prov_podcast_id: str, add_progress: bool = True
-    ) -> AsyncGenerator[PodcastEpisode]:
-        """Get Podcast episodes. Add progress information."""
-        if add_progress:
-            episode_actions, timestamp = await self._client.get_episode_actions()
-        else:
-            episode_actions, timestamp = [], None
-
+    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        """Get Podcast episodes, with the progress gPodder got since the last sync."""
+        actions = await self._get_unsynced_actions(prov_podcast_id)
         podcast = await self._cache_get_podcast(prov_podcast_id)
-        podcast_cover = podcast.get("cover_url")
-        parsed_episodes = podcast.get("episodes", [])
-
-        if timestamp is not None:
-            self.timestamp_actions = timestamp
-            await self._cache_set_timestamps()
-
-        positions = get_episode_positions(parsed_episodes)
-        for position, parsed_episode in zip(positions, parsed_episodes, strict=True):
+        for position, parsed_episode, stream_url, guid in iter_episodes(podcast):
             mass_episode = parse_podcast_episode(
                 episode=parsed_episode,
                 prov_podcast_id=prov_podcast_id,
                 position=position,
-                podcast_cover=podcast_cover,
+                podcast_cover=podcast.get("cover_url"),
                 podcast_name=podcast.get("title"),
                 domain=self.domain,
                 instance_id=self.instance_id,
             )
             if mass_episode is None:
-                # faulty episode
                 continue
             try:
                 stream_url, guid = get_stream_url_and_guid_from_episode(episode=parsed_episode)
@@ -378,30 +394,29 @@ class GPodder(MusicProvider):
         podcast_id, guid_or_stream_url = item_id.split(" ", 1)
         stream_url = await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
         try:
-            progresses, timestamp = await self._client.get_episode_actions(
-                since=self.timestamp_actions
-            )
+            # only the library sync moves this timestamp, as it writes the actions to the playlog
+            progresses = await self._episode_actions(self.timestamp_actions)
         except RuntimeError:
             self.logger.warning("Was unable to obtain progresses.")
             raise NotImplementedError  # fallback to internal position.
-        for action in progresses:
-            _test = [action.guid, action.episode]
+        action: EpisodeAction | None = None
+        if actions := index_actions(progresses).get(podcast_id):
             # progress is external, compare guid and stream_url
-            if action.podcast == podcast_id and (
-                guid_or_stream_url in _test or stream_url in _test
-            ):
-                dt_timestamp: datetime | None = None
-                if timestamp is not None:
-                    self.timestamp_actions = timestamp
-                    await self._cache_set_timestamps()
-                    dt_timestamp = from_utc_timestamp(timestamp)
-                if isinstance(action, EpisodeActionNew | EpisodeActionDelete):
-                    # no progress, it might have been actively reset
-                    # in case of delete, we start from start.
-                    return False, 0, None
-                _progress = (action.position >= action.total, max(action.position * 1000, 0))
-                self.logger.debug("Found an updated external resume position.")
-                return action.position >= action.total, max(action.position * 1000, 0), dt_timestamp
+            stream_url = await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
+            action = find_action(actions, guid_or_stream_url, stream_url)
+        # the action's own time, so core still prefers a newer playlog entry
+        dt_timestamp = (
+            from_utc_timestamp(seconds) if action and (seconds := action_time(action)) else None
+        )
+        if isinstance(action, EpisodeActionNew):
+            # actively reset in another client, which wins over an older playlog entry
+            return False, 0, dt_timestamp
+        if isinstance(action, EpisodeActionDelete):
+            # a deleted download says nothing about progress, the playlog still decides
+            return False, 0, None
+        if isinstance(action, EpisodeActionPlay):
+            self.logger.debug("Found an updated external resume position.")
+            return action.position >= action.total, max(action.position * 1000, 0), dt_timestamp
         self.logger.debug("Did not find an updated resume position, falling back to stored.")
         # If we did not find a resume position, nothing changed since our last timestamp
         # we raise NotImplementedError, such that MA falls back to the already stored
@@ -436,10 +451,25 @@ class GPodder(MusicProvider):
                 position_s=position,
                 duration_s=duration,
             )
-            self.logger.debug(f"Updated progress to {position / duration * 100:.2f}%")
+            self.logger.debug("Updated progress to %s of %s s", position, duration)
+            await forget_cached(self._episode_actions)
         except RuntimeError as exc:
             self.logger.debug(exc)
             self.logger.debug("Failed to update progress.")
+
+    async def get_podcast_episode_transcript(
+        self, prov_episode_id: str
+    ) -> tuple[str | None, list[MediaItemTranscriptCue] | None]:
+        """Get the transcript for a podcast episode."""
+        podcast_id, guid_or_stream_url = prov_episode_id.split(" ", 1)
+        podcast = await self._cache_get_podcast(podcast_id)
+        return await get_episode_transcript(
+            mass=self.mass,
+            provider_instance_id=self.instance_id,
+            transcripts=find_episode_transcripts(
+                parsed_feed=podcast, guid_or_stream_url=guid_or_stream_url
+            ),
+        )
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for item."""
@@ -460,31 +490,77 @@ class GPodder(MusicProvider):
             allow_seek=True,
         )
 
-    async def _enrich_episode_chapters(
-        self, prov_podcast_id: str, guid_or_stream_url: str, mass_episode: PodcastEpisode
-    ) -> None:
-        """
-        Attach external ``podcast:chapters`` JSON to a resolved single episode, if any.
+    async def _refresh_feeds(
+        self, feed_urls: list[str]
+    ) -> AsyncGenerator[tuple[str, dict[str, Any]]]:
+        """Refresh the cached feeds a few at a time, yielding each as soon as it is refreshed."""
 
-        :param prov_podcast_id: Provider podcast id the episode belongs to.
-        :param guid_or_stream_url: Episode identifier used to locate the raw parsed episode.
-        :param mass_episode: The episode to enrich in place; left untouched on any failure.
-        """
-        if mass_episode.metadata.chapters:
-            return
-        podcast = await self._cache_get_podcast(prov_podcast_id)
-        for episode in podcast.get("episodes", []):
-            try:
-                stream_url, guid = get_stream_url_and_guid_from_episode(episode=episode)
-            except ValueError:
-                continue
-            if guid_or_stream_url in (guid, stream_url):
-                await enrich_episode_chapters(
-                    session=self.mass.http_session,
-                    chapters_json_url=episode.get("chapters_json_url"),
-                    mass_episode=mass_episode,
-                )
-                return
+        def refresh(feed_url: str) -> asyncio.Task[dict[str, Any]]:
+            # tracked by mass, so a shutdown cancels it; its errors are handled below
+            return self.mass.create_task(
+                refresh_cached_podcast(
+                    mass=self.mass,
+                    provider_instance_id=self.instance_id,
+                    feed_url=feed_url,
+                    max_episodes=self.max_episodes,
+                ),
+                task_name="gpodder_feed_refresh",
+                log_exceptions=False,
+            )
+
+        # only a few refreshed feeds are held at a time, however large the library
+        pending = iter(feed_urls)
+        refreshing = {refresh(x): x for x in islice(pending, FEED_REFRESH_CONCURRENCY)}
+        try:
+            while refreshing:
+                done, _ = await asyncio.wait(refreshing, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    feed_url = refreshing.pop(task)
+                    if (next_feed_url := next(pending, None)) is not None:
+                        refreshing[refresh(next_feed_url)] = next_feed_url
+                    try:
+                        parsed_podcast = task.result()
+                    except (MediaNotFoundError, ProviderUnavailableError) as err:
+                        self.report_skipped_sync_item(MediaType.PODCAST, feed_url, err)
+                        continue
+                    yield feed_url, parsed_podcast
+        finally:
+            for task in refreshing:
+                task.cancel()
+
+    async def _get_unsynced_actions(self, podcast_id: str) -> ActionIndex:
+        """Return the podcast's actions the playlog lacks."""
+        # only the sync writes them to the playlog, a listing would credit plays again on each open
+        synced = bool(self.timestamp_actions) and podcast_id in self.feeds
+        episode_actions = await self._episode_actions(self.timestamp_actions if synced else 0)
+        return index_actions(episode_actions).get(podcast_id, {})
+
+    @use_cache(ACTIONS_CACHE_SECONDS, category=CACHE_CATEGORY_OTHER)
+    async def _episode_actions(self, since: int) -> list[EpisodeAction]:
+        """Return the account's episode actions since the given time, 0 for all of them."""
+        # typed as the base class, which restores each action as its own subclass from the cache
+        episode_actions, _ = await self._client.get_episode_actions(since=since)
+        return list(episode_actions)
+
+    async def _write_playlog(self, mass_episode: PodcastEpisode, action: EpisodeAction) -> None:
+        # the playlog writes must not be reported back to gPodder
+        self.progress_guard_timestamp = time.time()
+        progress_timestamp = int(action_time(action)) or None
+        if isinstance(action, EpisodeActionNew):
+            await self.mass.music.mark_item_unplayed(
+                mass_episode,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=progress_timestamp,
+            )
+        elif isinstance(action, EpisodeActionPlay):
+            await self.mass.music.mark_item_played(
+                mass_episode,
+                fully_played=action.position >= action.total,
+                seconds_played=action.position,
+                user_initiated=False,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=progress_timestamp,
+            )
 
     async def _get_episode_stream_url(self, podcast_id: str, guid_or_stream_url: str) -> str | None:
         podcast = await self._cache_get_podcast(podcast_id)
@@ -519,7 +595,7 @@ class GPodder(MusicProvider):
             key=CACHE_KEY_TIMESTAMP,
             provider=self.instance_id,
             category=CACHE_CATEGORY_OTHER,
-            data=[self.timestamp_subscriptions, self.timestamp_actions],
+            data=[self.timestamp_subscriptions, self.timestamp_actions, self.max_episodes],
         )
 
     async def _cache_set_feeds(self) -> None:

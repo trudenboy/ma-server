@@ -23,6 +23,7 @@ def _player_mock() -> MagicMock:
     mock._clear_current_media_metadata = AsyncMock()
     mock.playback_session.cancel = AsyncMock()
     mock.api.group.stop = AsyncMock()
+    mock._metadata_update_pending.return_value = False
     return mock
 
 

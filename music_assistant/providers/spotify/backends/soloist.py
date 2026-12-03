@@ -67,6 +67,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     SoloistDeviceChanged,
     SoloistPlaybackState,
     SoloistPositionSync,
+    SoloistQueueChanged,
     SoloistTrackChanged,
 )
 
@@ -81,7 +82,11 @@ if TYPE_CHECKING:
     from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.pulse_capture import PulseCaptureServer
     from music_assistant.providers.spotify.provider import SpotifyProvider
-    from music_assistant.providers.spotify_connect.soloist.runtime import SoloistEvent
+    from music_assistant.providers.spotify_connect.soloist.runtime import (
+        SoloistEntity,
+        SoloistEvent,
+        SoloistPlaybackOptions,
+    )
 
 # The capture sink delivers fixed s32le/44.1kHz/2ch PCM. Soloist decodes
 # internally and never exposes the source codec or bit depth (lossless up to
@@ -254,12 +259,19 @@ class SoloistBackend(SpotifyPlaybackBackend):
         """Soloist delivers at playback pace (~1.1x ceiling): no read-ahead."""
         return True
 
+    @property
+    def run_active(self) -> bool:
+        """Return whether an engine run is up, which makes Music Assistant the account's device."""
+        run = self._run
+        return run is not None and not run.stopped
+
     def session_normalizes(self, streamdetails: StreamDetails) -> bool | None:
         """
         Return whether the session serving this item's queue is normalizing.
 
-        None when no session serves that queue, in which case the configuration is
-        the only thing to go on.
+        None when no session serves that queue, or the one serving it gives the
+        item up to a fresh session, in which case the configuration is the only
+        thing to go on.
 
         :param streamdetails: Stream details of the item being asked about.
         """
@@ -537,7 +549,9 @@ class SoloistBackend(SpotifyPlaybackBackend):
         # SpotifyProvider.delivers_normalized_audio).
         # crossfade 0: Music Assistant mixes the queue's crossfade itself, so the
         # engine plays every track clean from its first sample and an item's
-        # delivered audio lines up with its analysis (waveform, beat grid, light sync)
+        # delivered audio lines up with its analysis (waveform, beat grid, light sync).
+        # A crossfade in the account's Spotify playback settings overrides it, which
+        # is why the next item is only queued in the current one's last seconds.
         if not write_audio_prefs(
             self._data_dir,
             self.logger,
@@ -669,7 +683,8 @@ class _SingleTrackRun:
         server = backend._server
         assert server is not None
         assert backend._binary is not None
-        self.engine_normalizes = self._engine_normalization_enabled()
+        loop = asyncio.get_running_loop()
+        self.engine_normalizes = self._engine_normalization_enabled(self.queue_id)
         await asyncio.to_thread(
             partial(backend._prepare_data_dir, normalize=self.engine_normalizes)
         )
@@ -694,6 +709,7 @@ class _SingleTrackRun:
             env=server.child_env(sink.sink_name),
         )
         await proc.start()
+        self._spawned_at = loop.time()
         # kept out of _tasks so stop() does not cancel it before the daemon has
         # exited, but a reader that dies still has to fail the run: nothing
         # else drains stdout and the daemon would block on a full pipe
@@ -801,6 +817,7 @@ class _SingleTrackRun:
         """Track a run-scoped task so stop() can cancel and join it."""
         task: asyncio.Task[None] = asyncio.create_task(coro)  # type: ignore[arg-type]
         task.add_done_callback(self._task_done)
+        self._tasks = [running for running in self._tasks if not running.done()]
         self._tasks.append(task)
         return task
 
@@ -891,21 +908,99 @@ class _SingleTrackRun:
             )
         raise AudioError("Spotify stopped before it played any of this track")
 
-    def _engine_normalization_enabled(self) -> bool:
+    async def _stop_queue_and_end(self, queue_id: str) -> None:
+        """Stop the queue, then end the failed run."""
+        self.logger.info("Spotify plays elsewhere now, stopping queue %s", queue_id)
+        try:
+            await self.mass.player_queues.stop(queue_id)
+        finally:
+            self._end_failed_run()
+
+    def _end_failed_run(self) -> None:
+        """Unblock the consumers of a failed run and tear it down."""
+        self._release_waiters()
+        # the teardown runs as its own task: it cancels the very tasks this is
+        # called from, and the daemon has to go either way
+        self.mass.create_task(self.backend.discard_run(self))
+
+    def _release_waiters(self) -> None:
+        """Unblock everything waiting on this run: startup, moves and the consumers."""
+        self._move_landed.set()
+        self._fed_consumed.set()
+        self._seek_landed.set()
+        for item in (self._item, self._next):
+            if item is not None:
+                item.started.set()
+                self._release_item_waiters(item)
+
+    def _release_item_waiters(self, item: _Item) -> None:
+        """Unblock an item's consumer, unless it is still owed the tail it ended with."""
+        if item.ended and item.error is None and not item.abandoned:
+            # the consumer is still entitled to the cushioned tail and ends once
+            # it drains, even when the capture never reached the item's end
+            self._finish_delivery(item)
+            return
+        # the cushion holds audio nobody will take anymore; the sentinel has to
+        # reach the consumer either way
+        while True:
+            try:
+                item.chunks.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        with suppress(asyncio.QueueFull):
+            item.chunks.put_nowait(None)
+
+    def _validate_delivery(self, item: _Item) -> None:
+        """
+        Raise when the engine died on this item, or played none of it.
+
+        Audio that arrives and then stops belongs to something ending the item
+        early - a skip, a seek or the account playing elsewhere - so a partial
+        delivery is only a failure when the engine itself did not end cleanly.
+        """
+        if self._stopped:
+            return
+        if self._engine_exited and not item.ended:
+            # audio may well have arrived first, but the engine did not end the
+            # item: it died on it, whatever the queue got to play
+            proc = self._proc
+            exit_code = proc.returncode if proc is not None else None
+            raise AudioError(
+                f"Spotify playback stopped unexpectedly (engine exit code {exit_code})"
+            )
+        if (length_ms := item.length_ms) is None:
+            return
+        played_ms = item.delivered / _BYTES_PER_SECOND * 1000
+        expected_ms = length_ms - item.seek_target_ms
+        if (
+            played_ms > _REFUSED_DELIVERY_MS
+            # a seek can leave an item with almost nothing left to play
+            or expected_ms <= _REFUSED_DELIVERY_MS
+            # a complete delivery arrives short by what the lead trim took off it
+            or played_ms + item.shaper.lead_skipped * 1000 / _BYTES_PER_SECOND >= expected_ms
+        ):
+            return
+        if item.ended:
+            raise AudioError(_REFUSED_MESSAGE)
+        raise AudioError("Spotify stopped before it played any of this track")
+
+    def _engine_normalization_enabled(self, queue_id: str | None) -> bool:
         """
         Return whether the engine should normalize the loudness it delivers.
 
         The player's own volume normalization switch decides first: turning it
         off means nobody normalizes, not that the job passes to Spotify.
+
+        :param queue_id: The queue the audio plays on.
         """
         if not self.backend.provider.spotify_normalization_configured:
             return False
-        if self.queue_id is None:
+        if queue_id is None:
             # nothing to read the switch from, so the provider option stands
             return True
         return (
             self.mass.config.get_effective_player_queue_config_value(
-                self.queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
+                queue_id, CONF_VOLUME_NORMALIZATION, CONF_VALUE_ENABLED
             )
             != CONF_VALUE_DISABLED
         )
@@ -986,10 +1081,10 @@ class _SingleTrackRun:
 
     async def _cold_seek(self, client: SoloistClient, target_ms: int) -> None:
         """
-        Seek the engine to the target position before any PCM is released.
+        Seek the engine to the target position before any PCM of it is released.
 
-        The sink is still suspended, so no pre-seek audio enters the FIFO; PCM
-        demand only starts once a position report confirms the seek landed.
+        The sink is suspended, so no pre-seek audio enters the FIFO; PCM demand
+        only starts once a position report confirms the seek landed.
         """
         # the engine silently drops a seek that arrives while the track is still
         # loading (verified via event trace), so re-send it until a position
@@ -1004,8 +1099,96 @@ class _SingleTrackRun:
                 if self._error:
                     raise AudioError(f"Spotify Soloist failed: {self._error}")
                 return
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AudioError(f"Spotify Soloist did not confirm seeking to {target_ms}ms")
+            await asyncio.sleep(_DRAIN_QUIET_S / 5)
+
+    async def _go_idle(self) -> None:
+        """
+        Hold the engine where it is for the request that may follow.
+
+        A seek, a skip or the queue's next item finds it there; with nothing
+        coming, the run stops after the grace period (longer while its queue
+        still plays) instead of letting the engine play on to nobody.
+        """
+        await self._set_sink(running=False)
+        self._cancel_idle_watch()
+        self._idle_watch = self._spawn_task(self._stop_when_idle())
+
+    async def _stop_when_idle(self) -> None:
+        """Stop the run once its released item has gone unclaimed for the grace period."""
+        await asyncio.sleep(_IDLE_GRACE_S)
+        if not self.busy and self._queue_playing():
+            await asyncio.sleep(_QUEUE_PLAYING_GRACE_S - _IDLE_GRACE_S)
+        if not self.busy:
+            self.logger.debug("Nothing more to play, stopping the Spotify session")
+            self.mass.create_task(self.backend.discard_run(self, unless_busy=True))
+
+    async def _pin_volume(self, volume: int) -> None:
+        """
+        Keep the engine at unity volume: the capture has to carry its PCM unaltered.
+
+        :param volume: The volume the engine reports.
+        """
+        if volume == 100 or (client := self._client) is None or not client.connected:
+            return
+        # the device is controllable from the Spotify app, Music Assistant sets
+        # the player's volume itself
+        with suppress(SoloistError, OSError):
+            await client.set_volume(100)
+
+    def _pin_options(self, options: SoloistPlaybackOptions) -> None:
+        """
+        Keep shuffle and repeat off: the engine has to play each item it is given once.
+
+        :param options: The playback options the engine reports.
+        """
+        self._options_on = options.shuffle or options.repeat != "off"
+        if self._options_on and self._options_reset is None:
+            # the engine's acks arrive through the event callback, so they are
+            # awaited from a task of their own
+            self._options_reset = self._spawn_task(self._reset_options())
+
+    async def _reset_options(self) -> None:
+        """Switch shuffle and repeat off again for as long as the engine reports one on."""
+        try:
+            if (client := self._client) is None:
+                return
+            self.logger.debug("Shuffle or repeat switched on in Spotify, switching it off again")
+            while self._options_on:
+                # a report during the commands that still shows one on runs them again
+                self._options_on = False
+                await client.set_repeat_track(False, await_result=True)
+                await client.set_repeat_context(False, await_result=True)
+                await client.set_shuffle(False, await_result=True)
+        except (SoloistError, TimeoutError, OSError) as err:
+            # the next report that still shows one on starts over
+            self.logger.debug("Could not switch shuffle and repeat off: %r", err)
+        finally:
+            self._options_reset = None
+
+    def _watch_unclaimed(self, item: _Item) -> None:
+        """Stop the run when nobody takes up the item the engine moved on to in time."""
+        item.unclaimed_since = asyncio.get_running_loop().time()
+        self._spawn_task(self._stop_if_unclaimed(item))
+
+    async def _stop_if_unclaimed(self, item: _Item) -> None:
+        """Stop the run when the given item is still unclaimed after the grace period."""
+        await asyncio.sleep(_UNCLAIMED_ITEM_S)
+        if item.media_key is None and item in (self._item, self._next):
+            # the queue went elsewhere: the engine must not play on to nobody on
+            # the account's one stream
+            self.logger.debug("Nobody took up %s, stopping the Spotify session", item.spotify_uri)
+            self.mass.create_task(self.backend.discard_run(self, unless_busy=True))
+
+    def _queue_playing(self) -> bool:
+        """Return whether the queue this run serves still plays."""
+        queue = self.mass.player_queues.get(self.queue_id) if self.queue_id else None
+        return queue is not None and queue.state == PlaybackState.PLAYING
+
+    def _cancel_idle_watch(self) -> None:
+        """Keep the run: a request has come for it."""
+        if self._idle_watch is not None:
+            self._idle_watch.cancel()
+            self._idle_watch = None
 
     async def _log_output(self, proc: AsyncProcess) -> None:
         """Log the daemon's output with the API key redacted."""
@@ -1064,11 +1247,8 @@ class _SingleTrackRun:
         applying backpressure, and the engine runs off the end of its content.
         """
         reader = self._reader
-        proc = self._proc
         assert reader is not None
-        assert proc is not None
         loop = asyncio.get_running_loop()
-        shaper = _CaptureShaper()
         pace_anchor: float | None = None
         paced_bytes = 0
         stalled_for = 0.0
@@ -1079,7 +1259,7 @@ class _SingleTrackRun:
                 self._finish_delivery()
                 return
             try:
-                chunk = await asyncio.wait_for(reader.read(_READ_CHUNK_SIZE), _READ_SLICE_S)
+                raw = await asyncio.wait_for(reader.read(_READ_CHUNK_SIZE), read_slice)
             except TimeoutError:
                 if self._engine_exited:
                     # the engine exited and its tail has drained: the item is over
@@ -1098,13 +1278,26 @@ class _SingleTrackRun:
                 # engine's fetch pipeline exactly when it is recovering.
                 pace_anchor = None
                 continue
+            finally:
+                self._read_waiting = False
             stalled_for = 0.0
-            if not chunk:
+            if not raw:
                 # writer end closed: the capture sink is gone (pulse restart)
                 self._fail("Spotify playback was interrupted")
                 return
-            if not (chunk := shaper.shape(chunk)):
+            self._last_read_at = loop.time()
+            self._raw_total += len(raw)
+            if self._engine_exited and not raw.strip(b"\x00"):
+                # the engine is gone and the sink only pads: its audio has all arrived
+                await self._set_sink(running=False)
+                self._finish_deliveries()
+                return
+            if self._moving:
+                # rendered before a seek or jump: nobody's audio
                 continue
+            if self._pace_reset:
+                self._pace_reset = False
+                pace_anchor = None
             if pace_anchor is None:
                 pace_anchor = loop.time()
                 paced_bytes = 0
@@ -1352,7 +1545,7 @@ class _CaptureShaper:
     """
     Turns raw FIFO reads into whole sample frames of real audio.
 
-    Two jobs. It drops the infrastructure silence that precedes the session's
+    Two jobs. It drops the digital silence the capture holds before an item's
     first decoded sample (bounded, see ``_MAX_LEAD_TRIM_S``). And it carries a
     partial frame across reads: ``StreamReader.read`` returns whatever is
     available, which is not always a whole number of frames, so without this an
@@ -1360,11 +1553,21 @@ class _CaptureShaper:
     next on the remainder - swapping its channels.
     """
 
-    def __init__(self) -> None:
-        """Initialize the shaper for one session."""
+    def __init__(self, max_lead_trim_s: float = _MAX_LEAD_TRIM_S) -> None:
+        """
+        Initialize the shaper for one item.
+
+        :param max_lead_trim_s: How much leading digital silence may be dropped.
+        """
+        self._max_lead_trim = int(max_lead_trim_s * _BYTES_PER_SECOND)
         self._lead_skipped = 0
         self._first_audio_seen = False
         self._carry = b""
+
+    @property
+    def lead_skipped(self) -> int:
+        """Return how many bytes of pre-roll were dropped."""
+        return self._lead_skipped
 
     def shape(self, chunk: bytes) -> bytes:
         """
@@ -1376,7 +1579,7 @@ class _CaptureShaper:
             chunk = self._carry + chunk
             self._carry = b""
         if not self._first_audio_seen:
-            chunk, skipped = _trim_lead_silence(chunk, self._lead_skipped)
+            chunk, skipped = _trim_lead_silence(chunk, self._lead_skipped, self._max_lead_trim)
             self._lead_skipped += skipped
             if not chunk.lstrip(b"\x00"):
                 # still nothing but pre-roll: hold what was left of the frame so
@@ -1422,15 +1625,19 @@ async def _open_fifo_reader(
     return reader, transport
 
 
-def _trim_lead_silence(chunk: bytes, already_skipped: int) -> tuple[bytes, int]:
+def _trim_lead_silence(
+    chunk: bytes,
+    already_skipped: int,
+    max_lead_trim: int = int(_MAX_LEAD_TRIM_S * _BYTES_PER_SECOND),
+) -> tuple[bytes, int]:
     """
-    Drop leading infrastructure silence from the head of the session (bounded).
+    Drop leading digital silence from the head of an item (bounded).
 
     :param chunk: The chunk read from the FIFO.
     :param already_skipped: Silence bytes dropped from earlier chunks.
+    :param max_lead_trim: The most silence, in bytes, that may be dropped.
     :return: The (possibly emptied/shortened) chunk and how many bytes were dropped.
     """
-    max_lead_trim = int(_MAX_LEAD_TRIM_S * _BYTES_PER_SECOND)
     stripped = chunk.lstrip(b"\x00")
     if not stripped:
         if already_skipped + len(chunk) <= max_lead_trim:
@@ -1447,3 +1654,16 @@ def _trim_lead_silence(chunk: bytes, already_skipped: int) -> tuple[bytes, int]:
     remaining = max(0, max_lead_trim - already_skipped)
     offset = min(len(chunk) - len(stripped), remaining) // _FRAME_BYTES * _FRAME_BYTES
     return chunk[offset:], offset
+
+
+def _unread_fifo_bytes(transport: asyncio.ReadTransport | None) -> int:
+    """Return how many bytes wait unread in the capture FIFO (0 when it cannot be told)."""
+    pipe = transport.get_extra_info("pipe") if transport is not None else None
+    if pipe is None:
+        return 0
+    unread = array.array("i", [0])
+    try:
+        fcntl.ioctl(pipe.fileno(), termios.FIONREAD, unread, True)
+    except OSError, ValueError:
+        return 0
+    return int(unread[0])

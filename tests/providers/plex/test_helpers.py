@@ -3,14 +3,17 @@
 from typing import Any
 from unittest.mock import Mock, patch
 
+import plexapi
 import pytest
 import requests
 from plexapi.exceptions import BadRequest
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.providers.plex.helpers import (
     PlexServerAccessError,
     get_explicit,
     get_musicbrainz_id,
+    is_library_scan_finished,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
 )

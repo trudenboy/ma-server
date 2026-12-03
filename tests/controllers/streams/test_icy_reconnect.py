@@ -20,6 +20,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import RADIO_STREAM_READ_TIMEOUT, STREAM_STALL_TIMEOUT
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 
 _META_INT = 4
 

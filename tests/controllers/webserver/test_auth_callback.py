@@ -5,12 +5,14 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
 
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_providers import AuthResult
+from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.redirect_validation import build_code_redirect_url
 from music_assistant.mass import MusicAssistant

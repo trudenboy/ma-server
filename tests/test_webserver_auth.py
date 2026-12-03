@@ -5,8 +5,10 @@ import hashlib
 import logging
 import pathlib
 import threading
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from sqlite3 import IntegrityError
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
@@ -15,8 +17,15 @@ import pytest
 from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.errors import InsufficientPermissions, InvalidDataError
 
-from music_assistant.constants import CONF_PLAYERS, CONF_PROVIDERS, HOMEASSISTANT_SYSTEM_USER
+from music_assistant.constants import (
+    CONF_PROVIDERS,
+    DB_TABLE_BOOKMARKS,
+    DB_TABLE_MEDIA_PROGRESS,
+    DB_TABLE_PLAY_HISTORY,
+    HOMEASSISTANT_SYSTEM_USER,
+)
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.auth import (
     JOIN_CODE_COOLDOWN_SECONDS,
     JOIN_CODE_FAILURE_CEILING,
@@ -39,6 +48,8 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
     PRUNE_THRESHOLD,
+    AuthFailure,
+    AuthResult,
     BuiltinLoginProvider,
     LoginRateLimiter,
 )
@@ -48,8 +59,19 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
     LoginRateLimiter,
 )
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
+from tests.common import set_music_source_access
+
+# a client's PKCE pair, and the arguments of a valid sign-in for the remote app
+CLIENT_VERIFIER = "client-verifier-" + "v" * 40
+CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
+APP_SIGN_IN_ARGS = {
+    "code_challenge": CLIENT_CHALLENGE,
+    "code_challenge_method": "S256",
+    "redirect_target": "app",
+}
 
 
 @pytest.fixture
@@ -104,6 +126,14 @@ async def auth_manager(mass_minimal: MusicAssistant) -> AuthenticationManager:
 
     :param mass_minimal: Minimal MusicAssistant instance.
     """
+    # deleting a user releases its playlists and drops its favorites through the music
+    # controller, which the minimal server does not run
+    mass_minimal.music = MagicMock()
+    music_database = MagicMock()
+    music_database.delete = AsyncMock()
+    mass_minimal.music.database = music_database
+    mass_minimal.music.playlists.release_user_playlists = AsyncMock()
+    mass_minimal.music.favorites = AsyncMock()
     return mass_minimal.webserver.auth
 
 
@@ -232,6 +262,113 @@ async def test_authenticate_with_password(auth_manager: AuthenticationManager) -
     assert result.success is False
     assert result.user is None
     assert result.error is not None
+
+
+async def test_authenticate_with_unknown_username_still_hashes_the_password(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that a login with an unknown username costs a password hash like a known one.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    builtin_provider = auth_manager.login_providers.get("builtin")
+    assert isinstance(builtin_provider, BuiltinLoginProvider)
+    hash_password = AsyncMock(wraps=builtin_provider._hash_password)
+    monkeypatch.setattr(builtin_provider, "_hash_password", hash_password)
+
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": "nosuchuser", "password": "some_password"}
+    )
+
+    assert result == AuthResult(
+        success=False,
+        error="Invalid username or password",
+        translation_key="login_failed",
+    )
+    hash_password.assert_awaited_once()
+
+
+async def test_password_hashing_runs_at_most_two_at_a_time(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that a third password hash waits until one of two running hashes is done.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    builtin_provider = auth_manager.login_providers.get("builtin")
+    assert isinstance(builtin_provider, BuiltinLoginProvider)
+    release = threading.Event()
+    started = threading.Semaphore(0)
+    running = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def blocking_hash(*_args: Any) -> bytes:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        started.release()
+        release.wait(5)
+        with lock:
+            running -= 1
+        return b"hash"
+
+    monkeypatch.setattr(hashlib, "pbkdf2_hmac", blocking_hash)
+    tasks = [
+        asyncio.create_task(builtin_provider._hash_password("password", f"user{idx}"))
+        for idx in range(3)
+    ]
+    for _ in range(2):
+        assert await asyncio.to_thread(started.acquire, True, 5)
+    # the third hash must not start while the first two still run, also when the caller of
+    # a running hash is cancelled
+    assert not await asyncio.to_thread(started.acquire, True, 0.2)
+    tasks[0].cancel()
+    assert not await asyncio.to_thread(started.acquire, True, 0.2)
+    assert peak == 2
+
+    release.set()
+    await asyncio.gather(*tasks[1:])
+    assert peak == 2
+
+
+async def test_authenticate_with_password_refuses_a_disabled_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a disabled user is told so only after giving the right password.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    builtin_provider = auth_manager.login_providers.get("builtin")
+    assert isinstance(builtin_provider, BuiltinLoginProvider)
+    admin = await auth_manager.create_user(username="disabledloginadmin", role=UserRole.ADMIN)
+    user = await builtin_provider.create_user_with_password(
+        username="disabledlogin", password="secure_password_123"
+    )
+    set_current_user(admin)
+    await auth_manager.disable_user(user.user_id)
+
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": "disabledlogin", "password": "secure_password_123"}
+    )
+    assert result == AuthResult(
+        success=False, error="User account is disabled", translation_key="user_account_disabled"
+    )
+
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": "disabledlogin", "password": "wrong_password"}
+    )
+    assert result == AuthResult(
+        success=False,
+        error="Invalid username or password",
+        translation_key="login_failed",
+    )
 
 
 async def test_create_token(auth_manager: AuthenticationManager) -> None:
@@ -404,15 +541,18 @@ async def test_list_users(auth_manager: AuthenticationManager) -> None:
     # Create some test users
     await auth_manager.create_user(username="user1", role=UserRole.USER)
     await auth_manager.create_user(username="user2", role=UserRole.USER)
+    system_user = await auth_manager.get_homeassistant_system_user()
 
     # List all users
     users = await auth_manager.list_users()
 
-    # Should not include system users
     usernames = [u.username for u in users]
     assert "listadmin" in usernames
     assert "user1" in usernames
     assert "user2" in usernames
+    # the Home Assistant system user is listed with its service role
+    listed_system_user = next(u for u in users if u.user_id == system_user.user_id)
+    assert listed_system_user.role == UserRole.SERVICE
 
 
 async def test_disable_enable_user(auth_manager: AuthenticationManager) -> None:
@@ -441,6 +581,38 @@ async def test_disable_enable_user(auth_manager: AuthenticationManager) -> None:
     # Verify user is enabled
     enabled_user = await auth_manager.get_user(user.user_id)
     assert enabled_user is not None
+
+
+async def test_user_lookups_include_a_disabled_user_only_on_request(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the user lookups only return a disabled user when asked to include it.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    admin = await auth_manager.create_user(username="lookupadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="lookupuser", role=UserRole.USER)
+    await auth_manager.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, "ha_lookup")
+    set_current_user(admin)
+    await auth_manager.disable_user(user.user_id)
+
+    assert await auth_manager.get_user(user.user_id) is None
+    assert await auth_manager.get_user_by_username("lookupuser") is None
+    assert (
+        await auth_manager.get_user_by_provider_link(AuthProviderType.HOME_ASSISTANT, "ha_lookup")
+        is None
+    )
+    for found in (
+        await auth_manager.get_user(user.user_id, include_disabled=True),
+        await auth_manager.get_user_by_username("LookupUser", include_disabled=True),
+        await auth_manager.get_user_by_provider_link(
+            AuthProviderType.HOME_ASSISTANT, "ha_lookup", include_disabled=True
+        ),
+    ):
+        assert found is not None
+        assert found.user_id == user.user_id
+        assert not found.enabled
 
 
 async def test_cannot_disable_own_account(auth_manager: AuthenticationManager) -> None:
@@ -501,6 +673,33 @@ async def test_link_user_to_provider(auth_manager: AuthenticationManager) -> Non
 
     assert retrieved_user is not None
     assert retrieved_user.user_id == user.user_id
+
+
+async def test_get_my_providers_hides_the_builtin_password_hash(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the provider links listing leaves out the builtin password hash.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    builtin_provider = auth_manager.login_providers.get("builtin")
+    assert isinstance(builtin_provider, BuiltinLoginProvider)
+    user = await builtin_provider.create_user_with_password(
+        username="providersuser", password="testpassword123", role=UserRole.USER
+    )
+    await auth_manager.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, "ha_user_456")
+    set_current_user(user)
+
+    providers = {p["provider_type"]: p for p in await auth_manager.get_my_providers()}
+
+    assert providers[AuthProviderType.BUILTIN]["provider_user_id"] == ""
+    assert providers[AuthProviderType.HOME_ASSISTANT]["provider_user_id"] == "ha_user_456"
+    # the stored link keeps the hash, so the password still works
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": "providersuser", "password": "testpassword123"}
+    )
+    assert result.success is True
 
 
 async def test_homeassistant_system_user(auth_manager: AuthenticationManager) -> None:
@@ -649,6 +848,40 @@ async def test_update_user_role(auth_manager: AuthenticationManager) -> None:
     assert updated_user.role == UserRole.ADMIN
 
 
+async def test_a_source_owner_can_not_be_made_a_guest(auth_manager: AuthenticationManager) -> None:
+    """
+    Test that a user owning music sources can not be made a guest.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    admin = await auth_manager.create_user(username="guestadmin", role=UserRole.ADMIN)
+    owner = await auth_manager.create_user(username="sourceowner", role=UserRole.USER)
+    member = await auth_manager.create_user(username="sharedmember", role=UserRole.USER)
+    set_music_source_access(
+        auth_manager.mass,
+        {
+            "spotify--owned": ProviderAccess(
+                owner=owner.user_id,
+                sharing=ProviderSharing.SELECTED,
+                shared_users=[member.user_id],
+            ),
+        },
+    )
+
+    with pytest.raises(InvalidDataError, match="can not own a music source") as excinfo:
+        await auth_manager.update_user_role(owner.user_id, UserRole.GUEST, admin)
+    assert excinfo.value.translation_key == "role_can_not_own_music_sources"
+
+    # a place on a share list is no obstacle, a guest may be given one
+    assert await auth_manager.update_user_role(member.user_id, UserRole.GUEST, admin) is True
+
+    set_current_user(admin)
+    for user, role in ((owner, UserRole.USER), (member, UserRole.GUEST)):
+        updated_user = await auth_manager.get_user(user.user_id)
+        assert updated_user is not None
+        assert updated_user.role == role
+
+
 async def test_delete_user(auth_manager: AuthenticationManager) -> None:
     """
     Test deleting a user account.
@@ -669,6 +902,208 @@ async def test_delete_user(auth_manager: AuthenticationManager) -> None:
     assert deleted_user is None
 
 
+async def test_delete_user_removes_dependent_rows(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that deleting a user takes its tokens, join codes and provider links with it.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    admin = await auth_manager.create_user(username="cascadeadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="cascadeuser", role=UserRole.GUEST)
+    await auth_manager.create_token(user, "Device", is_long_lived=False)
+    await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, "provider-uid")
+    await auth_manager.generate_join_code(user)
+    progress_delete = AsyncMock()
+    monkeypatch.setattr(auth_manager.mass.music.database, "delete", progress_delete)
+    tables = ("auth_tokens", "join_codes", "user_auth_providers")
+    for table in tables:
+        assert await auth_manager.database.get_rows(table, {"user_id": user.user_id}) != []
+
+    set_current_user(admin)
+    await auth_manager.delete_user(user.user_id)
+
+    for table in tables:
+        assert await auth_manager.database.get_rows(table, {"user_id": user.user_id}) == []
+    assert progress_delete.await_args_list == [
+        call(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id}),
+        call(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id}),
+        call(DB_TABLE_BOOKMARKS, {"user_id": user.user_id}),
+    ]
+
+
+async def test_delete_user_releases_its_playlists(auth_manager: AuthenticationManager) -> None:
+    """
+    Test that the playlists of a deleted user are released.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    admin = await auth_manager.create_user(username="playlistadmin", role=UserRole.ADMIN)
+    leaver = await auth_manager.create_user(username="playlistleaver", role=UserRole.USER)
+
+    set_current_user(admin)
+    await auth_manager.delete_user(leaver.user_id)
+
+    release = auth_manager.mass.music.playlists.release_user_playlists
+    assert isinstance(release, AsyncMock)
+    release.assert_awaited_once_with(leaver.user_id)
+
+
+async def test_delete_user_releases_its_music_sources(auth_manager: AuthenticationManager) -> None:
+    """
+    Test that the music sources of a deleted user outlive it.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    admin = await auth_manager.create_user(username="sourceadmin", role=UserRole.ADMIN)
+    leaver = await auth_manager.create_user(username="leaver", role=UserRole.USER)
+    set_music_source_access(
+        auth_manager.mass,
+        {
+            "spotify--owned": ProviderAccess(owner=leaver.user_id, sharing=ProviderSharing.MEMBERS),
+            "qobuz--private": ProviderAccess(owner=leaver.user_id, sharing=ProviderSharing.PRIVATE),
+            "tidal--shared": ProviderAccess(
+                owner=admin.user_id,
+                sharing=ProviderSharing.SELECTED,
+                shared_users=[leaver.user_id, admin.user_id],
+            ),
+            "jellyfin--household": None,
+        },
+    )
+
+    set_current_user(admin)
+    await auth_manager.delete_user(leaver.user_id)
+
+    # the sources it owned keep their sharing but lose their owner
+    assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/spotify--owned/access") == {
+        "owner": None,
+        "sharing": "members",
+        "shared_users": [],
+        "shared_playback": "without_own",
+    }
+    # which leaves a private source visible to nobody until an admin sets its access
+    assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/qobuz--private/access") == {
+        "owner": None,
+        "sharing": "private",
+        "shared_users": [],
+        "shared_playback": "without_own",
+    }
+    assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/tidal--shared/access") == {
+        "owner": admin.user_id,
+        "sharing": "selected",
+        "shared_users": [admin.user_id],
+        "shared_playback": "without_own",
+    }
+    assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/jellyfin--household/access") is None
+
+
+async def test_user_reads_report_the_derived_music_sources(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the provider filter an API client reads holds the user's music sources.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    owner = await auth_manager.create_user(username="owner", role=UserRole.USER)
+    member = await auth_manager.create_user(username="member", role=UserRole.USER)
+    set_music_source_access(
+        auth_manager.mass,
+        {
+            "spotify--household": None,
+            "tidal--private": ProviderAccess(owner=owner.user_id, sharing=ProviderSharing.PRIVATE),
+        },
+    )
+
+    set_current_user(member)
+    assert (await auth_manager.get_current_user_info()).provider_filter == ["spotify--household"]
+    # a user that may see every source is reported as unrestricted
+    set_current_user(owner)
+    assert (await auth_manager.get_current_user_info()).provider_filter == []
+
+    listed = {user.username: user.provider_filter for user in await auth_manager.list_users()}
+    assert listed == {"owner": [], "member": ["spotify--household"]}
+    user_info = await auth_manager.get_user_info(member.user_id)
+    assert user_info is not None
+    assert user_info.provider_filter == ["spotify--household"]
+    # the internal lookup is not an api read path, so it stamps nothing
+    internal_user = await auth_manager.get_user(member.user_id)
+    assert internal_user is not None
+    assert internal_user.provider_filter == []
+
+
+async def test_prune_orphaned_user_rows(auth_manager: AuthenticationManager) -> None:
+    """
+    Test that rows left behind by an earlier user deletion are cleaned up.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="survivinguser", role=UserRole.USER)
+    await auth_manager.create_token(user, "Keep Me", is_long_lived=False)
+    # a live row in every table, so a sweep that is too broad cannot go unnoticed
+    await auth_manager.database.insert(
+        "user_auth_providers",
+        {
+            "link_id": "live-link",
+            "user_id": user.user_id,
+            "provider_type": AuthProviderType.BUILTIN.value,
+            "provider_user_id": "live-provider-uid",
+            "created_at": utc().isoformat(),
+        },
+    )
+    await auth_manager.database.insert(
+        "join_codes",
+        {
+            "code_id": "live-code",
+            "code": "LIVECODE1234",
+            "user_id": user.user_id,
+            "created_at": utc().isoformat(),
+            "expires_at": (utc() + timedelta(hours=1)).isoformat(),
+        },
+    )
+    # rows a pre-fix delete_user would have left behind
+    await auth_manager.database.insert(
+        "auth_tokens",
+        {
+            "token_id": "orphan-token",
+            "user_id": "deleted-user-id",
+            "token_hash": "orphan-hash",
+            "name": "Orphan",
+            "created_at": utc().isoformat(),
+            "expires_at": (utc() + timedelta(days=1)).isoformat(),
+            "is_long_lived": 1,
+        },
+    )
+    await auth_manager.database.insert(
+        "user_auth_providers",
+        {
+            "link_id": "orphan-link",
+            "user_id": "deleted-user-id",
+            "provider_type": AuthProviderType.HOME_ASSISTANT.value,
+            "provider_user_id": "ha-user-id",
+            "created_at": utc().isoformat(),
+        },
+    )
+    await auth_manager.database.insert(
+        "join_codes",
+        {
+            "code_id": "orphan-code",
+            "code": "ORPHANCODE12",
+            "user_id": "deleted-user-id",
+            "created_at": utc().isoformat(),
+            "expires_at": (utc() + timedelta(hours=1)).isoformat(),
+        },
+    )
+
+    await auth_manager._prune_orphaned_user_rows()
+
+    for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+        assert await auth_manager.database.get_rows(table, {"user_id": "deleted-user-id"}) == []
+        # the live user's rows are untouched
+        assert await auth_manager.database.get_rows(table, {"user_id": user.user_id}) != []
+
+
 async def test_cannot_delete_own_account(auth_manager: AuthenticationManager) -> None:
     """
     Test that users cannot delete their own account.
@@ -681,6 +1116,173 @@ async def test_cannot_delete_own_account(auth_manager: AuthenticationManager) ->
     # Try to delete own account
     with pytest.raises(InvalidDataError, match="Cannot delete your own account"):
         await auth_manager.delete_user(admin.user_id)
+
+
+async def test_the_system_user_can_not_be_deleted_or_disabled(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that the Home Assistant system user can not be deleted or disabled."""
+    admin = await auth_manager.create_user(username="systemadmin", role=UserRole.ADMIN)
+    system_user = await auth_manager.get_homeassistant_system_user()
+    set_current_user(admin)
+
+    for command in (auth_manager.delete_user, auth_manager.disable_user):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await command(system_user.user_id)
+        assert excinfo.value.translation_key == "system_user_protected"
+
+    assert await auth_manager.get_user(system_user.user_id) is not None
+
+
+async def test_the_system_user_keeps_its_username_role_and_password(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that the username, role and password of the Home Assistant system user stay."""
+    admin = await auth_manager.create_user(username="systemeditor", role=UserRole.ADMIN)
+    system_user = await auth_manager.get_homeassistant_system_user()
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(user_id=system_user.user_id, username="renamed")
+    assert excinfo.value.translation_key == "system_user_protected"
+    # an empty username would otherwise be stored along with the other field
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            user_id=system_user.user_id, username="", display_name="Renamed"
+        )
+    assert excinfo.value.translation_key == "system_user_protected"
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(user_id=system_user.user_id, role="user")
+    assert excinfo.value.translation_key == "system_user_protected"
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(user_id=system_user.user_id, password="password123")
+    assert excinfo.value.translation_key == "system_user_protected"
+    # nor can the account rename itself
+    set_current_user(system_user)
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(username="renamed")
+    assert excinfo.value.translation_key == "system_user_protected"
+
+    # the rest of its profile stays editable
+    set_current_user(admin)
+    updated_user = await auth_manager.update_user_profile(
+        user_id=system_user.user_id, display_name="Home Assistant"
+    )
+    assert updated_user.display_name == "Home Assistant"
+    assert updated_user.username == HOMEASSISTANT_SYSTEM_USER
+    assert updated_user.role == UserRole.SERVICE
+    assert not await auth_manager.database.get_rows(
+        "user_auth_providers", {"user_id": system_user.user_id}
+    )
+
+
+async def test_update_user_profile_refuses_a_too_short_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that a too short username is refused without applying the rest of the update."""
+    admin = await auth_manager.create_user(username="shortadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="shortuser", display_name="Short User")
+    set_current_user(admin)
+
+    for username in ("", "   ", "a"):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.update_user_profile(
+                user_id=user.user_id, username=username, display_name="Renamed", role="admin"
+            )
+        assert excinfo.value.translation_key == "username_too_short"
+
+    unchanged_user = await auth_manager.get_user(user.user_id)
+    assert unchanged_user is not None
+    assert unchanged_user.username == "shortuser"
+    assert unchanged_user.display_name == "Short User"
+    assert unchanged_user.role == UserRole.USER
+
+
+async def test_the_system_username_is_reserved(auth_manager: AuthenticationManager) -> None:
+    """Test that no user can take the system username, also before that account exists."""
+    admin = await auth_manager.create_user(username="reservedadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="renamer")
+    assert await auth_manager.get_user_by_username(HOMEASSISTANT_SYSTEM_USER) is None
+
+    set_current_user(admin)
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.create_user_with_api(
+            username=HOMEASSISTANT_SYSTEM_USER, password="password123"
+        )
+    assert excinfo.value.translation_key == "username_taken"
+
+    set_current_user(user)
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(username=HOMEASSISTANT_SYSTEM_USER)
+    assert excinfo.value.translation_key == "username_taken"
+    unchanged_user = await auth_manager.get_user(user.user_id)
+    assert unchanged_user is not None
+    assert unchanged_user.username == "renamer"
+
+
+async def test_update_user_profile_keeps_an_existing_short_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that an account with a too short username can still save its profile."""
+    user = await auth_manager.create_user(username="x")
+    set_current_user(user)
+
+    for username, display_name in (("x", "Ex"), ("X", "Ex Again")):
+        updated_user = await auth_manager.update_user_profile(
+            username=username, display_name=display_name
+        )
+        assert updated_user.username == "x"
+        assert updated_user.display_name == display_name
+
+
+async def test_update_user_profile_renames_a_user(auth_manager: AuthenticationManager) -> None:
+    """Test that a user can take a free username, which is stored normalized."""
+    user = await auth_manager.create_user(username="oldname")
+    set_current_user(user)
+
+    updated_user = await auth_manager.update_user_profile(username=" NewName ")
+
+    assert updated_user.username == "newname"
+    assert await auth_manager.get_user_by_username("oldname") is None
+
+
+async def test_update_user_profile_clears_the_display_name_and_avatar(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that a user can clear its display name and avatar url with an empty value."""
+    user = await auth_manager.create_user(
+        username="clearer", display_name="Clearer", avatar_url="https://example.com/a.jpg"
+    )
+    set_current_user(user)
+
+    updated_user = await auth_manager.update_user_profile(display_name="")
+    assert updated_user.display_name is None
+    assert updated_user.avatar_url == "https://example.com/a.jpg"
+
+    updated_user = await auth_manager.update_user_profile(avatar_url="")
+    assert updated_user.display_name is None
+    assert updated_user.avatar_url is None
+
+    stored_user = await auth_manager.get_user(user.user_id)
+    assert stored_user is not None
+    assert stored_user.display_name is None
+    assert stored_user.avatar_url is None
+
+
+async def test_update_user_profile_without_changes_keeps_the_profile(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that an update without any fields leaves the profile as it is."""
+    user = await auth_manager.create_user(
+        username="keeper", display_name="Keeper", avatar_url="https://example.com/k.jpg"
+    )
+    set_current_user(user)
+
+    updated_user = await auth_manager.update_user_profile()
+
+    assert updated_user.username == "keeper"
+    assert updated_user.display_name == "Keeper"
+    assert updated_user.avatar_url == "https://example.com/k.jpg"
 
 
 async def test_get_user_tokens(auth_manager: AuthenticationManager) -> None:
@@ -1086,11 +1688,12 @@ async def test_create_user_api_validation(auth_manager: AuthenticationManager) -
     set_current_user(admin)
 
     # Test username too short
-    with pytest.raises(InvalidDataError, match="Username must be at least 2 characters"):
+    with pytest.raises(InvalidDataError, match="Username must be at least 2 characters") as excinfo:
         await auth_manager.create_user_with_api(
             username="a",
             password="password123",
         )
+    assert excinfo.value.translation_key == "username_too_short"
 
     # Test 2-character username is accepted (minimum allowed)
     user_2char = await auth_manager.create_user_with_api(
@@ -1105,6 +1708,46 @@ async def test_create_user_api_validation(auth_manager: AuthenticationManager) -
             username="validuser",
             password="short",
         )
+
+
+async def test_create_user_api_refuses_taken_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that creating a user refuses a username another account has, also a disabled one."""
+    admin = await auth_manager.create_user(username="takenadmin", role=UserRole.ADMIN)
+    set_current_user(admin)
+    await auth_manager.create_user_with_api(username="taken", password="password123")
+    disabled = await auth_manager.create_user_with_api(username="gone", password="password123")
+    await auth_manager.disable_user(disabled.user_id)
+
+    for username in (" Taken ", "gone"):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.create_user_with_api(username=username, password="password123")
+        assert excinfo.value.translation_key == "username_taken"
+
+
+async def test_update_user_profile_refuses_taken_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Test that renaming a user refuses a username another account has."""
+    admin = await auth_manager.create_user(username="renameadmin", role=UserRole.ADMIN)
+    set_current_user(admin)
+    await auth_manager.create_user_with_api(username="taken", password="password123")
+    user = await auth_manager.create_user_with_api(username="renamer", password="password123")
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            user_id=user.user_id, username="Taken", role=UserRole.ADMIN
+        )
+    assert excinfo.value.translation_key == "username_taken"
+    # the refused update leaves the other fields untouched
+    unchanged = await auth_manager.get_user(user.user_id)
+    assert unchanged is not None
+    assert unchanged.role == UserRole.USER
+
+    # the user's own name in another case is not taken
+    renamed = await auth_manager.update_user_profile(user_id=user.user_id, username="Renamer")
+    assert renamed.username == "renamer"
 
 
 async def test_logout(auth_manager: AuthenticationManager) -> None:
@@ -1832,7 +2475,7 @@ async def test_authenticate_with_join_code_api(auth_manager: AuthenticationManag
     )
 
     # Call the API endpoint
-    result = await auth_manager.exchange_join_code(code)
+    result = _as_sent(await auth_manager.exchange_join_code(code))
 
     assert result["success"] is True
     assert "access_token" in result
@@ -1849,7 +2492,7 @@ async def test_authenticate_with_join_code_api_invalid(
 
     :param auth_manager: AuthenticationManager instance.
     """
-    result = await auth_manager.exchange_join_code("BADCODE")
+    result = _as_sent(await auth_manager.exchange_join_code("BADCODE"))
 
     assert result["success"] is False
     assert "error" in result
@@ -2031,11 +2674,11 @@ async def test_exchange_join_code_rate_limited_at_ceiling(
     _lower_join_code_ceiling(auth_manager)
 
     for _ in range(3):
-        result = await auth_manager.exchange_join_code("WRONGCODE123")
+        result = _as_sent(await auth_manager.exchange_join_code("WRONGCODE123"))
         assert result["success"] is False
 
     # The next attempt must be rejected for rate limiting, not just "invalid".
-    result = await auth_manager.exchange_join_code("WRONGCODE123")
+    result = _as_sent(await auth_manager.exchange_join_code("WRONGCODE123"))
     assert result["success"] is False
     assert "too many" in result["error"].lower()
 
@@ -2088,14 +2731,14 @@ async def test_exchange_join_code_success_does_not_reset_rate_limit(
 
     # A couple of failures, still below the throttle threshold.
     for _ in range(2):
-        assert (await auth_manager.exchange_join_code("NOPE12345678"))["success"] is False
+        assert (_as_sent(await auth_manager.exchange_join_code("NOPE12345678")))["success"] is False
 
     # A valid exchange still succeeds but must not wipe the counter.
-    assert (await auth_manager.exchange_join_code(code))["success"] is True
+    assert (_as_sent(await auth_manager.exchange_join_code(code)))["success"] is True
 
     # The third failure trips the threshold, throttling further attempts.
-    assert (await auth_manager.exchange_join_code("NOPE12345678"))["success"] is False
-    result = await auth_manager.exchange_join_code(code)
+    assert (_as_sent(await auth_manager.exchange_join_code("NOPE12345678")))["success"] is False
+    result = _as_sent(await auth_manager.exchange_join_code(code))
     assert result["success"] is False
     assert "too many" in result["error"].lower()
 

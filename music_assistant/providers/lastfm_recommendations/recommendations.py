@@ -37,6 +37,7 @@ from music_assistant.providers.lastfm_recommendations.constants import (
     RESOLUTION_BUFFER_LARGE,
     RESOLUTION_BUFFER_SMALL,
     SIMILAR_ITEMS_BUFFER,
+    SIMILAR_ITEMS_MISS_LIMIT,
     SIMILAR_ITEMS_PER_SEED,
     SIMILAR_TRACKS_BUFFER,
     TAGS_PER_ARTIST,
@@ -127,6 +128,60 @@ class LastFMRecommendationManager:
         ):
             yield folder
 
+    async def get_or_resolve_artist(self, lastfm_artist: dict[str, Any]) -> Artist | None:
+        """
+        Return an Artist from cache (in-memory or persistent) or resolve and cache it.
+
+        :param lastfm_artist: Raw Last.fm artist dict.
+        """
+        return await self._get_or_resolve(
+            _resolution_cache_key(lastfm_artist, MediaType.ARTIST),
+            Artist,
+            lambda: parse_artist(lastfm_artist, self.mass, self.provider.instance_id),
+        )
+
+    async def get_or_resolve_track(self, lastfm_track: dict[str, Any]) -> Track | None:
+        """
+        Return a Track from cache (in-memory or persistent) or resolve and cache it.
+
+        :param lastfm_track: Raw Last.fm track dict.
+        """
+        return await self._get_or_resolve(
+            _resolution_cache_key(lastfm_track, MediaType.TRACK),
+            Track,
+            lambda: parse_track(lastfm_track, self.mass, self.provider.instance_id),
+        )
+
+    async def resolve_similar_artists(
+        self, lastfm_artists: list[dict[str, Any]], limit: int
+    ) -> list[Artist]:
+        """
+        Resolve a Last.fm similar artists list to at most `limit` artists, in Last.fm's order.
+
+        Artists in the library or resolved before are taken first, at no cost to any music
+        provider; the music providers are only asked while fewer than `limit` are found.
+
+        :param lastfm_artists: Raw Last.fm artist dicts, the most similar first.
+        :param limit: Maximum number of artists to return.
+        """
+        return await self._resolve_similar(
+            lastfm_artists, limit, Artist, self.get_or_resolve_artist
+        )
+
+    async def resolve_similar_tracks(
+        self, lastfm_tracks: list[dict[str, Any]], limit: int
+    ) -> list[Track]:
+        """
+        Resolve a Last.fm similar tracks list to at most `limit` tracks, in Last.fm's order.
+
+        Tracks in the library or resolved before are taken first, at no cost to any music
+        provider; the music providers are only asked while fewer than `limit` are found.
+
+        :param lastfm_tracks: Raw Last.fm track dicts, the most similar first.
+        :param limit: Maximum number of tracks to return.
+        """
+        return await self._resolve_similar(lastfm_tracks, limit, Track, self.get_or_resolve_track)
+
     async def _yield_and_count(
         self, source: AsyncIterator[RecommendationFolder], category_label: str
     ) -> AsyncIterator[RecommendationFolder]:
@@ -145,46 +200,59 @@ class LastFMRecommendationManager:
         :param item_data: Raw Last.fm item data (artist, album, or track dict).
         :param media_type: Type of media item to check.
         """
+        return await self._find_library_item(item_data, media_type) is not None
+
+    async def _find_library_item(
+        self, item_data: dict[str, Any], media_type: MediaType, strict: bool = False
+    ) -> Artist | Album | Track | None:
+        """
+        Return the MA library's copy of a Last.fm item, None when the library has none.
+
+        :param item_data: Raw Last.fm item data (artist, album, or track dict).
+        :param media_type: Type of media item to look up.
+        :param strict: Only accept a library item whose name matches exactly.
+        """
         name = item_data.get("name", "")
         # MBID lookup is the most reliable; fall back to name search for items without MBID.
         mbid = item_data.get("mbid")
         if mbid:
             if media_type == MediaType.ARTIST:
-                if await self.mass.music.artists.get_library_item_by_external_id(
+                if library_artist := await self.mass.music.artists.get_library_item_by_external_id(
                     mbid, ExternalID.MB_ARTIST
                 ):
-                    self.logger.debug("Filtered artist '%s' (MBID match: %s)", name, mbid)
-                    return True
+                    self.logger.debug("Found artist '%s' in library (MBID match: %s)", name, mbid)
+                    return library_artist
             elif media_type == MediaType.ALBUM:
-                if await self.mass.music.albums.get_library_item_by_external_id(
+                if library_album := await self.mass.music.albums.get_library_item_by_external_id(
                     mbid, ExternalID.MB_ALBUM
                 ):
-                    self.logger.debug("Filtered album '%s' (MBID match: %s)", name, mbid)
-                    return True
+                    self.logger.debug("Found album '%s' in library (MBID match: %s)", name, mbid)
+                    return library_album
             elif media_type == MediaType.TRACK:
-                if await self.mass.music.tracks.get_library_item_by_external_id(
+                if library_track := await self.mass.music.tracks.get_library_item_by_external_id(
                     mbid, ExternalID.MB_RECORDING
                 ):
-                    self.logger.debug("Filtered track '%s' (MBID match: %s)", name, mbid)
-                    return True
+                    self.logger.debug("Found track '%s' in library (MBID match: %s)", name, mbid)
+                    return library_track
 
         # Library search is fuzzy and always returns a best-effort row, so verify the hit's
-        # name actually matches before treating the item as owned. Lenient (strict=False) so
-        # tagging variants still count, erring towards filtering over showing owned items.
+        # name actually matches before treating the item as owned. Lenient by default so
+        # tagging variants still count, erring towards filtering over showing owned items;
+        # strict when the hit is listed in place of the Last.fm item.
         if media_type == MediaType.ARTIST:
             if name:
                 artist_results = await self.mass.music.artists.library_items(
                     search=name, limit=LIBRARY_MATCH_SCAN_LIMIT, summary=False
                 )
                 artist_match = next(
-                    (a for a in artist_results if compare_strings(name, a.name, strict=False)),
+                    (a for a in artist_results if compare_strings(name, a.name, strict=strict)),
                     None,
                 )
                 if artist_match:
                     self.logger.debug(
-                        "Filtered artist '%s' (name match: '%s')", name, artist_match.name
+                        "Found artist '%s' in library (name match: '%s')", name, artist_match.name
                     )
-                    return True
+                    return artist_match
 
         elif media_type == MediaType.ALBUM:
             if name:
@@ -192,14 +260,14 @@ class LastFMRecommendationManager:
                     search=name, limit=LIBRARY_MATCH_SCAN_LIMIT, summary=False
                 )
                 album_match = next(
-                    (a for a in album_results if compare_strings(name, a.name, strict=False)),
+                    (a for a in album_results if compare_strings(name, a.name, strict=strict)),
                     None,
                 )
                 if album_match:
                     self.logger.debug(
-                        "Filtered album '%s' (name match: '%s')", name, album_match.name
+                        "Found album '%s' in library (name match: '%s')", name, album_match.name
                     )
-                    return True
+                    return album_match
 
         elif media_type == MediaType.TRACK:
             artist_info = item_data.get("artist", {})
@@ -222,9 +290,9 @@ class LastFMRecommendationManager:
                     (
                         track
                         for track in track_results
-                        if compare_strings(clean_name, track.name, strict=False)
+                        if compare_strings(clean_name, track.name, strict=strict)
                         and any(
-                            compare_strings(artist_name, track_artist.name, strict=False)
+                            compare_strings(artist_name, track_artist.name, strict=strict)
                             for track_artist in track.artists
                         )
                         and not (mbid and track.mbid and track.mbid != mbid)
@@ -233,14 +301,14 @@ class LastFMRecommendationManager:
                 )
                 if track_match:
                     self.logger.debug(
-                        "Filtered track '%s - %s' (name match: '%s')",
+                        "Found track '%s - %s' in library (name match: '%s')",
                         artist_name,
                         name,
                         track_match.name,
                     )
-                    return True
+                    return track_match
 
-        return False
+        return None
 
     @staticmethod
     def _exclude_owned(items: list[_MediaItemT]) -> list[_MediaItemT]:
@@ -274,7 +342,7 @@ class LastFMRecommendationManager:
         # Hourly seed keeps the sampled remainder stable within the hour and rotates it each hour.
         now = utc()
         seed = f"{now.date().isoformat()}_{now.hour}_{seed_suffix}"
-        rng = random.Random(seed)
+        rng = random.Random(seed)  # noqa: S311 - seeded sampling
         random_items = rng.sample(remaining, min(random_count, len(remaining)))
 
         return top_items + random_items

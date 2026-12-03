@@ -158,6 +158,11 @@ Manages individual WebSocket connections:
 - Home Assistant OAuth provider
 - Rate limiting implementation
 
+**Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
+- Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once
+- How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
+- PKCE S256 verification of client code verifiers
+
 ## Authentication System
 
 ### First-Time Setup Flow
@@ -336,6 +341,12 @@ only 64 KiB when it advertises nothing. On `http_proxy` that bounds the binary b
 therefore has to expect chunking well before the cap: pieces are 64 KiB by preference, sized
 down only when the cap cannot fit that much base64 plus the frame's JSON envelope.
 
+A client may split an oversized command on `ma-api` into the same frames, sent in order and one
+message at a time, and the gateway reassembles them before forwarding. A chunk frame out of
+sequence, one that does not decode, or a message of 4 MiB or more closes the session, since the
+local WebSocket would reject a message that large. Servers without this reassembly close the
+session on any chunk frame, so a client should only chunk what the channel could not carry whole.
+
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
@@ -487,7 +498,17 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 3. Specify authentication requirements: `authenticated=True` and/or `required_scope=Scope.<SCOPE>` (or a tuple of scopes, one of which the caller needs)
 4. Optionally set `allow_impersonation=True` to let callers execute the command on behalf of
    another user via the injected `user` argument (requires the `users.impersonate` scope
-   when targeting another user)
+   when targeting another user). The impersonated user must hold the command's
+   `required_scope` as well, so impersonation never grants more than that user's own role.
+   Inside the handler, `get_current_user()` is the impersonated user; any music provider
+   resolved for the caller must be one of that user's music sources
+   (`mass.music.get_visible_provider` / `resolve_visible_provider`, which leave the other
+   provider types unrestricted), never the plain `mass.get_provider` lookup
+5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
+   ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
+   it is in those arguments that every API transport resolves them before the handler runs.
+   `source` and `source_id` are the exception: they also take source ids that are no queue,
+   so the players controller resolves them, not the dispatcher
 
 ### Testing Authentication
 

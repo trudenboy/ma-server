@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 import time
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock
@@ -30,6 +31,86 @@ _WEDGED_CHILD = (
 _NOISY_CHILD = (
     "import sys, time; sys.stdout.write('x' * 300000); sys.stdout.flush(); time.sleep(30)"
 )
+
+# Exits on SIGINT, but only after a pause, so a reader is still blocked on stdout
+# once close() stops waiting for it (the tests shorten that wait to well below the
+# pause), and then writes more than a pipe holds: unless something keeps reading,
+# it blocks on the full pipe instead of exiting. The handler only flags the signal:
+# SIGINT can land while "ready" is still being flushed, and a write from the handler
+# would then fail as reentrant.
+_SLOW_EXIT_LINE = "bye" * 21
+_SLOW_EXIT_LINES = 5000
+_SLOW_EXIT_CHILD = f"""
+import signal, sys, time
+
+interrupted = []
+signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+deadline = time.monotonic() + 30
+while not interrupted and time.monotonic() < deadline:
+    time.sleep(0.01)
+if interrupted:
+    time.sleep(0.5)
+    sys.stdout.write("{_SLOW_EXIT_LINE}\\n" * {_SLOW_EXIT_LINES})
+    sys.stdout.flush()
+"""
+
+# Exits once its stdin closes, like ffmpeg at the end of its input, but only after a
+# pause and after writing more to stdout than the pipe and asyncio's read buffer hold
+# together: unless something reads its stdout, it blocks on the full pipe instead of
+# exiting.
+_FLUSH_ON_EOF_CHILD = (
+    "import sys, time; sys.stdin.read(); time.sleep(0.3); "
+    "sys.stdout.write('x' * 2000000); sys.stdout.flush()"
+)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_communicate_releases_streams(timeout: bool) -> None:
+    """Communication releases its streams for cleanup, including on timeout."""
+    proc = AsyncProcess(["ffprobe"], stdout=True, stderr=True)
+    proc.proc = MagicMock(returncode=None)
+    proc.proc.communicate = AsyncMock(
+        side_effect=TimeoutError if timeout else None, return_value=(b"output", b"error")
+    )
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await proc.communicate()
+    else:
+        assert await proc.communicate() == (b"output", b"error")
+    assert proc.proc is not None
+    proc.proc.stdout.read = AsyncMock(return_value=b"")
+    proc.proc.stderr.readline = AsyncMock(return_value=b"")
+    assert await asyncio.wait_for(proc.read(-1), 0.1) == b""
+    assert await asyncio.wait_for(proc.read_stderr(), 0.1) == b""
+
+
+@pytest.mark.asyncio
+async def test_communicate_returns_the_output_of_a_process_that_already_exited() -> None:
+    """
+    A process that exited before it is asked for its output still hands it over.
+
+    A short-lived process such as a tag probe can finish and be reaped while the event
+    loop is busy, before its caller gets to communicate with it.
+    """
+    proc = AsyncProcess(["sh", "-c", "echo output; echo error >&2"], stdout=True, stderr=True)
+    await proc.start()
+    await proc.wait()
+
+    assert await proc.communicate() == (b"output\n", b"error\n")
+    await proc.close()
+
+
+@pytest.mark.asyncio
+async def test_communicate_refuses_a_closed_process() -> None:
+    """A process that was closed has no output left to hand over."""
+    proc = AsyncProcess(["sh", "-c", "sleep 30"], stdout=True, stderr=True)
+    await proc.start()
+    await proc.close()
+
+    with pytest.raises(RuntimeError, match="closed process"):
+        await proc.communicate()
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -123,6 +204,15 @@ async def _consume(read_fd: int, total: int) -> None:
     remaining = total
     while remaining > 0:
         remaining -= len(await asyncio.to_thread(os.read, read_fd, 65536))
+
+
+async def _collect_lines(
+    lines: AsyncGenerator[str], into: list[str], first_seen: asyncio.Event
+) -> None:
+    """Collect every line of an output stream, flagging once the first one arrived."""
+    async for line in lines:
+        into.append(line)
+        first_seen.set()
 
 
 @pytest.mark.asyncio
@@ -335,6 +425,36 @@ async def test_kill_returns_promptly_with_output_left_in_the_pipes() -> None:
 
     assert proc.returncode is not None
     assert time.monotonic() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_kill_leaves_a_live_reader_in_charge_of_stdout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    A reader still on stdout when the process is killed keeps draining it until EOF.
+
+    asyncio refuses a second concurrent read on a stream, so kill() must leave
+    that pipe to the reader rather than attempt the drain itself and warn about
+    the refused read; the kill closes the pipe, which is what ends the reader.
+    """
+    proc = AsyncProcess(
+        [sys.executable, "-c", _WEDGED_CHILD], stdout=True, stderr=asyncio.subprocess.STDOUT
+    )
+    await proc.start()
+    lines: list[str] = []
+    ready = asyncio.Event()
+    reader = asyncio.create_task(_collect_lines(proc.iter_stdout(), lines, ready))
+    await asyncio.wait_for(ready.wait(), 5)
+
+    started = time.monotonic()
+    await proc.kill()
+
+    assert proc.returncode == -SIGKILL
+    assert time.monotonic() - started < 1
+    await asyncio.wait_for(reader, 5)
+    assert lines == ["ready"]
+    assert "Failed to drain" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from music_assistant_models.errors import (
     ActionUnavailable,
     LoginFailed,
     MediaNotFoundError,
+    MusicAssistantError,
     ProviderPermissionDenied,
     UnsupportedFeaturedException,
 )
@@ -53,6 +54,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.models.music_provider import MusicProvider
 
@@ -71,7 +73,7 @@ from .parsers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from libopensonic.media import AlbumID3 as SonicAlbum
     from libopensonic.media import ArtistWithAlbumsID3 as SonicArtist
@@ -122,6 +124,7 @@ class OpenSonicProvider(MusicProvider):
                 key=CONF_ENABLE_PODCASTS,
                 type=ConfigEntryType.BOOLEAN,
                 required=True,
+                hidden=True,
                 default_value=True,
             ),
             ConfigEntry(
@@ -224,10 +227,28 @@ class OpenSonicProvider(MusicProvider):
                     self._id_lyrics = True
                 elif entry.name == OpenSubsonicExtensions.GET_PODCAST_EPISODE:
                     self._direct_podcast_episode = True
+                elif entry.name == OpenSubsonicExtensions.SONIC_SIMILARITY:
+                    self._sonic_similarity = True
         except OSError:
             self.logger.info("Failed to query server for OpenSubsonic extensions")
 
-        self._enable_podcasts = bool(self.config.get_value(CONF_ENABLE_PODCASTS))
+        # Migration from the old subsonic config for enabling podcasts + the generic library sync option
+        # to a only using the library sync (plus probing a podcast endpoint)
+        # After this code has gone out in a release which marks the podcast option
+        # as not visible, we will drop that config option entirely and set
+        # _enable_podcasts to the result of the probe
+
+        can_podcast = False
+        if bool(self.config.get_value("library_sync_podcasts")):
+            try:
+                await self.conn.get_podcasts(inc_episodes=False)
+                can_podcast = True
+            except SonicError:
+                self.logger.info("Server does not support podcasts, disabling")
+            except ClientResponseError:
+                self.logger.info("Server does not support podcasts, disabling")
+
+        self._enable_podcasts = bool(self.config.get_value(CONF_ENABLE_PODCASTS)) and can_podcast
         self._enable_radio_stations = bool(self.config.get_value(CONF_ENABLE_RADIO_STATIONS))
         self._show_faves = bool(self.config.get_value(CONF_RECO_FAVES))
         self._show_new = bool(self.config.get_value(CONF_NEW_ALBUMS))
@@ -325,7 +346,12 @@ class OpenSonicProvider(MusicProvider):
         return folder.items
 
     async def resolve_image(self, path: str) -> bytes | Any:
-        """Return the image."""
+        """
+        Return cover artwork, or None if the server does not have it.
+
+        :param path: The cover art ID on the server.
+        :raises MusicAssistantError: If the server rejects the cover art request.
+        """
         self.logger.debug("Requesting cover art for '%s'", path)
 
         try:
@@ -334,6 +360,18 @@ class OpenSonicProvider(MusicProvider):
         except DataNotFoundError:
             self.logger.warning("Unable to locate a cover image for %s", path)
             return None
+        except SonicError as err:
+            msg = f"Open Subsonic could not retrieve cover art {path}"
+            raise MusicAssistantError(msg) from err
+
+    def accepts_stored_image_path(self, path: str) -> bool:
+        """
+        Return whether path can be a cover art id of the Subsonic server.
+
+        :param path: The stored image path.
+        """
+        # a cover art id is opaque and only ever sent to the server, which decides if it exists
+        return bool(path)
 
     @use_cache(3600 * 3)  # cache for 3 hours
     async def search(
@@ -377,8 +415,14 @@ class OpenSonicProvider(MusicProvider):
 
         return SearchResults(artists=ar, albums=al, tracks=tr)
 
-    async def set_favorite(self, prov_item_id: str, media_type: MediaType, favorite: bool) -> None:
-        """Set or clear favorite on the server."""
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """
+        Set or clear favorite on the server.
+
+        Subsonic only knows starred or not, so both a dislike and an unset unstar the item.
+        """
         # The subsonic spec does not support favorite-ing anything but artists, albums, and tracks
         if media_type not in (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK):
             return
@@ -493,8 +537,7 @@ class OpenSonicProvider(MusicProvider):
                 if aid is not None and (album is None or album.item_id != aid):
                     album = await self.get_album(prov_album_id=aid)
                 self._set_loudness(entry)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(entry)
-                yield parse_track(self.logger, self.instance_id, entry, album=album, lyrics=lyrics)
+                yield parse_track(self.logger, self.instance_id, entry, album=album)
             offset += count
             results = await self.conn.search3(
                 query=query,
@@ -528,8 +571,7 @@ class OpenSonicProvider(MusicProvider):
         if sonic_album.song:
             for sonic_song in sonic_album.song:
                 self._set_loudness(sonic_song)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(sonic_song)
-                tracks.append(parse_track(self.logger, self.instance_id, sonic_song, lyrics=lyrics))
+                tracks.append(parse_track(self.logger, self.instance_id, sonic_song))
         return tracks
 
     @use_cache(3600 * 3)  # cache for 3 hours
@@ -714,6 +756,21 @@ class OpenSonicProvider(MusicProvider):
     @use_cache(3600 * 3)  # cache for 3 hours
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Get tracks similar to selected track."""
+        if self._sonic_similarity:
+            try:
+                matches = await self.conn.get_sonic_similar_tracks(
+                    song_id=prov_track_id, count=limit
+                )
+            except (SonicError, ClientResponseError, TimeoutError) as e:
+                # A server can advertise the extension while its analysis backend is
+                # unavailable, so fall back to the metadata based getSimilarSongs.
+                self.logger.debug(
+                    "Sonic similarity lookup failed for %s, falling back: %s", prov_track_id, e
+                )
+            else:
+                if matches:
+                    sonic_songs = [m.entry for m in matches if m.entry.id != prov_track_id]
+                    return await self._parse_similar_songs(sonic_songs)
         try:
             songs: list[SonicItem] = await self.conn.get_similar_songs(
                 iid=prov_track_id, count=limit
@@ -724,12 +781,7 @@ class OpenSonicProvider(MusicProvider):
             # exception means we didn't find anything similar.
             self.logger.info(e)
             return []
-        tracks = []
-        for entry in songs:
-            self._set_loudness(entry)
-            lyrics: tuple[str, bool] | None = await self.get_track_lyrics(entry)
-            tracks.append(parse_track(self.logger, self.instance_id, entry, lyrics=lyrics))
-        return tracks
+        return await self._parse_similar_songs(songs)
 
     async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
         """Create a new empty playlist on the server."""
@@ -775,6 +827,37 @@ class OpenSonicProvider(MusicProvider):
             )
         except SonicError as ex:
             msg = f"Failed to remove songs from {prov_playlist_id}, check your permissions."
+            raise ProviderPermissionDenied(msg) from ex
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of the playlist to another position (both 1-based)."""
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of the playlist as one block to another position (all 1-based).
+
+        Note that the configured user must own the playlist to edit this way.
+        """
+        # the Subsonic API has no move, so the whole order is written back in one call that
+        # replaces the songs of the playlist
+        try:
+            sonic_playlist: SonicPlaylist = await self.conn.get_playlist(prov_playlist_id)
+        except (ParameterError, DataNotFoundError) as e:
+            msg = f"Playlist {prov_playlist_id} not found"
+            raise MediaNotFoundError(msg) from e
+        song_ids = [song.id for song in sonic_playlist.entry or []]
+        if to_position is None:
+            to_position = len(song_ids) - len(positions) + 1
+        song_ids = move_playlist_block(song_ids, positions, to_position)
+        try:
+            await self.conn.create_playlist(playlist_id=prov_playlist_id, song_ids=song_ids)
+        except SonicError as ex:
+            msg = f"Failed to reorder songs in {prov_playlist_id}, check your permissions."
             raise ProviderPermissionDenied(msg) from ex
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:

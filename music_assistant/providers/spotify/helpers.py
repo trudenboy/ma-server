@@ -21,6 +21,7 @@ from music_assistant_models.errors import InvalidDataError, LoginFailed
 from music_assistant.helpers.auth import AuthenticationHelper
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.process import AsyncProcess, check_output
+from music_assistant.helpers.throttle_retry import parse_retry_after, rate_limit_translation
 from music_assistant.providers.spotify_connect.soloist import SoloistBinaryManager
 
 from .constants import (
@@ -266,7 +267,9 @@ async def get_spotify_token(
     :param refresh_token: Spotify refresh token.
     :param session_name: Name for logging purposes.
     :return: Auth info dict with access_token, refresh_token, expires_at.
-    :raises LoginFailed: If token refresh fails.
+    :raises RateLimited: When Spotify rate limits the token refresh.
+    :raises ResourceTemporarilyUnavailable: When Spotify fails with a server error.
+    :raises LoginFailed: When Spotify rejects the token refresh.
     """
     params = {
         "grant_type": "refresh_token",

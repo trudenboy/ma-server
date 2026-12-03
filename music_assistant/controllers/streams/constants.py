@@ -5,8 +5,13 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Final
 
-from music_assistant_models.enums import VolumeNormalizationMode
+from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
+from music_assistant.constants import (
+    DB_TABLE_AUDIO_ANALYSIS,
+    DB_TABLE_AUDIO_ANALYSIS_FAILURES,
+    DB_TABLE_SETTINGS,
+)
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
 # What the volume normalization preference falls back to.
@@ -56,6 +61,14 @@ BUFFER_SIZE_MAP: Final[dict[str, int]] = {
     BufferSize.MINIMAL: 60,
     BufferSize.BALANCED: 300,
     BufferSize.MAXIMUM: 1200,
+}
+
+# DSD retains high-rate F32 PCM. Bound each buffer's payload as well as its duration;
+# current and next-track buffers can coexist on the hosts eligible for each preset.
+DSD_BUFFER_MAX_BYTES: Final[dict[str, int]] = {
+    BufferSize.MINIMAL: 64 * 1024 * 1024,
+    BufferSize.BALANCED: 128 * 1024 * 1024,
+    BufferSize.MAXIMUM: 256 * 1024 * 1024,
 }
 
 # Buffer size for radio streams (short rolling buffer)
@@ -166,9 +179,22 @@ def _get_default_buffer_size() -> str:
 CONF_BUFFER_SIZE_DEFAULT: Final[str] = _get_default_buffer_size()
 CONF_ALLOW_CROSSFADE_SAME_ALBUM: Final[str] = "allow_crossfade_same_album"
 CONF_SMART_FADES_LOG_LEVEL: Final[str] = "smart_fades_log_level"
+CONF_STREAM_SOURCE_MODE: Final[str] = "stream_source_mode"
+CONF_UPGRADE_BELOW_QUALITY: Final[str] = "upgrade_below_quality"
+
+# Shortest declared tail overlap (voice over) worth mixing; below this the boundary
+# is a plain cut.
+MIN_VOICE_OVER_DURATION: Final[float] = 1.0
+# Seconds over which the music under a voice over ramps back to full level once the
+# voice has ended.
+VOICE_OVER_RAMP: Final[float] = 0.4
 
 # Maximum wait for a provider source-stream slot before a speculative attempt gives up.
 STREAM_SLOT_WAIT_TIMEOUT: Final[float] = 5.0
+
+# Seconds an AudioBuffer may go unread before it releases its audio. The queue's pause timeout
+# is capped below this, as a paused player could not continue on a released buffer.
+BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
 
 # Total capacity budget when an actual playback start retries/reselects provider mappings.
 STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
@@ -181,12 +207,41 @@ STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 # Beyond this, the stream is re-fetched at the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
 
+# Seconds of already-played audio a seekable buffer keeps within its window, so a skip
+# back is served without refetching.
+PLAYED_AUDIO_RETENTION: Final[int] = 60
+
+# Seconds a player that closed a stream it plays gets to ask for it again, before its
+# queue restarts where it plays now.
+LOST_STREAM_GRACE: Final[int] = 15
+
+# Seconds a polled player gets to report the state its poll found before that decision.
+# Providers report it from their own update path, which may poll the device once more.
+LOST_STREAM_POLL_SETTLE: Final[int] = 5
+
 # Streams webserver default port
 DEFAULT_PORT: Final[int] = 8097
 
 # Cache constants for resolved radio URLs
 CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
 CACHE_PROVIDER: Final[str] = "audio"
+# A provider that found no match for a library track is not searched for it again until
+# its cache entry expires.
+CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
+NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+
+# The codecs a radio station is known to send lossy audio in. A container that can also
+# hold lossless audio (Ogg, MP4) is none of them.
+LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
+    {
+        ContentType.MP3,
+        ContentType.MPEG,
+        ContentType.MP2,
+        ContentType.AAC,
+        ContentType.OPUS,
+        ContentType.VORBIS,
+    }
+)
 
 # StreamDetails.data key providers set to opt into the in-band title handoff.
 STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
@@ -194,3 +249,10 @@ STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
 # stream title after an opted-in provider takes ownership of stream_metadata
 # (StreamDetails.stream_title is a derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+
+# The analysis tables live in their own SQLite file, on a connection of their own.
+AA_DB_FILENAME: Final[str] = "audio_analysis.db"
+AA_DB_SCHEMA_VERSION: Final[int] = 1
+AA_TABLE_ANALYSIS: Final[str] = DB_TABLE_AUDIO_ANALYSIS
+AA_TABLE_FAILURES: Final[str] = DB_TABLE_AUDIO_ANALYSIS_FAILURES
+AA_TABLE_SETTINGS: Final[str] = DB_TABLE_SETTINGS

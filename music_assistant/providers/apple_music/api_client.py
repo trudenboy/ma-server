@@ -45,7 +45,7 @@ def _retry_transient_transport_errors[ClientT, **P, R](
     """
 
     @functools.wraps(func)
-    async def wrapper(self: ClientT, *args: P.args, **kwargs: P.kwargs) -> R:
+    async def wrapper(self: ClientT, /, *args: P.args, **kwargs: P.kwargs) -> R:
         try:
             return await func(self, *args, **kwargs)
         except (ClientConnectionError, ClientPayloadError, TimeoutError) as err:
@@ -136,7 +136,15 @@ class AppleMusicAPIClient:
     # fleet-wide load on the bundled token, not our rate - and they clear within a second.
     # 8 attempts keep the 1/2/4/8/16/32/64s ladder spanning ~2 minutes, so a sustained
     # throttle (or outage) is still ridden out instead of failing the request in ~15s.
-    throttler = ThrottlerManager(rate_limit=1, period=0.25, retry_attempts=8, initial_backoff=1)
+    # Background work fails fast instead: a failed sync just waits for its next run, while
+    # each of its retries re-arms the cooldown that holds back user requests.
+    throttler = ThrottlerManager(
+        rate_limit=1,
+        period=0.25,
+        retry_attempts=8,
+        initial_backoff=1,
+        low_priority_retry_attempts=3,
+    )
 
     def __init__(self, provider: AppleMusicProvider) -> None:
         """Initialize the API client."""
@@ -312,7 +320,14 @@ class AppleMusicAPIClient:
         return cast("str", storefront["id"])
 
     async def get_ratings(self, item_ids: list[str], media_type: MediaType) -> dict[str, bool]:
-        """Return a mapping of item_id → is_favourite for a list of IDs."""
+        """
+        Return the rating of each of the given items.
+
+        True is a thumbs up, False a thumbs down; an item without a rating is absent.
+
+        :param item_ids: The Apple Music item ids to look up.
+        :param media_type: Media type of the items.
+        """
         if media_type == MediaType.ARTIST:
             raise NotImplementedError(
                 "Ratings are not available for artist in the Apple Music API."

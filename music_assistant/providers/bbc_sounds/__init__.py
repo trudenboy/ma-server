@@ -1,8 +1,6 @@
-"""
-BBC Sounds music provider support for MusicAssistant.
+"""BBC Sounds music provider support for Music Assistant."""
 
-TODO implement seeking of live stream
-"""
+from typing import TYPE_CHECKING
 
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
@@ -59,16 +57,15 @@ from music_assistant.providers.bbc_sounds.metadata import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import (
+        ProviderConfig,
+    )
     from music_assistant_models.provider import ProviderManifest
-    from sounds.models import SoundsTypes
 
-SUPPORTED_FEATURES = {
-    ProviderFeature.BROWSE,
-    ProviderFeature.RECOMMENDATIONS,
-    ProviderFeature.SEARCH,
-}
+    from music_assistant import MusicAssistant
+    from music_assistant.models import ProviderInstanceType
 
-type _StreamTypes = Literal["hls", "dash"]
+__all__ = ["BBCSoundsProvider", "BrowseManager", "NowPlayingManager", "StreamManager"]
 
 
 async def setup(

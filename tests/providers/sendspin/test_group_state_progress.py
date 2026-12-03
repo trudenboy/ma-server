@@ -4,17 +4,11 @@ Tests for progress metadata being pushed on playback-state transitions.
 Regression coverage for: resuming a paused Sendspin group did not send a
 server/state with metadata.progress, because current_media's identity is
 unchanged across pause/resume, so the debounced media-updated callback never
-fired. Also covers the stale-anchor bug this uncovered: the player's own
-elapsed-time anchor (_attr_elapsed_time_last_updated) is only advanced by the
-audio commit loop, which stops while paused, so it must be fast-forwarded on
-resume - and the snapshot the metadata push actually reads (self.state.current_media)
-must be patched directly, since the queue controller that rebuilds it only
-refreshes its own cached anchor via a 500ms-debounced callback.
+fired.
 """
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
@@ -28,18 +22,25 @@ from music_assistant.providers.sendspin.player import SendspinPlayer
 
 
 def _player(
-    *, playback_state: PlaybackState, current_media: PlayerMedia | None
+    *,
+    current_media: PlayerMedia | None,
+    player_state: PlaybackState = PlaybackState.PLAYING,
 ) -> tuple[SendspinPlayer, Mock, AsyncMock]:
-    """Build a real (but un-__init__'d) SendspinPlayer so super() calls resolve correctly."""
+    """
+    Build a real (but un-__init__'d) SendspinPlayer so super() calls resolve correctly.
+
+    :param current_media: The media its player shows.
+    :param player_state: The playback state of its player after the group event.
+    """
     player = object.__new__(SendspinPlayer)
-    player._player_id = "p1"
-    player._attr_playback_state = playback_state
+    player._protocol_id = "p1"
     player._attr_current_media = current_media
-    player._attr_elapsed_time_last_updated = 1.0
     # update_state() is mocked out (its real implementation needs a fully-initialized
     # player/mass), so the snapshot it would normally rebuild is seeded directly here.
-    # The fix under test reads/mutates this via the `state` property, not update_state().
-    player._state = SimpleNamespace(current_media=current_media)  # type: ignore[assignment]
+    # The push under test reads the state of the player, not update_state().
+    player._player = SimpleNamespace(  # type: ignore[assignment]
+        current_media=current_media, playback_state=player_state
+    )
     player.update_state = Mock()  # type: ignore[method-assign,misc]
     player.send_current_media_metadata = AsyncMock()  # type: ignore[method-assign]
     create_task = Mock(side_effect=lambda coro, **_kwargs: coro.close())
@@ -90,55 +91,23 @@ def test_pause_pushes_progress_without_touching_anchors() -> None:
     media = PlayerMedia(
         uri="track-1", media_type=MediaType.TRACK, elapsed_time=14, elapsed_time_last_updated=1.0
     )
-    player, _create_task, send_metadata = _player(
-        playback_state=PlaybackState.PLAYING, current_media=media
-    )
-
-    with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to:
-        synced_to.return_value = None
-        SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PAUSED)
-        )
-
-    assert player._attr_elapsed_time_last_updated == 1.0
-    assert media.elapsed_time_last_updated == 1.0
-    send_metadata.assert_called_once()
-
-
-def test_synced_follower_does_no_resume_work() -> None:
-    """
-    A synced (non-leader) player never pushes metadata nor touches any anchor.
-
-    A follower's self.state.current_media is a reference to the leader's object,
-    so touching it here would corrupt the leader's anchor - the resume handling
-    must be leader-only.
-    """
-    media = PlayerMedia(
-        uri="track-1", media_type=MediaType.TRACK, elapsed_time=14, elapsed_time_last_updated=1.0
-    )
-    player, _create_task, send_metadata = _player(
-        playback_state=PlaybackState.PAUSED, current_media=media
-    )
+    player, _create_task, send_metadata = _player(current_media=media)
 
     with patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to:
         synced_to.return_value = "leader-1"
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
 
     send_metadata.assert_not_called()
-    assert player._attr_elapsed_time_last_updated == 1.0
-    assert media.elapsed_time_last_updated == 1.0
 
 
-def test_fresh_play_from_idle_does_not_refresh_anchors() -> None:
-    """A first play (not a pause->play resume) leaves the fresh media's anchor untouched."""
-    fresh_media = PlayerMedia(
-        uri="track-1", media_type=MediaType.TRACK, elapsed_time=0, elapsed_time_last_updated=42.0
+def test_group_playing_pushes_progress() -> None:
+    """The leader schedules a progress push when its group starts playing."""
+    media = PlayerMedia(
+        uri="track-1", media_type=MediaType.TRACK, elapsed_time=14, elapsed_time_last_updated=1.0
     )
-    player, _create_task, send_metadata = _player(
-        playback_state=PlaybackState.IDLE, current_media=fresh_media
-    )
+    player, create_task, send_metadata = _player(current_media=media)
 
     with (
         patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock) as synced_to,
@@ -148,11 +117,9 @@ def test_fresh_play_from_idle_does_not_refresh_anchors() -> None:
     ):
         synced_to.return_value = None
         SendspinPlayer.group_event_cb(
-            player, Mock(), GroupStateChangedEvent(state=PlaybackStateType.PLAYING)
+            player, Mock(), GroupStateChangedEvent(playback_state=PlaybackStateType.PLAYING)
         )
 
-    assert player._attr_elapsed_time_last_updated == 1.0
-    assert fresh_media.elapsed_time_last_updated == 42.0
     send_metadata.assert_called_once()
 
 

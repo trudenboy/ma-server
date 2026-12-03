@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
+import sys
 from pathlib import Path
+from typing import Any
+
+from music_assistant.constants import ENCRYPT_SUFFIX
 
 
 def is_safe_path(path: str, base_path: str | None = None) -> bool:

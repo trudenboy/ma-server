@@ -18,6 +18,7 @@ APP_MEDIA_RECEIVER = "CC1AD845"
 SENDSPIN_CAST_APP_ID = "DD107DDB"
 SENDSPIN_CAST_NAMESPACE = "urn:x-cast:sendspin"
 CONF_USE_MASS_APP = "use_mass_app"
+CONF_DEFER_IDLE_VOLUME = "defer_idle_volume"
 DASHBOARD_NAMESPACE = "urn:x-cast:io.music-assistant.cast"
 
 # Seconds to wait for a Cast receiver to acknowledge an app launch.
@@ -26,6 +27,14 @@ APP_LAUNCH_TIMEOUT = 30.0
 # Seconds the receiver app is kept running after playback stopped, so a
 # follow-up command can reuse the Cast session instead of starting a new one.
 APP_QUIT_DELAY = 10.0
+
+# Seconds a playing app of another party may report nothing playing, as it does while it
+# moves to another track, before that is taken as the end of its playback.
+APP_TRACK_CHANGE_TIME = 5.0
+
+# Seconds the computed start of a track within a flow stream may differ from the start the
+# receiver was told before it is told again.
+SECTION_START_TOLERANCE = 3.0
 
 # keepalive media the cast receiver plays while showing a dashboard
 DASHBOARD_KEEPALIVE_SUFFIXES = ("/dashboard-keepalive.mp4", "/keepalive.png")
@@ -84,6 +93,15 @@ CAST_PLAYER_CONFIG_ENTRIES = (
     ),
 )
 
+# some receivers accept a volume set while idle but keep playing at the old level,
+# so the user can opt in to have it sent at playback start instead
+CONF_ENTRY_DEFER_IDLE_VOLUME = ConfigEntry(
+    key=CONF_DEFER_IDLE_VOLUME,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    advanced=True,
+)
+
 # originally/officially cast supports 96k sample rate (even for groups)
 # but it seems a (recent?) update broke this ?!
 # For now only set safe default values and let the user try out higher values
@@ -106,6 +124,7 @@ CAST_MODEL_STATIC_DELAY: dict[tuple[str, str], int] = {
     ("Google Inc.", "Google Nest Mini"): 427,
     ("Google Inc.", "Chromecast Audio"): 335,
     ("Google Inc.", "Google Nest Hub"): 188,
+    ("LG Electronics", "LG SPx"): 370,
 }
 CAST_FALLBACK_STATIC_DELAY = 330
 

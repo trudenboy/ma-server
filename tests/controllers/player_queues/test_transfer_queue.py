@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import AlbumType, PlaybackState, PlayerType
@@ -13,8 +13,13 @@ from music_assistant_models.media_items import Album, Radio, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
+from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.helpers import handle_play_action
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.constants import PlayerLockPurpose
+from tests.common import bare_player_controller, virtual_loop_clock
 
 
 class _DummyACM:
@@ -43,6 +48,7 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     target_queue = MagicMock()
 
     fake = MagicMock()
+    fake._resolve_queue_id = lambda queue_id: queue_id
     fake.get = MagicMock(side_effect=lambda qid: source_queue if qid == source_id else target_queue)
     fake.stop = AsyncMock()
     fake.load = AsyncMock()
@@ -162,6 +168,7 @@ def _shuffle_controller(
     )
 
     fake = MagicMock()
+    fake._resolve_queue_id = lambda queue_id: queue_id
     fake.get = MagicMock(side_effect=lambda qid: source_queue if qid == "src" else target_queue)
     fake._queue_data = {
         "src": PlayerQueueData(
@@ -211,9 +218,10 @@ async def test_transfer_queue_carries_the_album_credit_bookkeeping() -> None:
         album_type=AlbumType.ALBUM,
     )
     track = Track(item_id="t1", provider="library", name="T1", provider_mappings=set(), album=album)
+    item = QueueItem.from_media_item("src", track)
+    item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
     source_data = fake._queue_data["src"]
-    source_data.enqueued_media_items = [album]
-    source_data.credited_albums = {album}
+    source_data.credited_albums = {"library://album/a1"}
 
     await PlayerQueuesController.transfer_queue(
         cast("PlayerQueuesController", fake), "src", "tgt", auto_play=False
@@ -221,15 +229,28 @@ async def test_transfer_queue_carries_the_album_credit_bookkeeping() -> None:
 
     target_data = fake._queue_data["tgt"]
     # the target holds its own copy, so the source's set no longer drives it
-    assert target_data.credited_albums == {album}
+    assert target_data.credited_albums == {"library://album/a1"}
     assert target_data.credited_albums is not source_data.credited_albums
     # and the album is not credited a second time on the new player
     assert (
-        PlayerQueuesController._claim_enqueued_album_credit(
-            cast("PlayerQueuesController", fake), target_data, track
+        PlayerQueuesController._claim_album_credit(
+            cast("PlayerQueuesController", fake), target_data, item
         )
         is None
     )
+
+
+async def test_transfer_queue_carries_the_queue_owner() -> None:
+    """The queue stays its owner's, not whoever last played on the target."""
+    fake = _shuffle_controller(source_shuffle_enabled=False)
+    fake._queue_data["src"].userid = "listener"
+    fake._queue_data["tgt"].userid = "housemate"
+
+    await PlayerQueuesController.transfer_queue(
+        cast("PlayerQueuesController", fake), "src", "tgt", auto_play=False
+    )
+
+    assert fake._queue_data["tgt"].userid == "listener"
 
 
 async def test_transfer_queue_overwrites_the_targets_own_shuffle() -> None:
@@ -252,6 +273,18 @@ async def test_transfer_queue_carries_the_source_shuffle() -> None:
     )
 
     assert fake.get("tgt").shuffle_enabled is True
+
+
+async def test_transfer_queue_carries_where_the_smart_fades_ordering_ended() -> None:
+    """The target keeps ordering Smart Fades batches behind the same item as the source did."""
+    fake = _shuffle_controller(source_shuffle_enabled=True)
+    fake._queue_data["src"].fade_ordered_until = "item-24"
+
+    await PlayerQueuesController.transfer_queue(
+        cast("PlayerQueuesController", fake), "src", "tgt", auto_play=False
+    )
+
+    assert fake._queue_data["tgt"].fade_ordered_until == "item-24"
 
 
 async def test_transfer_queue_drops_dynamic_shuffle_from_source() -> None:

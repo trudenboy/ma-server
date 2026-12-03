@@ -56,8 +56,6 @@ BLOCK_SECONDS: int = 10
 ANALYSIS_SAMPLE_RATE: int = 22050
 OVERLAP_SAMPLES: int = 2048
 
-EXTRA_DATA_CLAP_EMBEDDING: str = "clap_embedding"
-
 # CLAP's HTSAT audio encoder takes a fixed 7-second input at 44.1 kHz.
 CLAP_WINDOW_SECONDS: int = 7
 CLAP_SKIP_SECONDS: int = 45
@@ -223,13 +221,6 @@ def compute_clap_target_starts(
     return [int(p * source_sr) for p in positions]
 
 
-def _store_clap_embedding(analysis: AudioAnalysisData, embedding: np.ndarray) -> None:
-    """Store the CLAP audio embedding on the analysis object for downstream consumers."""
-    if analysis.extra_data is None:
-        analysis.extra_data = {}
-    analysis.extra_data[EXTRA_DATA_CLAP_EMBEDDING] = embedding.tolist()
-
-
 def _dispatch_clap_chunk(
     session: SonicSessionData,
     decoded_audio: np.ndarray,
@@ -352,6 +343,9 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
     """Audio analysis provider running librosa scalars + CLAP zero-shot per track."""
 
     analysis_version: int = 1
+    # the embeddings only serve music similarity, nothing reads them for audiobooks,
+    # podcasts or radio
+    media_types = frozenset({MediaType.TRACK})
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
 
     def __init__(
@@ -667,7 +661,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         for scalar_name, value in score_scalars(mean_sim).items():
             setattr(analysis, scalar_name, value)
 
-        _store_clap_embedding(analysis, mean_emb)
+        analysis.clap_embedding = mean_emb.tolist()
         self.logger.debug(
             "Live CLAP for %s/%s: %d/%d windows completed",
             sd.provider,
@@ -805,7 +799,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
             )
         except asyncio.CancelledError:
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - see the comment below
             # CLAP inference runs torch ops off-thread; the failure surface is broad and
             # version-dependent, so any failure just drops this window's contribution.
             self.logger.debug("CLAP single-window inference failed: %s", err)

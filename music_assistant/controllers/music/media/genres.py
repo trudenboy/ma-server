@@ -11,7 +11,15 @@ from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import BackgroundTask, TaskSchedule
-from music_assistant_models.enums import EventType, ImageType, MediaType, TaskStatus
+from music_assistant_models.enums import (
+    EventType,
+    ImageType,
+    ListingType,
+    MediaType,
+    SortDirection,
+    SortField,
+    TaskStatus,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import (
@@ -21,12 +29,14 @@ from music_assistant_models.media_items import (
     GenreSummary,
     MediaItemImage,
     MediaItemMetadata,
+    MediaItemType,
     RecommendationFolder,
     Track,
 )
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
+    CUSTOM_IMAGES_DIRNAME,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
@@ -34,8 +44,8 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
+    DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAYLISTS,
-    DB_TABLE_PLAYLOG,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RADIOS,
@@ -47,7 +57,8 @@ from music_assistant.constants import (
     GENRE_ICONS_DIR_NAME,
     RESOURCES_DIR,
 )
-from music_assistant.controllers.music.helpers import search_name_match_clause
+from music_assistant.controllers.music.helpers import genre_lookup_table, search_name_match_clause
+from music_assistant.controllers.music.listing import resolve_listing_sort
 from music_assistant.controllers.tasks.context import update_current_task_progress_text
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.datetime import local_clock_time_to_utc
@@ -56,7 +67,7 @@ from music_assistant.helpers.json import json_loads, serialize_to_json
 from .base import MediaControllerBase
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping, Sequence
 
     from music_assistant_models.event import MassEvent
 
@@ -306,18 +317,20 @@ class GenreController(MediaControllerBase[Genre]):
 
     async def library_count(self, favorite_only: bool = False) -> int:
         """
-        Return the total number of genres in the library.
+        Return the number of genres the default genre listing shows.
 
         Never restricted by the current user's provider filter.
 
-        :param favorite_only: Only count genres marked as favorite.
+        :param favorite_only: Only count the genres the current user likes.
         """
         # Genres are library-only items without provider_mappings, so - just like
         # library_items below - the user's provider filter does not apply here.
-        if favorite_only:
-            sql_query = f"SELECT item_id FROM {self.db_table} WHERE favorite = 1"
-            return await self.mass.music.database.get_count_from_query(sql_query)
-        return await self.mass.music.database.get_count(self.db_table)
+        query_params: dict[str, Any] = {}
+        return await self.get_library_items_count_by_query(
+            favorite=favorite_only or None,
+            extra_query_parts=self._listing_query_parts(query_params),
+            extra_query_params=query_params,
+        )
 
     async def library_items(  # noqa: PLR0913
         self,
@@ -325,7 +338,7 @@ class GenreController(MediaControllerBase[Genre]):
         search: str | None = None,
         limit: int = 500,
         offset: int = 0,
-        order_by: str = "sort_name",
+        order_by: str | None = None,
         provider: str | list[str] | None = None,
         genre: int | list[int] | None = None,
         played_only: bool = False,
@@ -333,12 +346,16 @@ class GenreController(MediaControllerBase[Genre]):
         media_type: MediaType | None = None,
         content_type: str | None = None,
         *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
         summary: bool = True,
+        random_seed: int | None = None,
         **kwargs: Any,
     ) -> list[Genre]:
         """
         Get genres in the library.
 
+        :param order_by: DEPRECATED - use sort_field and sort_direction instead.
         :param genre: NOT SUPPORTED - Filtering genres by genres doesn't make sense.
         :param hide_empty: Only applies when media_type is not set.
             True: only return genres that have at least one media mapping.
@@ -350,9 +367,12 @@ class GenreController(MediaControllerBase[Genre]):
             general/music taxonomy, stored as NULL), "podcast" or "audiobook". Composes with
             hide_empty, so e.g. content_type="podcast" + hide_empty=None returns only the
             default podcast genres.
+        :param sort_field: Sort field to use.
+        :param sort_direction: Sort direction, the field's default when omitted.
         :param summary: When True (default), return slim summary items containing only the
             fields needed for a list view. Set to False to get fully hydrated items.
         """
+        field, direction = self.resolve_sort(sort_field, sort_direction, order_by)
         if genre is not None:
             msg = "genre parameter is not supported for Genre.library_items()"
             raise ValueError(msg)
@@ -361,43 +381,21 @@ class GenreController(MediaControllerBase[Genre]):
         # Pass raw lowered search for alias matching (search_raw),
         # since the normalized :search param strips spaces/special chars.
         extra_params: dict[str, Any] = {}
-        extra_parts: list[str] = []
+        extra_parts = self._listing_query_parts(extra_params, hide_empty, media_type, content_type)
         if search:
             extra_params["search_raw"] = f"%{search.strip().lower()}%"
-        if content_type == "music":
-            # the music/general taxonomy is stored as a NULL content_type
-            extra_parts.append(f"{self.db_table}.content_type IS NULL")
-        elif content_type is not None:
-            # restrict to a single taxonomy; composes (AND) with the media_type/hide_empty clause
-            extra_parts.append(f"{self.db_table}.content_type IS :filter_content_type")
-            extra_params["filter_content_type"] = content_type
-        if media_type is not None:
-            # media_type implies non-empty: return all genres (including non-default) that
-            # have at least one mapping for the requested type.
-            gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
-            extra_parts.append(
-                f"EXISTS(SELECT 1 FROM {gm} gm_mt "
-                f"WHERE gm_mt.genre_id = {self.db_table}.item_id "
-                "AND gm_mt.media_type = :filter_media_type)"
-            )
-            extra_params["filter_media_type"] = media_type.value
-        elif hide_empty is None:
-            extra_parts.append(f"{self.db_table}.translation_key IS NOT NULL")
-        elif hide_empty:
-            gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
-            extra_parts.append(
-                f"EXISTS(SELECT 1 FROM {gm} gm WHERE gm.genre_id = {self.db_table}.item_id)"
-            )
         items = await self.get_library_items_by_query(
             favorite=favorite,
             search=search,
             limit=limit,
             offset=offset,
-            order_by=order_by,
+            sort_field=field,
+            sort_direction=direction,
             extra_query_params=extra_params,
             extra_query_parts=extra_parts,
             played_only=played_only,
             summary=summary,
+            random_seed=random_seed,
         )
         if kwargs.get("_localized_fallback", True) and search and not items:
             # retry with the canonical name behind a localized query, so genres are findable
@@ -407,71 +405,94 @@ class GenreController(MediaControllerBase[Genre]):
                 limit=limit,
                 offset=offset,
                 favorite=favorite,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
                 order_by=order_by,
                 played_only=played_only,
                 hide_empty=hide_empty,
                 media_type=media_type,
                 content_type=content_type,
                 summary=summary,
+                random_seed=random_seed,
             )
         return items
 
     async def tracks(
         self,
         item_id: str | int,
-        limit: int = 500,
+        limit: int | None = 500,
         offset: int = 0,
         order_by: str | None = None,
+        *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        search: str | None = None,
+        random_seed: int | None = None,
     ) -> list[Track]:
         """
-        Return the tracks mapped to a genre.
+        Return the tracks mapped to a genre, searched, sorted and paged.
 
         :param item_id: The genre's library item ID.
-        :param limit: Maximum number of tracks to return (0 = unlimited).
-        :param offset: Offset for pagination.
-        :param order_by: Sort order (e.g. "random").
+        :param limit: Maximum number of tracks to return; 0 returns them all.
+        :param offset: Number of tracks to skip.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
+        :param order_by: Deprecated legacy sort key.
+        :param sort_field: Sort field, the sort name when omitted.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param search: Only list the tracks whose name contains this text.
+        :raises InvalidDataError: When the sort field is not offered for genre tracks.
         """
-        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
-        query = (
-            f"EXISTS(SELECT 1 FROM {gm} gm "
-            "WHERE gm.media_id = tracks.item_id "
-            "AND gm.media_type = 'track' AND gm.genre_id = :genre_id)"
+        sort_field, sort_direction = resolve_listing_sort(
+            ListingType.GENRE_TRACKS, sort_field, sort_direction, order_by
         )
-        return await self.mass.music.tracks.get_library_items_by_query(
-            extra_query_parts=[query],
-            extra_query_params={"genre_id": int(item_id)},
-            limit=limit,
-            offset=offset,
-            order_by=order_by,
+        return await self._mapped_items(
+            self.mass.music.tracks,
+            int(item_id),
+            limit or 0,
+            offset,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            search=search,
+            random_seed=random_seed,
         )
 
     async def albums(
         self,
         item_id: str | int,
-        limit: int = 500,
+        limit: int | None = 500,
         offset: int = 0,
         order_by: str | None = None,
+        *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        search: str | None = None,
+        random_seed: int | None = None,
     ) -> list[Album]:
         """
-        Return the albums mapped to a genre.
+        Return the albums mapped to a genre, searched, sorted and paged.
 
         :param item_id: The genre's library item ID.
-        :param limit: Maximum number of albums to return (0 = unlimited).
-        :param offset: Offset for pagination.
-        :param order_by: Sort order (e.g. "random").
+        :param limit: Maximum number of albums to return; 0 returns them all.
+        :param offset: Number of albums to skip.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
+        :param order_by: Deprecated legacy sort key.
+        :param sort_field: Sort field, the sort name when omitted.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param search: Only list the albums whose name contains this text.
+        :raises InvalidDataError: When the sort field is not offered for genre albums.
         """
-        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
-        query = (
-            f"EXISTS(SELECT 1 FROM {gm} gm "
-            "WHERE gm.media_id = albums.item_id "
-            "AND gm.media_type = 'album' AND gm.genre_id = :genre_id)"
+        sort_field, sort_direction = resolve_listing_sort(
+            ListingType.GENRE_ALBUMS, sort_field, sort_direction, order_by
         )
-        return await self.mass.music.albums.get_library_items_by_query(
-            extra_query_parts=[query],
-            extra_query_params={"genre_id": int(item_id)},
-            limit=limit,
-            offset=offset,
-            order_by=order_by,
+        return await self._mapped_items(
+            self.mass.music.albums,
+            int(item_id),
+            limit or 0,
+            offset,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            search=search,
+            random_seed=random_seed,
         )
 
     async def mapped_media(
@@ -482,7 +503,10 @@ class GenreController(MediaControllerBase[Genre]):
         track_limit: int | None = None,
         album_limit: int | None = None,
         artist_limit: int | None = None,
-        order_by: str | None = None,
+        *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        random_seed: int | None = None,
     ) -> tuple[list[Track], list[Album], list[Artist]]:
         """
         Return tracks, albums, and artists mapped to a genre.
@@ -490,31 +514,44 @@ class GenreController(MediaControllerBase[Genre]):
         :param item: The genre to fetch mapped media for.
         :param limit: Default limit applied to all media types (0 = unlimited).
         :param offset: Offset for pagination.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
         :param track_limit: Override limit for tracks (defaults to limit).
         :param album_limit: Override limit for albums (defaults to limit).
         :param artist_limit: Override limit for artists (defaults to limit).
-        :param order_by: Sort order for all queries (e.g. "random").
+        :param sort_field: Sort field for all queries; None keeps the database order.
+        :param sort_direction: Sort direction, the field's default when omitted.
         """
         db_id = int(item.item_id)
-        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
         t_limit = track_limit if track_limit is not None else limit
         a_limit = album_limit if album_limit is not None else limit
         ar_limit = artist_limit if artist_limit is not None else limit
-        artist_query = (
-            f"EXISTS(SELECT 1 FROM {gm} gm "
-            "WHERE gm.media_id = artists.item_id "
-            "AND gm.media_type = 'artist' AND gm.genre_id = :genre_id)"
-        )
-
         tracks, albums, artists = await asyncio.gather(
-            self.tracks(db_id, limit=t_limit, offset=offset, order_by=order_by),
-            self.albums(db_id, limit=a_limit, offset=offset, order_by=order_by),
-            self.mass.music.artists.get_library_items_by_query(
-                extra_query_parts=[artist_query],
-                extra_query_params={"genre_id": db_id},
-                limit=ar_limit,
-                offset=offset,
-                order_by=order_by,
+            self._mapped_items(
+                self.mass.music.tracks,
+                db_id,
+                t_limit,
+                offset,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                random_seed=random_seed,
+            ),
+            self._mapped_items(
+                self.mass.music.albums,
+                db_id,
+                a_limit,
+                offset,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                random_seed=random_seed,
+            ),
+            self._mapped_items(
+                self.mass.music.artists,
+                db_id,
+                ar_limit,
+                offset,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                random_seed=random_seed,
             ),
         )
         return tracks, albums, artists
@@ -546,6 +583,52 @@ class GenreController(MediaControllerBase[Genre]):
             },
         )
 
+    async def tracks_in_genres(
+        self, genre_ids: Collection[int], tracks: Sequence[Track]
+    ) -> set[tuple[str, str]]:
+        """
+        Return which of the given tracks are in any of the given genres.
+
+        A track is in the genres it is linked to itself, as in the track listing of a genre,
+        and a track without genres of its own is in those of every album it is on. One straight
+        from a music source is in the genres of its library track, so a track that is not in
+        the library is in no genre.
+
+        :param genre_ids: The library ids of the genres.
+        :param tracks: The candidate tracks.
+        :return: The (provider, item id) of every candidate in any of the genres.
+        """
+        if not genre_ids or not tracks:
+            return set()
+        if not (candidates := await self._library_track_candidates(tracks)):
+            return set()
+        # look up only the links of the candidates: a big genre holds tens of thousands of tracks,
+        # so the album links are probed per candidate (EXISTS), never read for the whole genre
+        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+        own_links = (
+            f"SELECT media_id AS track_id FROM {gm} "
+            "WHERE genre_id IN :genre_ids AND media_type = :track AND media_id IN :track_ids"
+        )
+        album_links = (
+            f"SELECT at.track_id FROM {DB_TABLE_ALBUM_TRACKS} at "
+            "WHERE at.track_id IN :track_ids "
+            f"AND EXISTS (SELECT 1 FROM {gm} m WHERE m.genre_id IN :genre_ids "
+            "AND m.media_type = :album AND m.media_id = at.album_id) "
+            f"AND NOT EXISTS (SELECT 1 FROM {gm} own "
+            "WHERE own.media_id = at.track_id AND own.media_type = :track)"
+        )
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"{own_links} UNION {album_links}",
+            {
+                "genre_ids": sorted(genre_ids),
+                "track": MediaType.TRACK.value,
+                "album": MediaType.ALBUM.value,
+                "track_ids": sorted(candidates),
+            },
+            limit=0,
+        )
+        return {key for row in rows for key in candidates[int(row["track_id"])]}
+
     async def get_genre_exclusions_for_media_item(
         self, media_type: MediaType, media_id: str | int
     ) -> list[Genre]:
@@ -572,6 +655,23 @@ class GenreController(MediaControllerBase[Genre]):
                 "media_id": media_id_int,
             },
         )
+
+    async def has_genre_mappings(self, media_type: MediaType, media_id: str | int) -> bool:
+        """
+        Return True if this media item has any genre mappings.
+
+        :param media_type: The type of media item.
+        :param media_id: The database ID of the media item.
+        """
+        try:
+            media_id_int = int(media_id)
+        except ValueError, TypeError:
+            return False
+        row = await self.mass.music.database.get_row(
+            DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+            {"media_type": media_type.value, "media_id": media_id_int},
+        )
+        return row is not None
 
     async def has_derived_genre_mappings(self, media_type: MediaType, media_id: str | int) -> bool:
         """
@@ -621,12 +721,10 @@ class GenreController(MediaControllerBase[Genre]):
                 "AND gm.media_type = :media_type "
                 "AND gm.genre_id = :genre_id)"
             )
+            query_params: dict[str, Any] = {"genre_id": db_id, "media_type": media_type.value}
             items = await ctrl.get_library_items_by_query(
-                extra_query_parts=[query],
-                extra_query_params={
-                    "genre_id": db_id,
-                    "media_type": media_type.value,
-                },
+                extra_query_parts=[query, *ctrl.listing_filter(query_params)],
+                extra_query_params=query_params,
                 limit=limit,
             )
             if not items:
@@ -700,12 +798,20 @@ class GenreController(MediaControllerBase[Genre]):
         """
         if full_restore:
             self.logger.warning("Performing FULL restore - deleting all existing genres")
+            # the table wipe below would orphan any user-uploaded custom images,
+            # so remember which ones to delete afterwards
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT metadata FROM {DB_TABLE_GENRES} "
+                f"WHERE metadata LIKE '%{CUSTOM_IMAGES_DIRNAME}/%'",
+                limit=0,
+            )
             await self.mass.music.database.delete(DB_TABLE_GENRE_MEDIA_ITEM_MAPPING)
             await self.mass.music.database.delete(DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION)
             await self.mass.music.database.delete(
-                DB_TABLE_PLAYLOG, {"media_type": MediaType.GENRE.value}
+                DB_TABLE_MEDIA_PROGRESS, {"media_type": MediaType.GENRE.value}
             )
             await self.mass.music.database.delete(DB_TABLE_GENRES)
+            await self._delete_custom_images_of_rows(rows)
 
         taxonomies = DEFAULT_GENRE_TAXONOMIES
         if not full_restore and content_type is not None and content_type != "all":
@@ -751,15 +857,66 @@ class GenreController(MediaControllerBase[Genre]):
         await self.mass.music.database.delete(
             DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION, {"genre_id": db_id}
         )
+        # Fetch the item while it is still visible (base_query hides is_excluded=1 rows).
+        library_item = await self.get_library_item(db_id)
         if exclude_globally:
-            # Fetch the item while it is still visible (base_query hides is_excluded=1 rows).
-            library_item = await self.get_library_item(db_id)
             await self.mass.music.database.update(
                 DB_TABLE_GENRES, {"item_id": db_id}, {"is_excluded": 1}
             )
             self.mass.signal_event(EventType.MEDIA_ITEM_DELETED, library_item.uri, library_item)
         else:
             await super().remove_item_from_library(item_id, recursive)
+            for image in library_item.metadata.images or []:
+                await self.mass.metadata.delete_custom_image(image)
+
+    async def set_image(self, item_id: str | int, data: str) -> Genre:
+        """
+        Set a custom thumb image for a genre from base64 encoded image data.
+
+        Replaces any existing thumb of the genre. PNG, JPEG, WebP, GIF or BMP is accepted.
+
+        :param item_id: The library (database) id of the genre.
+        :param data: Base64 encoded image bytes, optionally as a data-URL.
+        """
+        db_id = int(item_id)
+        # an unknown genre must not leave a stored file behind
+        await self.get_library_item(db_id)
+        new_image = await self.mass.metadata.store_custom_image(data, f"genre.{db_id}")
+        # storing takes a while, so only read the metadata we write back once it is done
+        genre = await self.get_library_item(db_id)
+        old_thumbs = [img for img in genre.metadata.images or [] if img.type == ImageType.THUMB]
+        await self._replace_thumbs(genre, [new_image])
+        for old_thumb in old_thumbs:
+            await self.mass.metadata.delete_custom_image(old_thumb)
+        updated = await self.get_library_item(db_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+        return updated
+
+    async def remove_image(self, item_id: str | int) -> Genre:
+        """
+        Remove the custom thumb image of a genre.
+
+        Restores the builtin genre icon when one exists. A no-op when the genre has no
+        custom thumb.
+
+        :param item_id: The library (database) id of the genre.
+        """
+        db_id = int(item_id)
+        genre = await self.get_library_item(db_id)
+        custom_thumbs = [
+            img
+            for img in genre.metadata.images or []
+            if img.type == ImageType.THUMB and self.mass.metadata.is_custom_image(img)
+        ]
+        if not custom_thumbs:
+            return genre
+        icon_metadata = self._get_genre_icon_metadata(genre.translation_key, genre.content_type)
+        await self._replace_thumbs(genre, list(icon_metadata.images or []) if icon_metadata else [])
+        for custom_thumb in custom_thumbs:
+            await self.mass.metadata.delete_custom_image(custom_thumb)
+        updated = await self.get_library_item(db_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+        return updated
 
     async def add_alias(self, genre_id: str | int, alias: str) -> Genre:
         """
@@ -1003,7 +1160,6 @@ class GenreController(MediaControllerBase[Genre]):
             sort_name=alias,
             translation_key=None,
             provider_mappings=set(),
-            favorite=False,
             # the promoted genre stays in the same taxonomy as the genre it came from
             content_type=source_genre.content_type,
         )
@@ -1114,7 +1270,7 @@ class GenreController(MediaControllerBase[Genre]):
 
     async def sync_media_item_genres(
         self, media_type: MediaType, media_id: str | int, genre_names: set[str]
-    ) -> None:
+    ) -> set[str]:
         """
         Sync genre mappings for a media item.
 
@@ -1125,6 +1281,7 @@ class GenreController(MediaControllerBase[Genre]):
         :param media_type: The type of media item being synced.
         :param media_id: The database ID of the media item.
         :param genre_names: Set of genre names from the provider.
+        :return: The genre names newly linked to the item.
         """
         media_id_int = int(media_id)
         gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
@@ -1188,6 +1345,7 @@ class GenreController(MediaControllerBase[Genre]):
                     },
                     allow_replace=True,
                 )
+        return {target_mappings[genre_id] for genre_id in to_add}
 
     def register_scheduled_scan_task(self) -> BackgroundTask:
         """Register the recurring genre mapping scan task."""
@@ -1240,6 +1398,117 @@ class GenreController(MediaControllerBase[Genre]):
             ),
             "last_scan_mapped": self._last_scan_mapped,
         }
+
+    async def _replace_thumbs(self, genre: Genre, thumbs: list[MediaItemImage]) -> None:
+        """Persist the genre's metadata with its thumb images replaced by the given ones."""
+        genre.metadata.images = (
+            UniqueList(
+                [
+                    *(img for img in genre.metadata.images or [] if img.type != ImageType.THUMB),
+                    *thumbs,
+                ]
+            )
+            or None
+        )
+        await self.mass.music.database.update(
+            self.db_table,
+            {"item_id": int(genre.item_id)},
+            {"metadata": serialize_to_json(genre.metadata)},
+        )
+
+    def _listing_query_parts(
+        self,
+        query_params: dict[str, Any],
+        hide_empty: bool | None = None,
+        media_type: MediaType | None = None,
+        content_type: str | None = None,
+    ) -> list[str]:
+        """
+        Return the SQL conditions of a genre listing; the defaults give the default listing.
+
+        :param query_params: Query params dict; the conditions' bound params are added to it.
+        :param hide_empty: See `library_items`.
+        :param media_type: See `library_items`.
+        :param content_type: See `library_items`.
+        """
+        # Random sampling reads the raw table, so excluded rows must be removed before LIMIT.
+        query_parts: list[str] = [f"{self.db_table}.is_excluded = 0"]
+        if content_type == "music":
+            # the music/general taxonomy is stored as a NULL content_type
+            query_parts.append(f"{self.db_table}.content_type IS NULL")
+        elif content_type is not None:
+            # restrict to a single taxonomy; composes (AND) with the media_type/hide_empty clause
+            query_parts.append(f"{self.db_table}.content_type IS :filter_content_type")
+            query_params["filter_content_type"] = content_type
+        if media_type is not None:
+            # media_type implies non-empty: return all genres (including non-default) that
+            # have at least one mapping for the requested type.
+            gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+            query_parts.append(
+                f"EXISTS(SELECT 1 FROM {gm} gm_mt "
+                f"WHERE gm_mt.genre_id = {self.db_table}.item_id "
+                "AND gm_mt.media_type = :filter_media_type)"
+            )
+            query_params["filter_media_type"] = media_type.value
+        elif hide_empty is None:
+            query_parts.append(f"{self.db_table}.translation_key IS NOT NULL")
+        elif hide_empty:
+            gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+            query_parts.append(
+                f"EXISTS(SELECT 1 FROM {gm} gm WHERE gm.genre_id = {self.db_table}.item_id)"
+            )
+        return query_parts
+
+    @staticmethod
+    async def _mapped_items[ItemCls: MediaItemType](
+        controller: MediaControllerBase[ItemCls],
+        genre_id: int,
+        limit: int,
+        offset: int,
+        *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        search: str | None = None,
+        random_seed: int | None = None,
+    ) -> list[ItemCls]:
+        """Return the library items of one media type that are mapped to a genre."""
+        if controller.media_type == MediaType.ARTIST and sort_field == SortField.ARTIST_NAME:
+            sort_field = SortField.NAME
+        sort_field, sort_direction = controller.resolve_sort(
+            sort_field, sort_direction, default=False
+        )
+        extra_join_parts: list[str] = []
+        if sort_field == SortField.ARTIST_NAME:
+            if controller.media_type == MediaType.TRACK:
+                extra_join_parts.extend(
+                    (
+                        "JOIN track_artists ON track_artists.track_id = tracks.item_id",
+                        "JOIN artists ON artists.item_id = track_artists.artist_id",
+                    )
+                )
+            elif controller.media_type == MediaType.ALBUM:
+                extra_join_parts.extend(
+                    (
+                        "JOIN album_artists ON album_artists.album_id = albums.item_id",
+                        "JOIN artists ON artists.item_id = album_artists.artist_id",
+                    )
+                )
+        query = (
+            f"EXISTS(SELECT 1 FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} gm "
+            f"WHERE gm.media_id = {controller.db_table}.item_id "
+            f"AND gm.media_type = '{controller.media_type.value}' AND gm.genre_id = :genre_id)"
+        )
+        return await controller.get_library_items_by_query(
+            search=search,
+            extra_query_parts=[query],
+            extra_query_params={"genre_id": genre_id},
+            extra_join_parts=extra_join_parts,
+            limit=limit,
+            offset=offset,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            random_seed=random_seed,
+        )
 
     @staticmethod
     def _get_genre_icon_metadata(
@@ -1333,7 +1602,6 @@ class GenreController(MediaControllerBase[Genre]):
                 "sort_name": item.sort_name,
                 "translation_key": item.translation_key,
                 "description": item.metadata.description if item.metadata else None,
-                "favorite": item.favorite,
                 "metadata": serialize_to_json(item.metadata),
                 "genre_aliases": serialize_to_json(aliases),
                 "play_count": 0,
@@ -1390,7 +1658,6 @@ class GenreController(MediaControllerBase[Genre]):
                 if overwrite
                 else cur_item.translation_key,
                 "description": description,
-                "favorite": update.favorite,
                 "metadata": serialize_to_json(metadata),
                 "genre_aliases": serialize_to_json(merged_aliases),
                 "search_name": create_safe_string(name, True, True),
@@ -1421,7 +1688,7 @@ class GenreController(MediaControllerBase[Genre]):
 
     async def _bulk_scan_media_genres(self) -> None:
         """
-        Bulk-scan all media items and rebuild genre mappings using CTE.
+        Bulk-scan all media items and rebuild genre mappings.
 
         Resolution is scoped per genre taxonomy (music / audiobook / podcast): for each bucket
         the genre names from that bucket's tables are resolved against — and created within —
@@ -1481,33 +1748,27 @@ class GenreController(MediaControllerBase[Genre]):
             if not raw_name_to_genres:
                 continue
 
-            # Build CTE with (raw_name, genre_id) pairs and INSERT mappings for this bucket's
+            # Build a lookup with (raw_name, genre_id) pairs and INSERT mappings for this bucket's
             # tables. One raw name can produce multiple rows when it maps to multiple genres.
-            cte_values = ", ".join(
-                f"(LOWER('{name.replace(chr(39), chr(39) + chr(39))}'), {gid})"
-                for name, gids in raw_name_to_genres.items()
-                for gid in gids
-            )
-            cte = f"WITH genre_lookup(raw_name, genre_id) AS (VALUES {cte_values})"
-
-            for table, media_type in tables:
-                full_query = (
-                    f"{cte} INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
-                    f"(genre_id, media_id, media_type, alias) "
-                    f"SELECT gl.genre_id, {table}.item_id, "
-                    f"'{media_type.value}', TRIM(g.value) "
-                    f"FROM {table}, "
-                    f"json_each(CASE WHEN json_valid({table}.metadata) "
-                    f"THEN json_extract({table}.metadata, '$.genres') END) AS g "
-                    f"JOIN genre_lookup gl ON gl.raw_name = LOWER(TRIM(g.value)) "
-                    f"WHERE TRIM(g.value) != '' "
-                    f"AND NOT EXISTS ("
-                    f"SELECT 1 FROM {excl} e "
-                    f"WHERE e.genre_id = gl.genre_id "
-                    f"AND e.media_id = {table}.item_id "
-                    f"AND e.media_type = '{media_type.value}')"
-                )
-                await db.execute(full_query)
+            async with genre_lookup_table(db, raw_name_to_genres) as genre_lookup:
+                for table, media_type in tables:
+                    full_query = (
+                        f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
+                        f"(genre_id, media_id, media_type, alias) "
+                        f"SELECT gl.genre_id, {table}.item_id, "
+                        f"'{media_type.value}', TRIM(g.value) "
+                        f"FROM {table}, "
+                        f"json_each(CASE WHEN json_valid({table}.metadata) "
+                        f"THEN json_extract({table}.metadata, '$.genres') END) AS g "
+                        f"JOIN {genre_lookup} gl ON gl.raw_name = LOWER(TRIM(g.value)) "
+                        f"WHERE TRIM(g.value) != '' "
+                        f"AND NOT EXISTS ("
+                        f"SELECT 1 FROM {excl} e "
+                        f"WHERE e.genre_id = gl.genre_id "
+                        f"AND e.media_id = {table}.item_id "
+                        f"AND e.media_type = '{media_type.value}')"
+                    )
+                    await db.execute(full_query)
             await db.commit()
 
         self.logger.info(
@@ -1582,7 +1843,7 @@ class GenreController(MediaControllerBase[Genre]):
         # even if they become unmapped/empty.
         excl = DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION
         await db.delete_where_query(
-            DB_TABLE_PLAYLOG,
+            DB_TABLE_MEDIA_PROGRESS,
             f"media_type = '{MediaType.GENRE.value}' "
             f"AND item_id IN ("
             f"  SELECT item_id FROM {DB_TABLE_GENRES} "
@@ -1597,8 +1858,7 @@ class GenreController(MediaControllerBase[Genre]):
             f")",
         )
         genres_before = await db.get_count(DB_TABLE_GENRES)
-        await db.delete_where_query(
-            DB_TABLE_GENRES,
+        empty_genres_where = (
             f"is_default = 0 "
             f"AND is_excluded = 0 "
             f"AND NOT EXISTS ("
@@ -1606,15 +1866,23 @@ class GenreController(MediaControllerBase[Genre]):
             f") "
             f"AND NOT EXISTS ("
             f"  SELECT 1 FROM {excl} WHERE {excl}.genre_id = {DB_TABLE_GENRES}.item_id"
-            f")",
+            f")"
         )
+        rows = await db.get_rows_from_query(
+            f"SELECT metadata FROM {DB_TABLE_GENRES} "
+            f"WHERE {empty_genres_where} "
+            f"AND metadata LIKE '%{CUSTOM_IMAGES_DIRNAME}/%'",
+            limit=0,
+        )
+        await db.delete_where_query(DB_TABLE_GENRES, empty_genres_where)
+        await self._delete_custom_images_of_rows(rows)
         genres_deleted = genres_before - await db.get_count(DB_TABLE_GENRES)
         if genres_deleted:
             self.logger.info("Genre scan: deleted %d empty non-default genres", genres_deleted)
 
     async def _bulk_scan_unmapped_genres(self) -> int:
         """
-        Scan only unmapped media items and create genre mappings using CTE.
+        Scan only unmapped media items and create genre mappings.
 
         Similar to _bulk_scan_media_genres but filters to items not yet in
         genre_media_item_mapping. Used by the incremental scanner after syncs.
@@ -1679,38 +1947,32 @@ class GenreController(MediaControllerBase[Genre]):
             for gid, new_aliases in genre_new_aliases.items():
                 await self._ensure_aliases(gid, new_aliases)
 
-            # Build CTE with n:n pairs and INSERT only for unmapped items
-            cte_values = ", ".join(
-                f"(LOWER('{name.replace(chr(39), chr(39) + chr(39))}'), {gid})"
-                for name, gids in raw_name_to_genres.items()
-                for gid in gids
-            )
-            cte = f"WITH genre_lookup(raw_name, genre_id) AS (VALUES {cte_values})"
-
-            for table, media_type in tables:
-                full_query = (
-                    f"{cte} INSERT OR REPLACE INTO {gm}"
-                    f"(genre_id, media_id, media_type, alias) "
-                    f"SELECT gl.genre_id, {table}.item_id, "
-                    f"'{media_type.value}', TRIM(g.value) "
-                    f"FROM {table}, "
-                    f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
-                    f"JOIN genre_lookup gl ON gl.raw_name = LOWER(TRIM(g.value)) "
-                    f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
-                    f"AND json_extract({table}.metadata, '$.genres') != '[]' "
-                    f"AND NOT EXISTS ("
-                    f"SELECT 1 FROM {gm} ex "
-                    f"WHERE ex.genre_id = gl.genre_id "
-                    f"AND ex.media_id = {table}.item_id "
-                    f"AND ex.media_type = '{media_type.value}' "
-                    f"AND ex.is_derived = 0) "
-                    f"AND NOT EXISTS ("
-                    f"SELECT 1 FROM {excl} e "
-                    f"WHERE e.genre_id = gl.genre_id "
-                    f"AND e.media_id = {table}.item_id "
-                    f"AND e.media_type = '{media_type.value}')"
-                )
-                await db.execute(full_query)
+            # Build a lookup with n:n pairs and INSERT only for unmapped items
+            async with genre_lookup_table(db, raw_name_to_genres) as genre_lookup:
+                for table, media_type in tables:
+                    full_query = (
+                        f"INSERT OR REPLACE INTO {gm}"
+                        f"(genre_id, media_id, media_type, alias) "
+                        f"SELECT gl.genre_id, {table}.item_id, "
+                        f"'{media_type.value}', TRIM(g.value) "
+                        f"FROM {table}, "
+                        f"json_each(json_extract({table}.metadata, '$.genres')) AS g "
+                        f"JOIN {genre_lookup} gl ON gl.raw_name = LOWER(TRIM(g.value)) "
+                        f"WHERE json_extract({table}.metadata, '$.genres') IS NOT NULL "
+                        f"AND json_extract({table}.metadata, '$.genres') != '[]' "
+                        f"AND NOT EXISTS ("
+                        f"SELECT 1 FROM {gm} ex "
+                        f"WHERE ex.genre_id = gl.genre_id "
+                        f"AND ex.media_id = {table}.item_id "
+                        f"AND ex.media_type = '{media_type.value}' "
+                        f"AND ex.is_derived = 0) "
+                        f"AND NOT EXISTS ("
+                        f"SELECT 1 FROM {excl} e "
+                        f"WHERE e.genre_id = gl.genre_id "
+                        f"AND e.media_id = {table}.item_id "
+                        f"AND e.media_type = '{media_type.value}')"
+                    )
+                    await db.execute(full_query)
             mapped_any = True
 
         if mapped_any:
@@ -1724,8 +1986,8 @@ class GenreController(MediaControllerBase[Genre]):
         """
         Propagate track genre mappings to albums and artists for filesystem provider instances.
 
-        Only runs when at least one filesystem_local or filesystem_smb provider instance has
-        the 'propagate_track_genres' config option enabled. Albums and artists that already
+        Only runs when at least one Local files provider instance has the
+        'propagate_track_genres' config option enabled. Albums and artists that already
         have their own genre metadata (e.g. from an NFO file) are skipped.
 
         Derived mappings are stored with is_derived=1 and rebuilt from scratch on each
@@ -1734,7 +1996,7 @@ class GenreController(MediaControllerBase[Genre]):
         """
         enabled_instance_ids: list[str] = []
         for p in self.mass.music.providers:
-            if p.domain in {"filesystem_local", "filesystem_smb"}:
+            if p.domain == "filesystem_local":
                 enabled = await self.mass.config.get_provider_config_value(
                     p.instance_id, "propagate_track_genres", default=False
                 )
@@ -1878,8 +2140,14 @@ class GenreController(MediaControllerBase[Genre]):
                     await self._ensure_aliases(genre_id, all_aliases)
                     if icon_metadata is not None:
                         current_md = json.loads(rows[0]["metadata"]) if rows[0]["metadata"] else {}
+                        current_images = current_md.get("images")
                         fresh_images = icon_metadata.to_dict().get("images")
-                        if current_md.get("images") != fresh_images:
+                        # never clobber a user-uploaded custom thumb with the builtin icon
+                        has_custom_thumb = any(
+                            self.mass.metadata.is_custom_image(MediaItemImage.from_dict(img))
+                            for img in current_images or []
+                        )
+                        if not has_custom_thumb and current_images != fresh_images:
                             current_md["images"] = fresh_images
                             await self.mass.music.database.update(
                                 DB_TABLE_GENRES,
@@ -1891,10 +2159,10 @@ class GenreController(MediaControllerBase[Genre]):
             # Stage new genre insert without committing yet (batch all in one transaction)
             cursor = await self.mass.music.database.execute(
                 f"INSERT INTO {DB_TABLE_GENRES}"
-                "(name, sort_name, translation_key, description, favorite, metadata, "
+                "(name, sort_name, translation_key, description, metadata, "
                 "genre_aliases, play_count, last_played, "
                 "search_name, search_sort_name, is_default, content_type) "
-                "VALUES (:name, :sort_name, :translation_key, :description, :favorite, "
+                "VALUES (:name, :sort_name, :translation_key, :description, "
                 ":metadata, :genre_aliases, :play_count, :last_played, "
                 ":search_name, :search_sort_name, :is_default, :content_type)",
                 {
@@ -1902,7 +2170,6 @@ class GenreController(MediaControllerBase[Genre]):
                     "sort_name": sort_name,
                     "translation_key": translation_key,
                     "description": None,
-                    "favorite": 0,
                     "metadata": serialize_to_json(icon_metadata.to_dict() if icon_metadata else {}),
                     "genre_aliases": serialize_to_json(all_aliases),
                     "play_count": 0,
@@ -2121,7 +2388,6 @@ class GenreController(MediaControllerBase[Genre]):
                     "name": name_value,
                     "sort_name": sort_name,
                     "description": None,
-                    "favorite": 0,
                     "metadata": serialize_to_json({}),
                     "genre_aliases": serialize_to_json([name_value]),
                     "play_count": 0,
@@ -2212,9 +2478,22 @@ class GenreController(MediaControllerBase[Genre]):
                 exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
             )
 
-    def _parse_summary_row(self, db_row: Mapping[str, Any]) -> GenreSummary:
+    async def _delete_custom_images_of_rows(self, rows: list[Mapping[str, Any]]) -> None:
+        """
+        Delete the custom image files (and cached variants) referenced by genre rows.
+
+        :param rows: Genre rows carrying a `metadata` JSON column.
+        """
+        for row in rows:
+            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+            for img in metadata.get("images") or []:
+                await self.mass.metadata.delete_custom_image(MediaItemImage.from_dict(img))
+
+    def _parse_summary_row(
+        self, db_row: Mapping[str, Any], hidden_sources: set[str]
+    ) -> GenreSummary:
         """Parse a raw summary db row into a GenreSummary object."""
-        item = cast("GenreSummary", super()._parse_summary_row(db_row))
+        item = cast("GenreSummary", super()._parse_summary_row(db_row, hidden_sources))
         # only overwrite the (name-derived) translation key when explicitly stored
         if translation_key := db_row["translation_key"]:
             item.translation_key = translation_key
@@ -2229,3 +2508,36 @@ class GenreController(MediaControllerBase[Genre]):
                 if create_safe_string(x, True, True) != own_name
             )
         return item
+
+    async def _library_track_candidates(
+        self, tracks: Sequence[Track]
+    ) -> dict[int, set[tuple[str, str]]]:
+        """Return the (provider, item id) of the given tracks by the id of their library track."""
+        candidates: dict[int, set[tuple[str, str]]] = {}
+        source_keys: dict[tuple[str, str], tuple[str, str]] = {}
+        for track in tracks:
+            key = (track.provider, track.item_id)
+            if track.provider == "library":
+                candidates.setdefault(int(track.item_id), set()).add(key)
+                continue
+            source_keys[key] = key
+            for mapping in track.provider_mappings:
+                source_keys[(mapping.provider_instance, mapping.item_id)] = key
+        if not source_keys:
+            return candidates
+        # the IN lists pair every instance with every item id, so match the exact pairs here
+        rows = await self.mass.music.database.get_rows_from_query(
+            "SELECT item_id, provider_instance, provider_item_id "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} WHERE media_type = :track "
+            "AND provider_instance IN :instances AND provider_item_id IN :item_ids",
+            {
+                "track": MediaType.TRACK.value,
+                "instances": sorted({instance for instance, _ in source_keys}),
+                "item_ids": sorted({item_id for _, item_id in source_keys}),
+            },
+            limit=0,
+        )
+        for row in rows:
+            if track_key := source_keys.get((row["provider_instance"], row["provider_item_id"])):
+                candidates.setdefault(int(row["item_id"]), set()).add(track_key)
+        return candidates

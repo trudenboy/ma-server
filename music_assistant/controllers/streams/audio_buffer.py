@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
@@ -21,16 +22,20 @@ from typing import TYPE_CHECKING, Any
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
+    PlaybackState,
+    StreamType,
     VolumeNormalizationMode,
 )
 from music_assistant_models.errors import AudioError
-from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.constants import (
+    BUFFER_INACTIVITY_TIMEOUT,
     BUFFER_SIZE_MAP,
     CONF_BUFFER_SIZE,
     CONF_BUFFER_SIZE_DEFAULT,
+    DSD_BUFFER_MAX_BYTES,
+    PLAYED_AUDIO_RETENTION,
     RADIO_BUFFER_SIZE,
     REALTIME_COLD_START_BANK,
     REALTIME_COLD_START_MAX_REMAINING,
@@ -44,6 +49,7 @@ from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
+    from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
@@ -59,6 +65,17 @@ ChunkCallback = Callable[[int, bytes], None]
 BUFFER_READY_TIMEOUT: Final[int] = 15
 
 
+def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
+    """
+    Return the position a buffer is read from for a stream that seeks into it.
+
+    :param seek_position_ms: The position the stream asks for in milliseconds.
+    :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
+    """
+    # align regular user seeks to 100ms steps to avoid rounding issues
+    return seek_position_ms if exact_seek else (seek_position_ms // 100) * 100
+
+
 class AudioBufferEOF(Exception):
     """Exception raised when the audio buffer reaches end-of-file."""
 
@@ -67,8 +84,51 @@ class AudioBufferDiscarded(Exception):
     """
     Raised when a passive (analysis) reader requests a chunk evicted from the retained window.
 
-    Means the reader is a full window behind playback, so its session is dropped.
+    Means the reader fell behind the played audio the buffer keeps, so its session is dropped.
     """
+
+
+class AudioNotWanted(Exception):
+    """Raised when a buffer is asked for whose audio nothing wants any more."""
+
+
+class BufferUser:
+    """
+    A party that waits for the audio of an AudioBuffer or reads it.
+
+    A buffer keeps its audio for as long as a user reads it or waits to read it.
+    """
+
+    def __init__(self, name: str, reads: bool = True) -> None:
+        """
+        Initialize BufferUser.
+
+        :param name: Who this is, for log lines.
+        :param reads: Whether this party reads the audio or waits to read it. False for one
+            that only waits for the audio to arrive, which keeps no buffer.
+        """
+        self.name = name
+        self.reads = reads
+        self._buffer: AudioBuffer | None = None
+
+    def attach(self, buffer: AudioBuffer) -> None:
+        """
+        Start using the given buffer, in place of the one used until now.
+
+        :param buffer: The buffer this party waits for or reads from here on.
+        """
+        if buffer is self._buffer:
+            return
+        previous, self._buffer = self._buffer, buffer
+        buffer._add_user(self)
+        if previous is not None:
+            previous._drop_user(self)
+
+    def release(self) -> None:
+        """Stop using the buffer. Safe to call more than once."""
+        previous, self._buffer = self._buffer, None
+        if previous is not None:
+            previous._drop_user(self)
 
 
 class AudioBuffer:
@@ -107,6 +167,8 @@ class AudioBuffer:
         self._ready_at_chunk = ready_threshold  # updated by get_buffer to account for seek
         self._chunks: deque[bytes] = deque()
         self._discarded_chunks = 0
+        # furthest chunk a playback reader has requested
+        self._read_position = 0
         self._lock = asyncio.Lock()
         self._data_available = asyncio.Condition(self._lock)
         self._space_available = asyncio.Condition(self._lock)
@@ -176,6 +238,16 @@ class AudioBuffer:
         """Return the chunk number of the oldest chunk still retained in the buffer."""
         return self._discarded_chunks
 
+    @property
+    def source_name(self) -> str:
+        """Return the name of the source that fills this buffer, for log lines."""
+        return self._source_name
+
+    @property
+    def users(self) -> tuple[str, ...]:
+        """Return the names of the parties that wait for this buffer's audio or read it."""
+        return tuple(user.name for user in self._users)
+
     # -- Public methods --
 
     def register_chunk_callback(self, callback: ChunkCallback) -> None:
@@ -227,9 +299,7 @@ class AudioBuffer:
         :param seek_position_ms: Starting position in milliseconds.
         :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
         """
-        if not exact_seek:
-            # align regular user seeks to 100ms steps to avoid rounding issues
-            seek_position_ms = (seek_position_ms // 100) * 100
+        seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
         # handle fractional seek: trim leading samples from the first chunk
         fractional_ms = seek_position_ms % 1000
@@ -239,17 +309,22 @@ class AudioBuffer:
             bytes_per_sample = (self.pcm_format.bit_depth // 8) * self.pcm_format.channels
             trim_bytes = samples_to_trim * bytes_per_sample
 
-        while True:
-            try:
-                self._last_access_time = time.time()
-                chunk = await self._get(chunk_number=chunk_number)
-                if trim_bytes > 0:
-                    chunk = chunk[trim_bytes:]
-                    trim_bytes = 0
-                yield chunk
-                chunk_number += 1
-            except AudioBufferEOF:
-                break
+        reader = BufferUser("reader")
+        reader.attach(self)
+        try:
+            while True:
+                try:
+                    self._last_access_time = time.time()
+                    chunk = await self._get(chunk_number=chunk_number)
+                    if trim_bytes > 0:
+                        chunk = chunk[trim_bytes:]
+                        trim_bytes = 0
+                    yield chunk
+                    chunk_number += 1
+                except AudioBufferEOF:
+                    break
+        finally:
+            reader.release()
 
     async def read_chunk_for_analysis(self, chunk_number: int) -> bytes:
         """
@@ -262,7 +337,7 @@ class AudioBuffer:
         :param chunk_number: Absolute chunk index to read.
         :raises AudioBufferEOF: the stream ended before this chunk.
         :raises AudioBufferDiscarded: the chunk has been evicted from the retained window (the
-            reader is a full window behind playback) or the buffer was torn down.
+            reader fell behind the played audio the buffer keeps) or the buffer was torn down.
         """
         async with self._data_available:
             while True:
@@ -298,13 +373,18 @@ class AudioBuffer:
         :param exact_seek: Preserve millisecond precision for the input buffer position.
         """
         needs_ffmpeg = bool(filter_params) or self.pcm_format != output_format
-
-        if not needs_ffmpeg:
-            async for chunk in self.get_raw_stream(
-                seek_position_ms=seek_position_ms, exact_seek=exact_seek
-            ):
+        stream = self.get_raw_stream(seek_position_ms=seek_position_ms, exact_seek=exact_seek)
+        if needs_ffmpeg:
+            stream = get_ffmpeg_stream(
+                audio_input=stream,
+                input_format=self.pcm_format,
+                output_format=output_format,
+                filter_params=filter_params,
+            )
+        # closed together with this stream, so its reader leaves the buffer right away
+        async with aclosing(stream):
+            async for chunk in stream:
                 yield chunk
-            return
 
         async for chunk in get_ffmpeg_stream(
             audio_input=self.get_raw_stream(
@@ -334,6 +414,8 @@ class AudioBuffer:
         self._source_name = source_name
 
         async def _fill_task() -> None:
+            # the producer reads the source for playback
+            set_request_priority(RequestPriority.HIGH)
             chunk_count = 0
             status = "running"
             try:
@@ -345,6 +427,10 @@ class AudioBuffer:
                         chunk_count += 1
                         await self._put(chunk)
                         await asyncio.sleep(0)
+                if self._cancelled:
+                    # given up before its source was opened, so it delivered nothing
+                    status = "released"
+                    return
                 await self._set_eof()
                 if on_complete is not None:
                     # isolated like the cancel callbacks in clear(): a failing
@@ -404,6 +490,7 @@ class AudioBuffer:
         async with self._lock:
             self._chunks = deque()
             self._discarded_chunks = 0
+            self._read_position = 0
             self._eof_received = False
             self._cancelled = True
             self._producer_error = None
@@ -413,7 +500,7 @@ class AudioBuffer:
             self._space_available.notify_all()
 
     @staticmethod
-    async def get_buffer(
+    async def get_buffer(  # noqa: PLR0913
         mass: MusicAssistant,
         streamdetails: StreamDetails,
         seek_position_ms: int = 0,
@@ -440,6 +527,8 @@ class AudioBuffer:
             all of its audio. Not called when an existing buffer is reused.
         :raises AudioError: If the buffer does not become ready, wrapping the typed
             producer error (e.g. ProviderStreamLimitError) when there is one.
+        :raises ProviderStreamLimitError: If a source in an unknown format can not get a
+            source-stream slot to detect that format within the timeout.
         """
         log_prefix = f"get_buffer[{reason}]" if reason else "get_buffer"
         # the producer may spend its source wait before the first byte arrives,
@@ -470,10 +559,11 @@ class AudioBuffer:
                     seek_position_ms,
                     existing_buffer._discarded_chunks,
                 )
-                if wait_ready:
-                    await existing_buffer._wait_until_ready(
-                        streamdetails, ready_timeout, log_prefix
-                    )
+                with existing_buffer._used_by(user, reason):
+                    if wait_ready:
+                        await existing_buffer._wait_until_ready(
+                            streamdetails, ready_timeout, log_prefix
+                        )
                 return existing_buffer
 
         # convert ms to seconds for get_media_stream (FFmpeg works in seconds)
@@ -559,16 +649,49 @@ class AudioBuffer:
             seek_position=buffer_seek_seconds,
             filter_params=None,
             source_wait_timeout=source_wait_timeout,
+            slot_holder=audio_buffer,
         )
 
         audio_buffer.fill(audio_source, source_name=streamdetails.uri, on_complete=on_complete)
 
-        if wait_ready:
-            await audio_buffer._wait_until_ready(streamdetails, ready_timeout, log_prefix)
+        audio_buffer.may_release = may_release
+        with audio_buffer._used_by(user, reason):
+            audio_buffer.fill(audio_source, source_name=streamdetails.uri, on_complete=on_complete)
+            if wait_ready:
+                await audio_buffer._wait_until_ready(streamdetails, ready_timeout, log_prefix)
 
         return audio_buffer
 
     # -- Private methods --
+
+    def _add_user(self, user: BufferUser) -> None:
+        """Add a party that waits for this buffer's audio or reads it."""
+        self._users.append(user)
+
+    def _drop_user(self, user: BufferUser) -> None:
+        """Remove a user, which gives the audio up when nothing needs it any more."""
+        self._users.remove(user)
+        self.release_if_unneeded()
+
+    @contextmanager
+    def _used_by(self, user: BufferUser | None, reason: str) -> Iterator[None]:
+        """
+        List who the buffer is for, for the duration of the context or beyond.
+
+        :param user: The party the buffer is for, which goes on using it afterwards.
+            Without one, a stand-in that only waits is listed until the context ends.
+        :param reason: Caller context, which names that stand-in.
+        """
+        if user is not None:
+            user.attach(self)
+            yield
+            return
+        waiter = BufferUser(reason or "waiting", reads=False)
+        waiter.attach(self)
+        try:
+            yield
+        finally:
+            waiter.release()
 
     async def _wait_until_ready(
         self, streamdetails: StreamDetails, ready_timeout: float, log_prefix: str
@@ -579,6 +702,7 @@ class AudioBuffer:
         :param streamdetails: Stream details currently referencing this buffer.
         :param ready_timeout: Maximum seconds to wait for enough buffered audio.
         :param log_prefix: Caller context for logging.
+        :raises AudioNotWanted: If the buffer gave its audio up because nothing needed it.
         """
         async with self._ready_wait_lock:
             if not self.ready.is_set():
@@ -603,6 +727,9 @@ class AudioBuffer:
                     if isinstance(producer_error, AudioError):
                         raise producer_error from err
                     raise AudioError("Timeout waiting for audio data") from (producer_error or err)
+            if self._release_task is not None:
+                # given up while this call waited for it
+                raise AudioNotWanted(streamdetails.uri)
             # ready was signaled but check if it was due to a producer error
             # (ready is also set by _notify_on_producer_error)
             if not self.has_error:
@@ -643,7 +770,7 @@ class AudioBuffer:
                 )
                 return
 
-            # wait for the consumer to free space when buffer is full
+            # wait for room when the buffer is full
             await self._wait_for_space()
 
             chunk_position = self._discarded_chunks + len(self._chunks)
@@ -703,7 +830,7 @@ class AudioBuffer:
         """
         Get one second of audio at the given chunk position.
 
-        Waits until the chunk is available. Discards old chunks when full.
+        Waits until the chunk is available.
 
         :raises AudioBufferEOF: If EOF is reached or the buffer was cleared.
         :raises AudioError: If the chunk has been discarded or the producer failed.
@@ -750,45 +877,62 @@ class AudioBuffer:
             )
             raise AudioError(msg)
 
+        if chunk_number > self._read_position:
+            # lets a producer blocked on a full window evict audio played long enough ago
+            self._read_position = chunk_number
+            self._space_available.notify_all()
+
         buffer_index = chunk_number - self._discarded_chunks
         while buffer_index >= len(self._chunks):
             if self._producer_error:
                 raise self._producer_error
             if self.cancelled or self._eof_received:
                 raise AudioBufferEOF
-            # if the buffer is full and we need a chunk that hasn't arrived yet,
-            # the producer is blocked waiting for space — evict to unblock it
-            if len(self._chunks) >= self.max_size_seconds:
-                self._chunks.popleft()
-                self._discarded_chunks += 1
-                buffer_index = chunk_number - self._discarded_chunks
-                self._space_available.notify_all()
-                continue
             await self._data_available.wait()
             buffer_index = chunk_number - self._discarded_chunks
 
-        result = self._chunks[buffer_index]
+        # another reader of this buffer can move playback on far enough to evict the chunk
+        # this one was waiting for
+        if buffer_index < 0:
+            msg = (
+                f"Chunk {chunk_number} has been discarded "
+                f"(buffer starts at {self._discarded_chunks})"
+            )
+            raise AudioError(msg)
+        return self._chunks[buffer_index]
 
-        # free space for the producer when buffer is at capacity,
-        # but only if the producer is still running and needs space
-        if (
-            len(self._chunks) >= self.max_size_seconds
-            and not self._eof_received
-            and self._producer_task
-            and not self._producer_task.done()
-        ):
-            self._chunks.popleft()
-            self._discarded_chunks += 1
-            self._space_available.notify_all()
-
-        return result
+    @property
+    def _retain_seconds(self) -> int:
+        """Return how many seconds of played audio a full window keeps for a skip back."""
+        # a fraction of the window, so most of it stays available for audio ahead
+        return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
 
     async def _wait_for_space(self) -> None:
-        """Wait until buffer has space. Must be called while holding _lock."""
+        """
+        Wait until buffer has space. Must be called while holding _lock.
+
+        A seekable buffer makes room by evicting audio played more than the retained
+        seconds ago, and otherwise waits for playback to move on.
+        """
         while len(self._chunks) >= self.max_size_seconds:
             if self._cancelled:
                 return
+            if self.mode == BufferMode.SEEKABLE and self._discarded_chunks < self._evict_floor():
+                self._chunks.popleft()
+                self._discarded_chunks += 1
+                continue
             await self._space_available.wait()
+
+    def _evict_floor(self) -> int:
+        """Return the oldest chunk a full seekable window must keep."""
+        read = self._read_position
+        keep_from = read
+        if self.playback_position and (position := self.playback_position(self)) is not None:
+            keep_from = min(read, int(position))
+        min_ahead = max(self._retain_seconds, self.max_size_seconds - 2 * self._retain_seconds, 1)
+        # the second term keeps room ahead of the reader however far it runs ahead of
+        # playback, so a reader waiting on the producer is never deadlocked
+        return max(keep_from - self._retain_seconds, read - self.max_size_seconds + min_ahead)
 
     def _attach_producer_task(self, task: asyncio.Task[Any]) -> None:
         """Attach a background task that fills the buffer."""
@@ -813,7 +957,7 @@ class AudioBuffer:
             self._inactivity_task = loop.create_task(self._monitor_inactivity())
 
     async def _monitor_inactivity(
-        self, inactivity_timeout: float = 300, check_interval: float = 30
+        self, inactivity_timeout: float = BUFFER_INACTIVITY_TIMEOUT, check_interval: float = 30
     ) -> None:
         """
         Clear the buffer once it has been inactive for inactivity_timeout seconds.

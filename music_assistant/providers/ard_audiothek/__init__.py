@@ -6,7 +6,8 @@ import asyncio
 import math
 import time
 from collections.abc import AsyncGenerator, Sequence
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -41,9 +42,9 @@ from music_assistant_models.media_items import (
     Radio,
     SearchResults,
 )
-from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.constants import CONF_PASSWORD
+from music_assistant.constants import CONF_PASSWORD, DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
@@ -80,7 +81,7 @@ if TYPE_CHECKING:
 
 # Config for login
 CONF_EMAIL = "email"
-CONF_TOKEN_BEARER = "token"
+CONF_TOKEN_BEARER = "token"  # noqa: S105 - config key
 CONF_EXPIRY_TIME = "token_expiry"
 CONF_USERID = "user_id"
 CONF_DISPLAY_NAME = "display_name"
@@ -206,10 +207,9 @@ class ARDAudiothek(MusicProvider):
             if self.token:
                 headers = {"Authorization": f"Bearer {self.token}"}
 
-            self._client = Client(
-                transport=_create_aiohttptransport(headers),
-                fetch_schema_from_transport=True,
-            )
+            # no schema is fetched: ARD checks each query itself, and the schema it
+            # publishes does not pass local validation
+            self._client = Client(transport=_create_aiohttptransport(headers))
             self._client_initialized = True
             self._client_token = self.token
 
@@ -419,16 +419,28 @@ class ARDAudiothek(MusicProvider):
         """
         Browse through the ARD Audiothek.
 
-        This supports browsing through Podcasts and Radio stations.
+        This supports browsing through Podcasts and Radio stations, by organization or by
+        category.
         :param path: The path to browse, (e.g. provider_id://artists).
         """
         part_parts = path.split("://")[1].split("/")
+        if part_parts[0] == BROWSE_CATEGORIES:
+            if len(part_parts) > 1 and part_parts[1]:
+                return await self.get_category_shows(part_parts[1])
+            return await self.get_categories(path)
         organization = part_parts[0] if part_parts else ""
         provider = part_parts[1] if len(part_parts) > 1 else ""
         radio_station = part_parts[2] if len(part_parts) > 2 else ""
 
         if not organization:
-            return await self.get_organizations(path)
+            categories = BrowseFolder(
+                item_id=BROWSE_CATEGORIES,
+                provider=self.domain,
+                path=path + BROWSE_CATEGORIES,
+                name="Categories",
+                translation_key=BROWSE_CATEGORIES,
+            )
+            return [categories, *await self.get_organizations(path)]
 
         if not provider:
             # list radios for specific organization
@@ -533,6 +545,8 @@ class ARDAudiothek(MusicProvider):
                 show_episode_query.variable_values = {"coreId": item_id}
                 result = (await session.execute(show_episode_query))["itemByCoreId"]
                 seek = True
+            else:
+                raise UnplayableMediaError(f"Unsupported media type: {media_type}")
 
         streams = result["audioList"]
         if len(streams) == 0:
@@ -548,7 +562,7 @@ class ARDAudiothek(MusicProvider):
             raise UnplayableMediaError("No stream exceeding the minimum bitrate available.")
         selected_stream = max(filtered_streams, key=lambda x: x["audioBitrate"])
 
-        return StreamDetails(
+        stream_details = StreamDetails(
             provider=self.domain,
             item_id=item_id,
             audio_format=AudioFormat(
@@ -560,6 +574,12 @@ class ARDAudiothek(MusicProvider):
             can_seek=seek,
             allow_seek=seek,
         )
+        if media_type == MediaType.RADIO:
+            # the queue asks for the metadata once playback runs, so the start waits for nothing
+            stream_details.stream_metadata_update_callback = self._update_stream_metadata
+            # the stream itself only names the program, the program service has the song
+            stream_details.data = {STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: True}
+        return stream_details
 
     @use_cache(3600 * 24 * 7)  # cache for 7 days
     async def get_organizations(self, path: str) -> list[BrowseFolder]:
@@ -593,6 +613,63 @@ class ARDAudiothek(MusicProvider):
             ]
 
         return organizations
+
+    @use_cache(3600 * 24 * 7)  # cache for 7 days
+    async def get_categories(self, path: str) -> list[BrowseFolder]:
+        """
+        Create a list of the categories of ARD Sounds.
+
+        :param path: The browse path of the categories folder.
+        """
+        async with await self.get_client() as session:
+            result = (await session.execute(editorial_categories_query))["editorialCategories"][
+                "nodes"
+            ]
+        categories = []
+        for category in result:
+            if not category["coreId"] or not (title := (category["title"] or "").strip()):
+                continue
+            image = None
+            if image_url := _category_image_url(category["image"]):
+                image = MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=image_url,
+                    provider=self.domain,
+                    remotely_accessible=True,
+                )
+            categories.append(
+                BrowseFolder(
+                    item_id=category["coreId"],
+                    provider=self.domain,
+                    path=path + "/" + category["coreId"],
+                    image=image,
+                    name=title,
+                )
+            )
+        return categories
+
+    @use_cache(3600 * 24)  # cache for 24 hours
+    async def get_category_shows(self, core_id: str) -> list[Podcast]:
+        """
+        Create a list of the shows in a category.
+
+        :param core_id: The core id of the category.
+        """
+        async with await self.get_client() as session:
+            editorial_category_shows_query.variable_values = {
+                "coreId": core_id,
+                "first": CATEGORY_SHOWS_LIMIT,
+            }
+            result = (await session.execute(editorial_category_shows_query))[
+                "editorialCategoryByCoreId"
+            ]
+        if not result:
+            raise MediaNotFoundError("Category not found.")
+        return [
+            _parse_podcast(self.domain, self.instance_id, show, show["coreId"])
+            for show in result["programSets"]["nodes"]
+            if show["coreId"] and show["items"]["totalCount"]
+        ]
 
     @use_cache(3600 * 24 * 7)  # cache for 7 days
     async def get_publication_services(self, path: str, core_id: str) -> list[BrowseFolder]:
@@ -823,7 +900,9 @@ def _parse_podcast(
     )
 
     podcast.metadata.description = podcast_query["synopsis"]
-    podcast.metadata.genres = {r["title"] for r in podcast_query["editorialCategoriesList"]}
+    podcast.metadata.genres = {r["title"] for r in podcast_query["editorialCategoriesList"]} or {
+        DEFAULT_AUDIOBOOK_PODCAST_GENRE
+    }
 
     podcast.metadata.add_image(create_media_image(domain, podcast_query["imagesList"]))
 
@@ -906,6 +985,7 @@ def _parse_podcast_episode(
 
     podcast_episode.metadata.add_image(create_media_image(domain, episode["imagesList"]))
     podcast_episode.metadata.description = episode["summary"]
+    podcast_episode.metadata.release_date = _publish_date(episode)
     return podcast_episode
 
 
@@ -925,6 +1005,16 @@ def create_media_image(domain: str, image_list: list[dict[str, str]]) -> MediaIt
         provider=domain,
         remotely_accessible=True,
     )
+
+
+def _category_image_url(image: dict[str, str | None] | None) -> str | None:
+    """Return the square picture of a category, or its wide one when it has no square one."""
+    if not image:
+        return None
+    url = image.get("url1X1") or image.get("url")
+    if not url:
+        return None
+    return url.replace("{width}", str(CATEGORY_IMAGE_WIDTH))
 
 
 def fix_url(url: str) -> str:

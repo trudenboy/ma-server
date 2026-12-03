@@ -15,8 +15,10 @@ from aiolibdatachannel import (
 )
 from cryptography.hazmat.primitives import serialization
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import CONF_CORE, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.webserver.remote_access import (
+    CONF_ENABLED,
+    CONF_KEY_MAIN,
     STARTUP_DELAY,
     TASK_ID_START_GATEWAY,
     RemoteAccessInfo,
@@ -24,6 +26,7 @@ from music_assistant.controllers.webserver.remote_access import (
 )
 from music_assistant.controllers.webserver.remote_access.gateway import (
     DATA_CHANNEL_CHUNK_SIZE,
+    DATA_CHANNEL_INBOUND_MAX_BYTES,
     HTTP_PROXY_CONCURRENCY,
     WebRTCGateway,
     WebRTCSession,
@@ -195,8 +198,9 @@ async def test_remote_access_skips_restart_after_mode_flap_settles() -> None:
 async def test_remote_access_gateway_uses_internal_sendspin_url(
     cert_pems: tuple[str, str],
 ) -> None:
-    """Bridge the Sendspin data channel to the locally reachable Sendspin server."""
+    """Bridge the Sendspin data channel to the Sendspin server's current local URL."""
     internal_url = "ws://127.0.0.1:8927/sendspin"
+    moved_url = "ws://127.0.0.1:9027/sendspin"
     manager = _create_remote_access_manager()
     manager._remote_id = "TEST-REMOTE-ID"
     cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
@@ -214,7 +218,11 @@ async def test_remote_access_gateway_uses_internal_sendspin_url(
         await manager._start_gateway_locked()
 
     assert manager.gateway is not None
-    assert manager.gateway.sendspin_url == internal_url
+    assert manager.gateway._sendspin_url_callback is not None
+    assert manager.gateway._sendspin_url_callback() == internal_url
+    # a Sendspin port change after the gateway started still reaches new sessions
+    cast("Mock", manager.webserver).internal_sendspin_url = moved_url
+    assert manager.gateway._sendspin_url_callback() == moved_url
 
 
 @pytest.mark.parametrize(
@@ -548,22 +556,28 @@ async def test_webrtc_gateway_handle_client_connected(cert_pems: tuple[str, str]
     """Test WebRTCGateway handles client-connected message."""
     cert_pem, key_pem = cert_pems
     mock_session = Mock()
+    fresh_ice_servers = [{"urls": "stun:fresh.example.com:3478"}]
     gateway = WebRTCGateway(
         http_session=mock_session,
         remote_id="TEST-REMOTE-ID",
         cert_pem=cert_pem,
         key_pem=key_pem,
+        ice_servers_callback=AsyncMock(return_value=fresh_ice_servers),
     )
+    signaling = _FakeSignaling()
+    gateway._signaling_ws = cast("aiohttp.ClientWebSocketResponse", signaling)
 
-    with patch.object(gateway, "_get_fresh_ice_servers", AsyncMock(return_value=[])):
-        message = {"type": "client-connected", "sessionId": "test-session"}
-        await gateway._handle_signaling_message(message)
+    message = {"type": "client-connected", "sessionId": "test-session"}
+    await gateway._handle_signaling_message(message)
 
-        # Session should be created
-        assert "test-session" in gateway.sessions
+    # Session should be created
+    assert "test-session" in gateway.sessions
+    assert signaling.messages == [
+        {"type": "session-ready", "sessionId": "test-session", "iceServers": fresh_ice_servers}
+    ]
 
-        # Cleanup
-        await gateway._close_session("test-session")
+    # Cleanup
+    await gateway._close_session("test-session")
 
 
 async def test_webrtc_gateway_handle_client_disconnected(cert_pems: tuple[str, str]) -> None:
@@ -1152,6 +1166,24 @@ async def test_handle_offer_answers_with_pinned_fingerprint(cert_pems: tuple[str
         assert _sha256_fingerprint(cert_pem) in fingerprint_line
     finally:
         await pc.close()
+
+
+async def test_sendspin_channel_dials_the_url_current_when_it_opens(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A sendspin channel reaches the Sendspin server on the port it moved to after startup."""
+    moved_url = "ws://127.0.0.1:9027/sendspin"
+    http_session = _FakeHttpSession()
+    sendspin_url = SENDSPIN_URL
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=lambda: sendspin_url)
+    sendspin_url = moved_url
+    _session, pc = _register_routed_session(gateway, "moved-sendspin-session")
+    pc.offer_channel(_FakeBidiChannel(label="sendspin"))
+    try:
+        await _wait_for(lambda: moved_url in http_session.websockets)
+        assert SENDSPIN_URL not in http_session.websockets
+    finally:
+        await gateway._close_session("moved-sendspin-session")
 
 
 @pytest.mark.parametrize(

@@ -17,8 +17,11 @@ from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS, PlaylistPlay
 from music_assistant.controllers.player_queues.constants import PLAY_REQUEST_RESOLVE_TIMEOUT
 
 if TYPE_CHECKING:
-    from music_assistant_models.enums import ContentType, PlaybackState
+    from contextlib import AbstractContextManager
+
+    from music_assistant_models.enums import ContentType
     from music_assistant_models.media_items import (
+        Album,
         BrowseFolder,
         MediaItemType,
         PlayableMediaItemType,
@@ -28,8 +31,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.controllers.player_queues.state import PlayerQueueData
     from music_assistant.models.player import Player
-
-_SortableT = TypeVar("_SortableT", bound=PlaylistPlayableItem)
 
 
 class CompareState(TypedDict):
@@ -70,10 +71,43 @@ class _PlayActionHost(Protocol):
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None: ...
 
+    def _drop_pending_step(self, queue_id: str) -> None: ...
 
+    def _show_play_action(
+        self, queue_id: str, *, while_playing: bool = False
+    ) -> AbstractContextManager[None]: ...
+
+
+@overload
 def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
     func: Callable[Concatenate[PlayActionHostT, P], Awaitable[R]],
-) -> Callable[Concatenate[PlayActionHostT, P], Coroutine[Any, Any, R]]:
+) -> Callable[Concatenate[PlayActionHostT, P], Coroutine[Any, Any, R | None]]: ...
+
+
+@overload
+def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
+    func: None = None,
+    *,
+    switched_off: SwitchedOffAction = SwitchedOffAction.REFUSE,
+    starts_unless_playing: bool = False,
+) -> Callable[
+    [Callable[Concatenate[PlayActionHostT, P], Awaitable[R]]],
+    Callable[Concatenate[PlayActionHostT, P], Coroutine[Any, Any, R | None]],
+]: ...
+
+
+def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
+    func: Callable[Concatenate[PlayActionHostT, P], Awaitable[R]] | None = None,
+    *,
+    switched_off: SwitchedOffAction = SwitchedOffAction.REFUSE,
+    starts_unless_playing: bool = False,
+) -> (
+    Callable[Concatenate[PlayActionHostT, P], Coroutine[Any, Any, R | None]]
+    | Callable[
+        [Callable[Concatenate[PlayActionHostT, P], Awaitable[R]]],
+        Callable[Concatenate[PlayActionHostT, P], Coroutine[Any, Any, R | None]],
+    ]
+):
     """
     Decorator for queue playback actions.
 
@@ -82,7 +116,16 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
     queue while the action runs.
     Uses an internal refcount so nested actions don't clear the flag prematurely.
 
-    :param func: The function to wrap.
+    :param func: The function to wrap (when used without parentheses).
+    :param switched_off: What the action does with a queue whose player is switched off at
+        its external power control (see SwitchedOffAction), handled before the locks are
+        taken: refused by default, ignored, powered on first for actions that start
+        playback, or run as is for actions that handle it themselves. An action that powers
+        such a player on also waits for the switched-off members of the group player it
+        starts: the queue's player itself, or the group that its playback goes to.
+    :param starts_unless_playing: The action makes a queue that does not play start playing
+        (a seek), so on such a queue it waits for the switched-off members of a group player
+        as well. A queue whose player itself is switched off is handled as switched_off says.
     """  # noqa: D401
 
     @functools.wraps(func)
@@ -117,7 +160,39 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                         self.on_player_update(player, {})
                     self.signal_update(queue_id)
 
-    return wrapper
+        return wrapper
+
+    # Support both @handle_play_action and @handle_play_action(switched_off=...)
+    if func is not None:
+        return decorator(func)
+    return decorator
+
+
+@asynccontextmanager
+async def play_request_deadline(translation_owner: str) -> AsyncIterator[None]:
+    """
+    Bound the resolution of what a play request plays to PLAY_REQUEST_RESOLVE_TIMEOUT.
+
+    A deadline that is already running around it is not extended.
+
+    :param translation_owner: The owner of the translated error.
+    :raises PlayerCommandFailed: When the deadline ran out; the body was cancelled.
+    """
+    timeout = asyncio.timeout(PLAY_REQUEST_RESOLVE_TIMEOUT)
+    try:
+        async with timeout:
+            yield
+    except TimeoutError as err:
+        # a timeout of the work itself is not the deadline
+        if not timeout.expired():
+            raise
+        msg = f"Resolving the media to play took longer than {PLAY_REQUEST_RESOLVE_TIMEOUT} seconds"
+        raise PlayerCommandFailed(
+            msg,
+            translation_key="play_request_timeout",
+            translation_owner=translation_owner,
+            translation_args=[PLAY_REQUEST_RESOLVE_TIMEOUT],
+        ) from err
 
 
 @asynccontextmanager
@@ -152,6 +227,11 @@ def is_dynamic_source(item: MediaItemType | BrowseFolder) -> TypeGuard[Playlist 
     return isinstance(item, Playlist | Radio) and item.is_dynamic
 
 
+def is_finite_radio(item: MediaItemType | BrowseFolder) -> TypeGuard[Radio]:
+    """Return True for a radio station with a fixed tracklist the queue plays out and ends."""
+    return isinstance(item, Radio) and not item.is_endless and not item.is_dynamic
+
+
 def find_dynamic_source(queue_data: PlayerQueueData) -> MediaItemType | None:
     """
     Return the queue's most recently added dynamic source, if it has one.
@@ -172,7 +252,13 @@ def has_dynamic_source(source_items: list[MediaItemType]) -> bool:
     return any(is_dynamic_source(item) for item in source_items)
 
 
-def build_queue_item(queue_id: str, media_item: PlayableMediaItemType) -> QueueItem:
+def build_queue_item(
+    queue_id: str,
+    media_item: PlayableMediaItemType,
+    *,
+    userid: str | None,
+    origin: QueueItemOrigin | None = None,
+) -> QueueItem:
     """
     Build a QueueItem for enqueueing, keeping its media item slim.
 
@@ -183,8 +269,12 @@ def build_queue_item(queue_id: str, media_item: PlayableMediaItemType) -> QueueI
 
     :param queue_id: The id of the queue the item is created for.
     :param media_item: The source media item to enqueue.
+    :param userid: The user a play of the item counts for; None for anonymous playback.
+    :param origin: Where the item was played from, when it was played from a container.
     """
     queue_item = QueueItem.from_media_item(queue_id, media_item)
+    queue_item.origin = origin
+    queue_item.userid = userid
     if isinstance(queue_item.media_item, Track):
         # the list-row artwork is already captured on QueueItem.image, so dropping the
         # track's metadata here does not lose anything the queue listing still needs
@@ -262,7 +352,7 @@ def interleave_groups[ItemT](groups: list[list[ItemT]]) -> list[ItemT]:
     for items in groups:
         total = len(items)
         for offset, item in enumerate(items):
-            positioned.append(((offset + random.random()) / total, item))
+            positioned.append(((offset + random.random()) / total, item))  # noqa: S311 - shuffle order
     positioned.sort(key=lambda entry: entry[0])
     return [item for _, item in positioned]
 
@@ -301,3 +391,11 @@ def space_by_artist(artist_sets: list[set[str]], *, preceding: set[str] | None =
         if not changed:
             break
     return order
+
+
+def _is_builtin_playlist(item: MediaItemType) -> bool:
+    """Return True if the item is a playlist Music Assistant keeps itself."""
+    return isinstance(item, Playlist) and (
+        item.provider == "builtin"
+        or any(mapping.provider_domain == "builtin" for mapping in item.provider_mappings)
+    )

@@ -50,6 +50,8 @@ def _manager() -> TapManager:
     provider.logger.getChild.return_value = Mock()
     manager = TapManager(provider)
     manager._schedule_beats = Mock()  # type: ignore[method-assign]
+    # no player, so a palette sync has nothing to fan out
+    manager.mass.players.get_player = Mock(return_value=None)  # type: ignore[method-assign]
     return manager
 
 
@@ -387,7 +389,6 @@ def test_reset_clears_pending() -> None:
 async def test_read_once_reads_whatever_is_buffered() -> None:
     """A cursor far ahead of the playhead still reads as long as the buffer already has it."""
     manager = _manager()
-    manager.provider.config.get_value.return_value = False  # type: ignore[attr-defined]
     tap = Tap("player-1")
     queue = Mock(corrected_elapsed_time=100.0, playback_speed=1.0)
     item = Mock(queue_item_id="item-1")

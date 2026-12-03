@@ -13,9 +13,10 @@ from datetime import datetime
 from enum import Enum
 from functools import cache
 from types import NoneType, UnionType
-from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Final, TypeVar, Union, get_args, get_origin, get_type_hints
 
 from mashumaro.exceptions import MissingField
+from music_assistant_models.api import ErrorResultMessage
 from music_assistant_models.media_items.media_item import MediaItem
 
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_dumps, json_loads
@@ -23,6 +24,9 @@ from music_assistant.helpers.util import try_parse_bool
 
 if TYPE_CHECKING:
     from music_assistant_models.auth import Scope
+    from music_assistant_models.errors import MusicAssistantError
+
+    from music_assistant.mass import MusicAssistant
 
 LOGGER = logging.getLogger(__name__)
 
@@ -73,9 +77,19 @@ class APICommandHandler:
     type_hints: dict[str, Any]
     target: Callable[..., Coroutine[Any, Any, Any] | AsyncGenerator[Any, Any]]
     authenticated: bool = True
-    required_scope: Scope | None = None  # None means any authenticated user
+    # a tuple lists scopes of which one suffices, None means any authenticated user
+    required_scope: Scope | tuple[Scope, ...] | None = None
     allow_impersonation: bool = False  # If True, the command accepts a 'user' argument
     alias: bool = False  # If True, this is an alias for backward compatibility
+
+    @property
+    def required_scope_label(self) -> str | None:
+        """Return the required scope(s) as text, None when any authenticated user may call."""
+        if self.required_scope is None:
+            return None
+        if isinstance(self.required_scope, tuple):
+            return " or ".join(str(scope) for scope in self.required_scope)
+        return str(self.required_scope)
 
     @classmethod
     def parse(
@@ -83,7 +97,7 @@ class APICommandHandler:
         command: str,
         func: Callable[..., Coroutine[Any, Any, Any] | AsyncGenerator[Any, Any]],
         authenticated: bool = True,
-        required_scope: Scope | None = None,
+        required_scope: Scope | tuple[Scope, ...] | None = None,
         allow_impersonation: bool = False,
         alias: bool = False,
     ) -> APICommandHandler:
@@ -93,8 +107,9 @@ class APICommandHandler:
         :param command: The command name/path.
         :param func: The function to handle the command.
         :param authenticated: Whether authentication is required (default: True).
-        :param required_scope: Scope required to execute the command,
-            None for any authenticated user.
+        :param required_scope: Scope required to execute the command, a tuple of scopes
+            of which the caller needs one, None for any authenticated user.
+            ``Scope.ALL`` (``*``) means administrators only.
         :param allow_impersonation: Whether the command accepts a 'user' argument
             to execute the command on behalf of another user (default: False).
         :param alias: Whether this is an alias for backward compatibility (default: False).
@@ -173,7 +188,7 @@ class APICommandHandler:
 def api_command(
     command: str,
     authenticated: bool = True,
-    required_scope: Scope | None = None,
+    required_scope: Scope | tuple[Scope, ...] | None = None,
     allow_impersonation: bool = False,
     alias: bool = False,
 ) -> Callable[[_F], _F]:
@@ -182,8 +197,9 @@ def api_command(
 
     :param command: The command name/path.
     :param authenticated: Whether authentication is required (default: True).
-    :param required_scope: Scope required to execute the command,
-        None means any authenticated user.
+    :param required_scope: Scope required to execute the command, a tuple of scopes
+        of which the caller needs one, None means any authenticated user.
+        ``Scope.ALL`` (``*``) means administrators only.
     :param allow_impersonation: Whether the command accepts a 'user' argument
         to execute the command on behalf of another user (default: False).
     :param alias: Whether this is a backward-compatible alias (default: False).
@@ -233,6 +249,61 @@ def parse_arguments(
                 name, value, value_type, default, allow_value_convert=True
             )
     return final_args
+
+
+def run_api_command(
+    mass: MusicAssistant, handler: APICommandHandler, args: Mapping[str, Any]
+) -> Any:
+    """
+    Call the handler of an API command, with the legacy player ids in its arguments resolved.
+
+    :param mass: The MusicAssistant instance.
+    :param handler: The handler of the command.
+    :param args: The arguments of the command, by name.
+    :return: What the handler returns, which may be a coroutine or an async generator.
+    """
+    return handler.target(**resolve_player_ids(mass, args))
+
+
+def api_error_message(message_id: str, error: MusicAssistantError) -> ErrorResultMessage:
+    """
+    Return the message that reports an error of a command to an API client.
+
+    :param message_id: The id of the command the error answers.
+    :param error: The error the command raised.
+    """
+    return ErrorResultMessage(
+        message_id,
+        error.error_code,
+        str(error) or error.__class__.__name__,
+        translation_key=error.translation_key,
+        translation_args=error.translation_args,
+        translation_owner=error.translation_owner,
+        data=error.data,
+    )
+
+
+def resolve_player_ids(mass: MusicAssistant, args: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Return the arguments of an API command with the legacy player ids in them resolved.
+
+    A player keeps answering to its legacy ids: in the arguments named in
+    PLAYER_ID_ARGUMENTS, each of them is replaced by the id of its player.
+
+    :param mass: The MusicAssistant instance.
+    :param args: The arguments of the command, by name.
+    """
+    resolved = dict(args)
+    for name in PLAYER_ID_ARGUMENTS.intersection(args):
+        value = args[name]
+        if isinstance(value, str):
+            resolved[name] = mass.players.resolve_player_id(value)
+        elif isinstance(value, list):
+            resolved[name] = [
+                mass.players.resolve_player_id(item) if isinstance(item, str) else item
+                for item in value
+            ]
+    return resolved
 
 
 def parse_utc_timestamp(datetime_string: str) -> datetime:
@@ -401,7 +472,7 @@ def _get_model_module_names() -> tuple[str, ...]:
                 music_assistant_models.__path__, prefix="music_assistant_models."
             )
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - importing a module can raise anything
         return ()
 
 
@@ -796,12 +867,15 @@ def _parse_union(
     if value is None and NoneType in sub_value_types:
         # an optional annotation with no value needs no further parsing
         return None
-    for sub_arg_type in sub_value_types:
-        # try them all until one succeeds
-        try:
-            return parse_value(name, value, sub_arg_type, allow_value_convert=allow_value_convert)
-        except KeyError, TypeError, ValueError, MissingField:
-            pass
+    # try them all strictly first, so an int matches `int` before `float` in a union,
+    # then retry with conversion so a JSON whole number is accepted for `float | None`
+    convert_passes = (False, True) if not allow_value_convert else (True,)
+    for convert in convert_passes:
+        for sub_arg_type in sub_value_types:
+            try:
+                return parse_value(name, value, sub_arg_type, allow_value_convert=convert)
+            except KeyError, TypeError, ValueError, MissingField:
+                pass
     # if we get to this point, all possibilities failed
     # find out if we should raise or log this
     err = f"Value of type {type(value)} is invalid for {name}, expected value of type {value_type}"

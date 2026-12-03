@@ -28,13 +28,15 @@ def _make_stream(
     :param group_members: The player's group_members (non-empty marks a sync leader).
     """
     player = MagicMock()
-    player.player_id = "apaabbccddeeff"
+    player.protocol_id = "apaabbccddeeff"
+    player.player.player_id = "plplayer0001"
     player.display_name = "Test Player"
     player.protocol = StreamingProtocol.AIRPLAY2
     player.group_members = group_members
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.logger = logging.getLogger("test.airplay.player")
     player.set_state_from_stream = MagicMock()
+    player.owner = player
 
     mass = MagicMock()
     mass.create_task = MagicMock()
@@ -42,6 +44,10 @@ def _make_stream(
     mass.players.cmd_set_members = MagicMock(return_value="set-members-coro")
     mass.players.get_player = MagicMock(return_value=None)
     player.provider.mass = mass
+    leader = MagicMock()
+    leader.group_members = ["leader", "apaabbccddeeff"]
+    leader.set_members = MagicMock(return_value="set-members-coro")
+    player.provider.get_protocol = MagicMock(side_effect={"leader": leader}.get)
     player.provider.logger = logging.getLogger("test.airplay.prov")
 
     stream = AirPlayStream(player)
@@ -69,8 +75,10 @@ async def test_crash_on_sync_leader_defers_idle_and_ungroups() -> None:
 
     await stream._stderr_reader()
 
-    mass.players.cmd_ungroup.assert_called_once_with(player.player_id)
-    mass.create_task.assert_called_once()
+    # the leadership of the player is the controller's to transfer
+    stream._leave_group.assert_called_once_with(player.player, "plplayer0001")  # type: ignore[attr-defined]
+    mass.players.cmd_ungroup.assert_not_called()
+    mass.create_task.assert_called_once_with("leave-group-coro")
     # Leader must NOT be forced idle here — that would dissolve the group.
     player.set_state_from_stream.assert_not_called()
 

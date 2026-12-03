@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,14 +11,20 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import UnsupportedFeaturedException
 
-from music_assistant.controllers.music.constants import RADIO_TRACK_MAX_DURATION_SECS
+from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
+from music_assistant.controllers.music.constants import (
+    DYNAMIC_RADIO_DYNAMIC_TARGET,
+    RADIO_TRACK_MAX_DURATION_SECS,
+)
+from music_assistant.helpers.track_filter import track_filter
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
 
 
-def _track(item_id: str, duration: int = 200) -> MagicMock:
+def _track(item_id: str, duration: int = 200, popularity: int | None = None) -> MagicMock:
     track = MagicMock()
     track.item_id = item_id
     track.provider = "test"
@@ -24,6 +32,7 @@ def _track(item_id: str, duration: int = 200) -> MagicMock:
     track.name = f"Track {item_id}"
     track.duration = duration
     track.media_type = MediaType.TRACK
+    track.metadata.popularity = popularity
     return track
 
 

@@ -21,7 +21,7 @@ from PIL import Image
 # mutagen 1.47 does not re-export UFID explicitly (fixed in 1.48, which dev pins)
 from mutagen.id3 import ID3, UFID  # type: ignore[attr-defined]
 
-from music_assistant.constants import UNKNOWN_ARTIST
+from music_assistant.constants import MASS_USER_AGENT, UNKNOWN_ARTIST
 from music_assistant.helpers import tags
 from music_assistant.helpers.tags import split_artists
 
@@ -211,7 +211,8 @@ async def test_parse_metadata_from_id3tags() -> None:
     _tags = await tags.async_parse_tags(filename)
     assert _tags.album == "MyAlbum"
     assert _tags.title == "MyTitle"
-    assert _tags.duration == 1.032
+    # FFmpeg versions differ on whether MP3 encoder delay/padding counts toward duration.
+    assert _tags.duration in (1.0, 1.032)
     assert _tags.album_artists == ("MyArtist",)
     assert _tags.artists == ("MyArtist", "MyArtist2")
     assert _tags.genres == ("Genre1", "Genre2")
@@ -282,6 +283,28 @@ async def test_parse_metadata_from_mp4tags() -> None:
     assert _tags.tags.get("artistsort") == ["MyArtist Sort"]
     assert _tags.tags.get("albumsort") == "MyAlbum Sort"
     assert _tags.tags.get("albumartistsort") == ["MyAlbumArtist Sort"]
+
+
+def test_parse_mp4_albumartist_tags() -> None:
+    """End-to-end test for proper albumartist tag handling in MP4."""
+    mock_tags = _create_mock_mp4_tags(
+        {
+            "aART": ["Artist A"],
+            "----:com.apple.iTunes:ALBUMARTISTS": [
+                b"Explicit Artist 1",
+                b"Explicit Artist 2",
+            ],
+        }
+    )
+
+    result = _parse_mp4_tags(mock_tags)
+
+    # Both tags are parsed. Precedence is handled at the AudioTags layer
+    assert result.get("albumartists") == ["Explicit Artist 1", "Explicit Artist 2"]
+    assert result.get("albumartist") == "Artist A"
+
+    # Plural gets precedence
+    assert _tags_with(result).album_artists == ("Explicit Artist 1", "Explicit Artist 2")
 
 
 def test_parse_metadata_from_apev2tags() -> None:
@@ -362,7 +385,7 @@ async def test_parse_metadata_from_filename() -> None:
     _tags = await tags.async_parse_tags(filename)
     assert _tags.album is None
     assert _tags.title == "MyTitle without Tags"
-    assert _tags.duration == 1.032
+    assert _tags.duration in (1.0, 1.032)
     assert _tags.album_artists == ()
     assert _tags.artists == ("MyArtist",)
     assert _tags.genres == ()
@@ -378,7 +401,7 @@ async def test_parse_metadata_from_invalid_filename() -> None:
     _tags = await tags.async_parse_tags(filename)
     assert _tags.album is None
     assert _tags.title == "test"
-    assert _tags.duration == 1.032
+    assert _tags.duration in (1.0, 1.032)
     assert _tags.album_artists == ()
     assert _tags.artists == (UNKNOWN_ARTIST,)
     assert _tags.genres == ()

@@ -282,8 +282,8 @@ class GoLibrespotBackend(SpotifyConnectBackend):
             # external_volume: don't let go-librespot attenuate the PCM — MA / the
             # target player owns the actual volume. We still receive 'volume'
             # events and push volume back so the Spotify app slider stays in sync.
-            # No initial_volume: go-librespot ignores it with external_volume set;
-            # the provider pushes the player's volume instead.
+            # No initial_volume: the provider pushes the player's volume once a
+            # session starts.
             "external_volume": True,
             "volume_steps": VOLUME_STEPS,
             # normalisation is applied by go-librespot itself (-14 LUFS target);
@@ -347,7 +347,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                     self.logger.debug("[%s] %s", self.name, line)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any daemon failure leads to a restart
                 self.logger.warning("go-librespot daemon error [%s]: %s", self.name, err)
             finally:
                 if proc:
@@ -391,7 +391,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 await self._client.listen_events(self._handle_event)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any drop is retried
                 self.logger.debug("go-librespot events websocket dropped: %s", err)
             if not self._stop_called:
                 await asyncio.sleep(2)
@@ -456,8 +456,8 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                     artist=artists[0] if artists else None,
                     album=data.get("album_name"),
                     image_url=data.get("album_cover_url"),
-                    duration=duration_ms // 1000 if duration_ms else None,
-                    position=int(data.get("position", 0)) // 1000,
+                    duration=duration_ms / 1000 if duration_ms else None,
+                    position=int(data.get("position", 0)) / 1000,
                 ),
             )
         if event_type == "seek":
@@ -465,7 +465,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 BackendEventType.POSITION,
                 context_uri=context_uri,
                 track_uri=track_uri,
-                position=int(data.get("position", 0)) // 1000,
+                position=int(data.get("position", 0)) / 1000,
             )
         if event_type == "volume" and data.get("value") is not None:
             # translate the daemon's 0..max scale to a 0-100 percentage
@@ -475,5 +475,15 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 context_uri=context_uri,
                 track_uri=track_uri,
                 volume=int(int(data["value"]) / int(max_value) * 100),
+            )
+        if event_type == "playback_error":
+            # stage 'session': the daemon lost its Spotify session for good
+            if data.get("stage") == "session":
+                return BackendEvent(BackendEventType.CONNECTION_LOST)
+            return BackendEvent(
+                BackendEventType.ERROR,
+                context_uri=context_uri,
+                track_uri=track_uri,
+                error=data.get("message"),
             )
         return BackendEvent(BackendEventType.OTHER, context_uri=context_uri, track_uri=track_uri)

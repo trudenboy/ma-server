@@ -1,4 +1,4 @@
-"""Tests for the HEOS player."""
+"""Tests for the HEOS protocol."""
 
 from __future__ import annotations
 
@@ -9,8 +9,14 @@ from music_assistant_models.enums import MediaType, PlaybackState
 from pyheos import PlayState as HeosPlayState
 from pyheos import const as heos_const
 
-from music_assistant.models.player import PlayerMedia
+from music_assistant.constants import PlaybackQuality
+from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.heos.player import HeosPlayer
+from tests.common import MockProvider, attach_mock, mock_player_mass
+
+HIRES_SAMPLE_RATES = [
+    (sr, bd) for sr in (44100, 48000, 88200, 96000, 176400, 192000) for bd in (16, 24)
+]
 
 HIRES_SAMPLE_RATES = [
     (sr, bd) for sr in (44100, 48000, 88200, 96000, 176400, 192000) for bd in (16, 24)
@@ -58,7 +64,7 @@ def test_url_stream_now_playing_preserves_ma_media_while_ma_controls() -> None:
 
     See https://github.com/music-assistant/support/issues/5614
     """
-    player = _make_player(_url_stream_now_playing())
+    protocol = _make_player(_url_stream_now_playing())
     correct_media = PlayerMedia(
         uri="http://ma/stream/foo",
         media_type=MediaType.TRACK,
@@ -66,18 +72,18 @@ def test_url_stream_now_playing_preserves_ma_media_while_ma_controls() -> None:
         artist="Real Artist",
         album="Real Album",
     )
-    player._attr_current_media = correct_media
-    player._ma_controls_playback = True
+    protocol._attr_current_media = correct_media
+    protocol._ma_controls_playback = True
     # Stale: a previous external source is still the recorded active source.
-    player._attr_active_source = "external_radio"
+    protocol._attr_active_source = "external_radio"
 
-    player._update_player_current_media()
+    protocol._update_player_current_media()
 
     # MA's correct media is preserved; the bogus "Url Stream" did not clobber it.
-    assert player._attr_current_media is correct_media
-    assert player._attr_current_media.title == "Real Track"
+    assert protocol._attr_current_media is correct_media
+    assert protocol._attr_current_media.title == "Real Track"
     # Playback control was not latched away to the phantom external source.
-    assert player._ma_controls_playback is True
+    assert protocol._ma_controls_playback is True
 
 
 def test_external_source_now_playing_still_updates_media() -> None:
@@ -86,13 +92,13 @@ def test_external_source_now_playing_still_updates_media() -> None:
     now_playing.source_id = 9999  # an external source, not MA's local stream
     now_playing.song = "External Track"
     now_playing.artist = "External Artist"
-    player = _make_player(now_playing)
-    player._attr_current_media = PlayerMedia(
+    protocol = _make_player(now_playing)
+    protocol._attr_current_media = PlayerMedia(
         uri="http://ma/stream/foo", media_type=MediaType.TRACK, title="MA Track"
     )
-    player._ma_controls_playback = True
-    player._attr_active_source = player.player_id
+    protocol._ma_controls_playback = True
+    protocol._attr_active_source = protocol.protocol_id
 
-    player._update_player_current_media()
+    protocol._update_player_current_media()
 
     assert player._attr_current_media.title == "External Track"

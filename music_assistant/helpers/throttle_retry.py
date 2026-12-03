@@ -1,19 +1,32 @@
-"""Context manager using asyncio_throttle that catches and re-raises RetriesExhausted."""
+"""
+Rate limiting and retries for calls to external services.
+
+Holds the request priorities, the Throttler that rate limits by priority, the
+ThrottlerManager that adds a server-imposed cooldown and retry settings to it, the
+throttle_with_retries decorator that runs a method through a ThrottlerManager and retries
+it, and helpers for Retry-After headers and rate limit messages.
+"""
 
 import asyncio
 import functools
+import itertools
 import logging
+import math
 import random
 import time
+from bisect import insort
 from collections import deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+from enum import IntEnum
 from types import TracebackType
 from typing import Any, Concatenate, Protocol
 
 from music_assistant_models.errors import (
+    MusicAssistantError,
     RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
@@ -24,7 +37,31 @@ from music_assistant.helpers.datetime import utc
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.throttle_retry")
 
-BYPASS_THROTTLER: ContextVar[bool] = ContextVar("BYPASS_THROTTLER", default=False)
+# the keys of the rate limit messages, see rate_limit_translation
+RATE_LIMIT_TRANSLATION_KEYS = frozenset(
+    {RateLimited.translation_key, "rate_limited_minutes", "rate_limited_hours"}
+)
+
+
+class RequestPriority(IntEnum):
+    """Priority of a request that asks a throttler for a slot."""
+
+    LOW = 0  # background work: library sync, metadata scans, cache refreshes
+    NORMAL = 1  # a user action: browsing, searching, opening an item
+    HIGH = 2  # playback
+
+
+# a request made without a priority set counts as a user action
+REQUEST_PRIORITY: ContextVar[RequestPriority] = ContextVar(
+    "REQUEST_PRIORITY", default=RequestPriority.NORMAL
+)
+
+# share of the rate limit low priority requests may use,
+# the rest is headroom for user actions and playback
+LOW_PRIORITY_SHARE = 0.5
+
+# a wait at or below this many seconds counts as no wait, guards against float rounding
+_WAIT_EPSILON = 1e-9
 
 # Cap exponential backoff to prevent absurd wait times
 MAX_BACKOFF = 120
@@ -55,13 +92,42 @@ def parse_retry_after(value: str | None) -> int:
         return 0
 
 
+def is_rate_limit_error(error: BaseException) -> bool:
+    """
+    Return whether a failed call was rate limited by the server.
+
+    :param error: The error the call failed with.
+    """
+    # a rate limit the retry helper gave up on arrives as RetriesExhausted, which carries
+    # the limit over as its translation key alone
+    return isinstance(error, RateLimited) or (
+        isinstance(error, MusicAssistantError)
+        and error.translation_key in RATE_LIMIT_TRANSLATION_KEYS
+    )
+
+
+def rate_limit_translation(wait: float) -> tuple[str, list[int]]:
+    """
+    Return the translation key and arguments of a rate limit message that names the wait.
+
+    A wait of a minute or less gets the generic message, which does not name it.
+
+    :param wait: Seconds until the rate limit is lifted.
+    """
+    if wait <= 60:
+        return "rate_limited", []
+    if wait < 7200:
+        return "rate_limited_minutes", [math.ceil(wait / 60)]
+    return "rate_limited_hours", [round(wait / 3600)]
+
+
 class Throttler:
     """
-    asyncio_throttle (https://github.com/hallazzang/asyncio-throttle).
+    Rate limiter that grants at most rate_limit slots within any period.
 
-    With improvements:
-    - Accurate sleep without "busy waiting" (PR #4)
-    - Return the delay caused by acquire()
+    Requests are served by priority and, within the same priority, in order of arrival.
+    Low priority requests may use only LOW_PRIORITY_SHARE of the rate limit and are
+    spread evenly over the period, so user actions and playback always find headroom.
     """
 
     def __init__(self, rate_limit: int, period: float = 1.0) -> None:
@@ -69,22 +135,42 @@ class Throttler:
         self.rate_limit = rate_limit
         self.period = period
         self._task_logs: deque[float] = deque()
+        self._last_low_grant: float | None = None
+        self._waiters: list[_Waiter] = []
+        self._sequence = itertools.count()
 
-    async def acquire(self) -> float:
-        """Acquire a free slot from the Throttler, returns the throttled time."""
-        cur_time = time.monotonic()
-        start_time = cur_time
-        while True:
-            self._flush()
-            if len(self._task_logs) < self.rate_limit:
-                break
-            # sleep the exact amount of time until the oldest task can be flushed
-            time_to_release = self._task_logs[0] + self.period - cur_time
-            await asyncio.sleep(time_to_release)
-            cur_time = time.monotonic()
+    async def acquire(self, priority: RequestPriority | None = None) -> float:
+        """
+        Acquire a free slot from the Throttler, returns the throttled time.
 
-        self._task_logs.append(cur_time)
-        return cur_time - start_time  # exactly 0 if not throttled
+        :param priority: Priority of the request, None for the priority of the current context.
+        """
+        if priority is None:
+            priority = current_priority()
+        waiter = _Waiter(priority, next(self._sequence))
+        insort(self._waiters, waiter, key=_Waiter.sort_key)
+        start_time = now = time.monotonic()
+        try:
+            while True:
+                # only the first waiter in line may take a slot, the others wait their turn
+                if self._waiters[0] is not waiter:
+                    waiter.turn.clear()
+                    await waiter.turn.wait()
+                    now = time.monotonic()
+                    continue
+                delay = self._time_until_free(priority, now)
+                if delay <= _WAIT_EPSILON:
+                    break
+                await asyncio.sleep(delay)
+                now = time.monotonic()
+        finally:
+            self._waiters.remove(waiter)
+            if self._waiters:
+                self._waiters[0].turn.set()
+        self._task_logs.append(now)
+        if priority is RequestPriority.LOW:
+            self._last_low_grant = now
+        return now - start_time  # exactly 0 if not throttled
 
     async def __aenter__(self) -> float:
         """Wait until the lock is acquired, return the time delay."""
@@ -98,24 +184,61 @@ class Throttler:
     ) -> bool | None:
         """Nothing to do on exit."""
 
-    def _flush(self) -> None:
-        now = time.monotonic()
-        while self._task_logs:
-            if now - self._task_logs[0] > self.period:
-                self._task_logs.popleft()
-            else:
-                break
+    def _time_until_free(self, priority: RequestPriority, now: float) -> float:
+        """Return the seconds until a request of the given priority may take a slot."""
+        # a slot stops counting once a full period has passed since it was granted
+        while self._task_logs and self._task_logs[0] + self.period - now <= _WAIT_EPSILON:
+            self._task_logs.popleft()
+        low_share = self.rate_limit * LOW_PRIORITY_SHARE
+        limit = max(1, int(low_share)) if priority is RequestPriority.LOW else self.rate_limit
+        delay = 0.0
+        if (excess := len(self._task_logs) - limit) >= 0:
+            delay = self._task_logs[excess] + self.period - now
+        if priority is RequestPriority.LOW and self._last_low_grant is not None:
+            # the pacer spreads the low priority share evenly over the period
+            delay = max(delay, self._last_low_grant + self.period / low_share - now)
+        return delay
 
 
 class ThrottlerManager:
-    """Throttler manager that extends asyncio Throttle by retrying."""
+    """
+    Rate limiter with a shared cooldown and the retry settings of throttle_with_retries.
+
+    Take a slot with acquire(), or decorate a method with throttle_with_retries to also
+    retry it. A cooldown, set when the server rate limits a call, makes the calls that
+    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME.
+    """
 
     def __init__(
-        self, rate_limit: int, period: float = 1, retry_attempts: int = 5, initial_backoff: int = 5
+        self,
+        rate_limit: int,
+        period: float = 1,
+        retry_attempts: int = 5,
+        initial_backoff: int = 5,
+        low_priority_retry_attempts: int | None = None,
+        foreground_waits_out_cooldown: bool = True,
     ):
-        """Initialize the AsyncThrottledContextManager."""
+        """
+        Initialize the ThrottlerManager.
+
+        :param rate_limit: Number of requests allowed per period.
+        :param period: Length of the period in seconds.
+        :param retry_attempts: Attempts a call gets, the first one included.
+        :param initial_backoff: Seconds before the first retry, doubled for each next one
+            up to MAX_BACKOFF. A wait the server asks for takes its place, a rate limited
+            call waits the longer of the two.
+        :param low_priority_retry_attempts: Attempts a low priority call gets, None for
+            retry_attempts.
+        :param foreground_waits_out_cooldown: Whether a call that is not background work
+            waits out a short cooldown. False when such a call can be served elsewhere
+            meanwhile: it then fails on any cooldown instead of waiting.
+        """
         self.retry_attempts = retry_attempts
+        self.low_priority_retry_attempts = (
+            retry_attempts if low_priority_retry_attempts is None else low_priority_retry_attempts
+        )
         self.initial_backoff = initial_backoff
+        self._foreground_waits_out_cooldown = foreground_waits_out_cooldown
         self.throttler = Throttler(rate_limit, period)
         self._cooldown_until: float = 0.0
 
@@ -211,9 +334,14 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
     """Call async function using the throttler with retries."""
 
     @functools.wraps(func)
-    async def wrapper(self: ProviderT, *args: P.args, **kwargs: P.kwargs) -> R:
+    async def wrapper(self: ProviderT, /, *args: P.args, **kwargs: P.kwargs) -> R:
         """Call async function using the throttler with retries."""
         throttler = self.throttler
+        attempts = (
+            throttler.low_priority_retry_attempts
+            if current_priority() is RequestPriority.LOW
+            else throttler.retry_attempts
+        )
         exp_backoff = throttler.initial_backoff
         async with throttler.acquire() as delay:
             if delay != 0:

@@ -47,7 +47,6 @@ from music_assistant.providers.sendspin.constants import (
     CONNECT_METHOD_UNPAIRED_WITHOUT_INPUT,
     PAIR_METHOD_DYNAMIC_PIN,
     PAIR_METHOD_PIN,
-    PAIR_METHOD_STATIC_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
@@ -152,6 +151,8 @@ class _FakeApi:
         self.info_or_none = SimpleNamespace(
             supported_pair_methods=_offer(methods),
             unpaired_access=SimpleNamespace(enabled=unpaired_access),
+            # An older source without line_sense, so the flow has no autostart step.
+            source_support=SimpleNamespace(features=None),
         )
         self.connection_security: Any = SimpleNamespace(psk_category=psk_category)
         self.active_roles = active_roles
@@ -172,7 +173,7 @@ class _FakePairingStore:
     async def record_by_client_id(self, client_id: str) -> Any:
         return self.record
 
-    async def trusted_unpaired(self, client_id: str) -> Any:
+    async def unpaired_approval(self, client_id: str) -> Any:
         return self.trusted
 
 
@@ -346,8 +347,8 @@ async def _wait_step(
     return cast("SetupFlowStep", await _wait_for(_match))
 
 
-async def test_select_method_pin_gesture_submit_success() -> None:
-    """Select PIN, wait through the gesture, submit the PIN, succeed, and finish with {}."""
+async def test_pin_gesture_submit_success() -> None:
+    """Wait through the gesture, submit the PIN, succeed, and finish with {}."""
     collected: dict[str, Any] = {}
 
     async def finish(_s: SetupSession, values: dict[str, Any]) -> dict[str, str]:
@@ -360,16 +361,6 @@ async def test_select_method_pin_gesture_submit_success() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="select_method")
-    assert {option.value for option in step.entries[0].options} == {
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    }
-    # the method is rendered as an expanded (radio) list with nothing preselected
-    assert step.entries[0].expanded_options is True
-    assert step.entries[0].default_value is None
-    session.handle_submit({CONF_PAIRING_METHOD: PAIR_METHOD_DYNAMIC_PIN})
-
     await _wait_step(session, step_type=FlowStepType.PROGRESS, step_id="awaiting_gesture")
     assert provider.session is not None
     provider.session.pin_request_event.set()
@@ -505,13 +496,12 @@ async def test_trusted_unpaired_pin_mismatch_still_retries() -> None:
         unpaired_access=True,
     )
     provider = _FakeProvider(api, submit_outcomes=["retry", "success"], trusted=object())
-    session, mass = _make_session(_ok_finish)
+    session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
     # trusted-unpaired devices are not offered the unpaired option again
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
-    assert not any(s.step_id == "select_method" for s in _published_steps(mass))
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
@@ -728,7 +718,7 @@ async def test_consent_opting_into_pairing_pairs_instead() -> None:
 def _attach_mass(player: SendspinBasePlayer, *, dismissed: bool = False) -> mock.MagicMock:
     """Give a bare test player the mass surface the approval paths touch."""
     player.mass = mock.MagicMock()
-    player.mass.config.get_raw_player_config_value = mock.Mock(return_value=dismissed)
+    player.mass.config.get_protocol_value = mock.Mock(return_value=dismissed)
     player.mass.config.save_player_config = mock.AsyncMock()
     player.update_state = mock.Mock()  # type: ignore[method-assign, misc]
     return player.mass
@@ -803,25 +793,64 @@ async def test_opting_into_pairing_for_the_input_offers_only_pair_methods() -> N
     provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
     session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
-    _attach_mass(player)
+    mass = _line_sense_combo(api, player)
+    session.context.values[CONF_SOURCE_AUTOSTART_TARGET] = "kitchen"
 
     task = asyncio.create_task(player.run_setup_flow(session))
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
     session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
 
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="select_method")
-    assert {option.value for option in step.entries[0].options} == {
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    }
-    session.handle_submit({CONF_PAIRING_METHOD: PAIR_METHOD_DYNAMIC_PIN})
-
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
-    session.handle_submit({CONF_PAIRING_PIN: "123456"})
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="source_autostart")
+    assert step.entries[0].value == "kitchen"
+    session.handle_submit({CONF_SOURCE_AUTOSTART_TARGET: "client-1"})
 
     await _wait_for(lambda: session.finished)
     await task
-    assert provider.submitted_pins == ["123456"]
+    mass.config.set_protocol_value.assert_called_with(
+        "client-1", CONF_SOURCE_AUTOSTART_TARGET, None
+    )
+    assert session.finish_step_id == FINISH_STEP_SILENT
+
+
+async def test_declining_the_input_skips_line_in_autostart() -> None:
+    """A declined input never plays, so its autostart target is not asked for."""
+    api = _combo_api_with_pending_source()
+    provider = _FakeProvider(api)
+    session, mass = _make_session(_ok_finish)
+    player = _make_player(api, provider)
+    _line_sense_combo(api, player)
+
+    task = asyncio.create_task(player.run_setup_flow(session))
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
+    session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_UNPAIRED_WITHOUT_INPUT})
+
+    await _wait_for(lambda: session.finished)
+    await task
+    assert "source_autostart" not in {step.step_id for step in _published_steps(mass)}
+
+
+async def test_pairing_a_line_sensing_device_offers_line_in_autostart() -> None:
+    """Pairing carries the input, so a line-sensing device picks its autostart target after."""
+    api = _combo_api_with_pending_source()
+    provider = _FakeProvider(api)
+    session, _mass = _make_session(_ok_finish)
+    player = _make_player(api, provider)
+    mass = _line_sense_combo(api, player)
+
+    task = asyncio.create_task(player.run_setup_flow(session))
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
+    session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    session.handle_submit({CONF_PAIRING_PIN: "123456"})
+
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="source_autostart")
+    session.handle_submit({CONF_SOURCE_AUTOSTART_TARGET: "kitchen"})
+
+    await _wait_for(lambda: session.finished)
+    await task
+    mass.config.set_protocol_value.assert_called_once_with(
+        "client-1", CONF_SOURCE_AUTOSTART_TARGET, "kitchen"
+    )
 
 
 async def test_paired_device_aborts_as_already_paired() -> None:
@@ -1119,14 +1148,10 @@ def test_pairing_method_options_derivation() -> None:
     )
     provider_single = _FakeProvider(api_single)
     player_single = _make_player(api_single, provider_single)
-    assert player_single._pairing_method_options(cast("SendspinProvider", provider_single)) == [
-        PAIR_METHOD_PIN
-    ]
+    assert player_single._pairing_method() == PAIR_METHOD_PIN
 
     # A token-only device goes directly to the token entry form.
     api_token = _FakeApi([_desc(PairMethod.PAIRING_PSK)], unpaired_access=True)
     provider_token = _FakeProvider(api_token)
     player_token = _make_player(api_token, provider_token)
-    assert player_token._pairing_method_options(cast("SendspinProvider", provider_token)) == [
-        PAIR_METHOD_TOKEN
-    ]
+    assert player_token._pairing_method() == PAIR_METHOD_TOKEN

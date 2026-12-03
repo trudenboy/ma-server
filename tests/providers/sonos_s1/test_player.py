@@ -13,6 +13,9 @@ from music_assistant.providers.sonos_s1.constants import SUBSCRIPTION_SERVICES
 from music_assistant.providers.sonos_s1.player import SonosPlayer
 
 STREAM_URL = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.flac"
+OTHER_SPEAKER = "RINCON_000E58BBBBBB01400"
+LINE_IN_OF_OTHER = f"{SOURCE_LINEIN_OF}{OTHER_SPEAKER}"
+OWN_LINE_IN = f"{SOURCE_LINEIN_OF}RINCON_000E58AAAAAA01400"
 
 
 def _make_soco(uid: str = "RINCON_000E58AAAAAA01400", name: str = "Test Sonos") -> MagicMock:

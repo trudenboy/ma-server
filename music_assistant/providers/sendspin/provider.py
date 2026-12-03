@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import aclosing
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
@@ -16,8 +16,16 @@ from aiosendspin.server import ClientAddedEvent, ClientRemovedEvent, SendspinEve
 from music_assistant_models.enums import ProviderFeature
 
 from music_assistant.mass import MusicAssistant
-from music_assistant.models.player import Player
+from music_assistant.models.media_capabilities import AudioSourceMixin
+from music_assistant.models.player import OWN_PROTOCOL_ROLES
+from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
+from music_assistant.providers.sendspin.bridge_manager import (
+    evaluate_bridge_of,
+    evaluate_bridges_of_player,
+    store_static_delay,
+    stored_carrier_of,
+)
 from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BIT_DEPTH,
     BRIDGE_CHANNELS,
@@ -25,9 +33,17 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_SAMPLE_RATE,
     BridgePlayerRole,
 )
+from music_assistant.providers.sendspin.calibration import (
+    CALIBRATION_SOURCE_ID,
+    SendspinCalibration,
+)
 from music_assistant.providers.sendspin.constants import (
     CONF_ALLOW_LEGACY_CLIENTS,
     CONF_SENDSPIN_STATIC_DELAY,
+    CONF_SPEAKER_CHANNEL,
+    CONF_SPEAKER_CLIENT_ID,
+    CONF_SPEAKER_NAME,
+    CONF_SPEAKER_OUTPUT_DELAY,
     CONF_VIRTUAL_PLAYER_OWNER,
     VIRTUAL_PLAYER_ID_PREFIX,
 )
@@ -48,17 +64,26 @@ from music_assistant.providers.sendspin.security import (
     IDENTITY_FILENAME,
     get_or_create_server_identity,
 )
+from music_assistant.providers.sendspin.sources import SendspinSources
 
 if TYPE_CHECKING:
     from aiosendspin.models.core import ClientHelloPayload
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.event import MassEvent
+    from music_assistant_models.media_items import AudioSource
     from music_assistant_models.provider import ProviderManifest
+    from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
 
 
+SUPPORTED_FEATURES = {
+    ProviderFeature.SYNC_PLAYERS,
+    ProviderFeature.AUDIO_SOURCE,
+    ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER,
+}
 DEFAULT_SENDSPIN_CLIENT_PORT = 8928
 DEFAULT_SENDSPIN_CLIENT_PATH = "/sendspin"
 VIRTUAL_PLAYER_REGISTER_TIMEOUT = 10.0
@@ -72,8 +97,6 @@ HELD_ELSEWHERE_GOODBYE_REASONS = frozenset(
 
 PIN_REQUEST_FEEDBACK_TIMEOUT = 2
 PIN_RETRY_IDLE_TIMEOUT = 300
-MANAGEMENT_REQUEST_TIMEOUT = 10
-MANAGEMENT_IDLE_TIMEOUT = 300
 
 
 @dataclass
@@ -90,7 +113,6 @@ class PinPairingSession:
     pin_rejected_event: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
     retryable: bool = False
-    opened_management: bool = False
 
     @property
     def attempt_running(self) -> bool:
@@ -162,15 +184,6 @@ class PinPairingSession:
                 waiter.cancel()
 
 
-@dataclass
-class ManagementSession:
-    """State of an operator device-management session for one client."""
-
-    client_id: str
-    connection: SendspinConnection
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
 async def _poll_until[T](check: Callable[[], T | None], timeout: float) -> T | None:
     """Poll ``check`` every 0.1s until it returns a value, or ``None`` once ``timeout`` lapses."""
     try:
@@ -191,30 +204,6 @@ def _evict_session_pairing_task_id(client_id: str) -> str:
 def _pin_idle_task_id(client_id: str) -> str:
     """Timer/task id for a client's pairing-retry idle timeout."""
     return f"sendspin_pin_idle_{client_id}"
-
-
-def _management_idle_task_id(client_id: str) -> str:
-    """Timer/task id for a client's management-session idle timeout."""
-    return f"sendspin_management_idle_{client_id}"
-
-
-_MANAGEMENT_RESULT_ALERTS = {
-    ManagementResult.PERMISSION_DENIED: "management_error_permission_denied",
-    ManagementResult.ALREADY_EXISTS: "management_error_already_exists",
-    ManagementResult.INVALID: "management_error_invalid",
-    ManagementResult.NOT_FOUND: "management_error_not_found",
-    ManagementResult.STORAGE_EXHAUSTED: "management_error_storage_exhausted",
-}
-
-
-def _check_management_result(result: ManagementResult) -> None:
-    """Raise a structured error for a non-ok management result."""
-    if result is ManagementResult.OK:
-        return
-    alert_key = _MANAGEMENT_RESULT_ALERTS.get(result)
-    if alert_key is None:
-        raise SecurityActionError("management_error_generic", detail=result.value)
-    raise SecurityActionError(alert_key)
 
 
 async def _evict_stale_pairings(
@@ -284,15 +273,18 @@ def _manual_client_url(address: str) -> str:
     )
 
 
-class SendspinProvider(PlayerProvider):
-    """Player Provider for Sendspin."""
+class SendspinProvider(AudioSourceMixin, PlayerProvider):
+    """Player Provider for Sendspin, which also delivers the line-ins of its clients."""
 
     reload_on_streams_network_change = True
     server_api: SendspinServer
     unregister_cbs: list[Callable[[], None]]
     _pending_unregisters: dict[str, asyncio.Event]
     _bridge_identifiers: dict[str, dict[IdentifierType, str]]
-    _bridge_underlying_players: dict[str, str]
+    _bridge_underlying_protocols: dict[str, str]
+    _bridge_holders: dict[str, str]
+    _bridge_waiters: dict[str, dict[str, Callable[[], None]]]
+    _bridge_locks: dict[str, asyncio.Lock]
     _bridge_static_delay_defaults: dict[str, int]
     _client_event_versions: dict[str, int]
     _client_event_task_counts: dict[str, int]
@@ -310,7 +302,7 @@ class SendspinProvider(PlayerProvider):
         self, mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
     ) -> None:
         """Initialize a new Sendspin player provider."""
-        super().__init__(mass, manifest, config)
+        super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         # Handle config option for manual IP's. Read a default here: at construction the
         # config only carries the server defaults + stored raw values (the provider's typed
         # option entries are resolved and applied by the config controller right after this).
@@ -320,7 +312,13 @@ class SendspinProvider(PlayerProvider):
         self._manual_ip_config = tuple(address for address in manual_ip_config if address.strip())
         self._pending_unregisters = {}
         self._bridge_identifiers = {}
-        self._bridge_underlying_players = {}
+        self._bridge_underlying_protocols = {}
+        # bridge client id -> the protocol whose bridge registered or claimed it last
+        self._bridge_holders = {}
+        # bridge client id -> protocol id -> what to do once its holder lets it go
+        self._bridge_waiters = {}
+        # player id -> the lock its bridges hand its Sendspin output over under
+        self._bridge_locks = {}
         self._bridge_static_delay_defaults = {}
         self._bridge_player_types: dict[str, PlayerType] = {}
         self._client_event_versions = {}
@@ -333,10 +331,6 @@ class SendspinProvider(PlayerProvider):
         self._pin_sessions: dict[str, PinPairingSession] = {}
         self._pending_pairing_evictions: set[str] = set()
         self._running_pairing_evictions: set[asyncio.Task[None]] = set()
-        self._management_sessions: dict[str, ManagementSession] = {}
-        self._pairing_config_snapshots: dict[
-            str, tuple[SendspinConnection, ManagementResultData]
-        ] = {}
         self._unloading = False
         self._hass_available = False
         self._server_start_failed = False
@@ -358,6 +352,7 @@ class SendspinProvider(PlayerProvider):
     async def handle_async_init(self) -> None:
         """Load the persistent server identity and pairing store, then create the server."""
         self._set_aiosendspin_log_level()
+        await self.calibration.setup()
         storage_dir = Path(self.mass.storage_path) / "sendspin"
         identity_path = storage_dir / IDENTITY_FILENAME
         try:
@@ -411,6 +406,8 @@ class SendspinProvider(PlayerProvider):
         )
         self.unregister_cbs = [
             self.server_api.add_event_listener(self.event_cb),
+            # the clients that play a stream would take minutes to settle on a new rate
+            self.mass.timeline_clock.add_rate_listener(pinned=self._streams_audio),
             self.mass.subscribe(self._on_providers_updated, EventType.PROVIDERS_UPDATED),
             self.mass.subscribe(self._on_queue_updated, EventType.QUEUE_UPDATED),
         ]
@@ -458,6 +455,9 @@ class SendspinProvider(PlayerProvider):
                 event_version = self._begin_client_event(client_id)
                 self.mass.create_task(self._handle_client_removed(client_id, event_version))
             case ClientUpdatedEvent(client_id):
+                # a client without a protocol is set up by its add, which reads the latest hello
+                if self.get_protocol(client_id) is None:
+                    return
                 event_version = self._begin_client_event(client_id)
                 self.mass.create_task(self._handle_client_updated(client_id, event_version))
             case ClientCredentialMismatchEvent(client_id):
@@ -489,18 +489,29 @@ class SendspinProvider(PlayerProvider):
             case _:
                 self.logger.error("Unknown sendspin event: %s", event)
 
-    def on_player_enabled(self, player_id: str) -> None:
-        """Call (by config manager) when a player gets enabled."""
-        # A client that connected while disabled has no player object;
-        # replay the add event so re-enabling takes effect immediately.
-        if (
-            self.server_api.get_client(player_id) is not None
-            and self.mass.players.get_player(player_id) is None
-        ):
-            event_version = self._begin_client_event(player_id)
-            self.mass.create_task(self._handle_client_added(player_id, event_version))
-            return
-        super().on_player_enabled(player_id)
+    async def discover_players(self) -> None:
+        """
+        Attach the clients that are here and have no attached protocol.
+
+        That is a connected client and a client registered in-process (a bridge, a light,
+        a virtual player), whose player was removed, enabled again or whose output was
+        switched on again. A bridge client that is not registered because its output is
+        switched off is set up again by the bridge manager of the protocol it rides on.
+        """
+        for client in self.server_api.clients:
+            client_id = client.client_id
+            if client.is_connected or self.server_api.is_external_player(client_id):
+                self._add_client_without_protocol(client_id)
+        for client_id in self.mass.config.get_protocol_ids_of_provider(self.instance_id):
+            underlying_id = self.mass.config.get_protocol_value(
+                client_id, CONF_UNDERLYING_PLAYER_ID
+            )
+            if (
+                isinstance(underlying_id, str)
+                and self.server_api.get_client(client_id) is None
+                and self.mass.players.wants_protocol(client_id)
+            ):
+                await evaluate_bridge_of(self.mass, underlying_id)
 
     def register_bridge_identifiers(
         self, client_id: str, identifiers: dict[IdentifierType, str]
@@ -509,8 +520,8 @@ class SendspinProvider(PlayerProvider):
         Pre-register extra identifiers for a bridge client.
 
         Called by bridge managers (Chromecast, AirPlay) before registering an
-        external player, so that the resulting SendspinPlayer carries the parent
-        player's protocol-specific identifiers for cross-protocol matching.
+        external player, so that the resulting SendspinPlayer carries the
+        protocol-specific identifiers of the device it bridges.
 
         :param client_id: The bridge client_id that will be used for registration.
         :param identifiers: Extra identifiers to attach to the SendspinPlayer.
@@ -522,7 +533,7 @@ class SendspinProvider(PlayerProvider):
         client_id: str,
         identifiers: dict[IdentifierType, str],
         bridge_hello: ClientHelloPayload,
-        underlying_player_id: str | None = None,
+        underlying_protocol_id: str,
     ) -> bool:
         """
         Reclassify an already-registered SendspinPlayer as a bridge client.
@@ -531,13 +542,12 @@ class SendspinProvider(PlayerProvider):
         Sendspin before Chromecast discovery gets a chance to register the
         external bridge player.
         """
-        player = self.mass.players.get_player(client_id)
+        player = self.get_protocol(client_id)
         if not isinstance(player, SendspinPlayer):
             return False
         for id_type, id_value in identifiers.items():
             player.device_info.add_identifier(id_type, id_value)
-        if underlying_player_id is not None:
-            player._attr_underlying_player_id = underlying_player_id
+        moves = underlying_protocol_id != player.underlying_protocol_id
         bridge_supported_commands: list[PlayerCommand] = []
         if bridge_hello.player_support:
             bridge_supported_commands = list(bridge_hello.player_support.supported_commands or [])
@@ -560,7 +570,10 @@ class SendspinProvider(PlayerProvider):
             player.display_name,
             client_id,
         )
-        await self.mass.players.register_or_update(player)
+        if moves:
+            # it belongs to another player now: the one of the protocol it rides on
+            await self.mass.players.unregister(client_id)
+        await self.mass.players.register(player)
         return True
 
     async def _apply_hass_name_override(self, player: SendspinPlayer, client_id: str) -> None:
@@ -644,8 +657,18 @@ class SendspinProvider(PlayerProvider):
                 client_id, approved_roles=frozenset({"source"} if allow_input else ())
             )
         else:
-            await self.server_api.untrust_unpaired(client_id)
+            await self.server_api.revoke_unpaired(client_id)
         await self._refresh_player(client_id)
+
+    async def on_protocol_removed(self, protocol_id: str) -> None:
+        """Drop the pairing and guest approval of a removed player's device."""
+        if await self.server_api.pairing_store.record_by_client_id(protocol_id) is not None:
+            await self._drop_pairing(protocol_id)
+            self.logger.info(
+                "Removed the pairing of client %s: its player was removed", protocol_id
+            )
+        await self.server_api.revoke_unpaired(protocol_id)
+        await self._refresh_player(protocol_id)
 
     async def pair_web_player(self, pairing_token: str) -> None:
         """
@@ -707,96 +730,6 @@ class SendspinProvider(PlayerProvider):
         if owner is not None and not await _owner_has_access(owner, self.mass.webserver.auth):
             await self._evict_pairings_for_owner(owner)
 
-    def get_management_session(self, client_id: str) -> ManagementSession | None:
-        """Return the client's management session, dropping one whose connection is gone."""
-        session = self._management_sessions.get(client_id)
-        if session is None:
-            return None
-        client = self.server_api.get_client(client_id)
-        if client is None or client.connection is not session.connection:
-            self._drop_management_session(session)
-            return None
-        return session
-
-    def enter_management(self, client_id: str) -> ManagementSession:
-        """Open (or refresh) the operator management session for a paired connected client."""
-        if (session := self.get_management_session(client_id)) is not None:
-            self._arm_management_idle_timeout(session)
-            return session
-        try:
-            connection = self.server_api.enable_management(client_id)
-        except RuntimeError as err:
-            raise SecurityActionError("management_error_generic", detail=str(err)) from err
-        session = ManagementSession(client_id=client_id, connection=connection)
-        self._management_sessions[client_id] = session
-        self._arm_management_idle_timeout(session)
-        return session
-
-    def exit_management(self, client_id: str) -> None:
-        """Close the client's management session, restoring normal server admission."""
-        if (session := self._management_sessions.get(client_id)) is not None:
-            self._drop_management_session(session)
-
-    async def management_get_pairing_config(self, client_id: str) -> ManagementResultData:
-        """Fetch the device's pairing configuration over its management session."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result, data, _ = await self._management_call(
-                session.connection, session.connection.get_pairing_config()
-            )
-        _check_management_result(result)
-        self._pairing_config_snapshots[client_id] = (session.connection, data)
-        return data
-
-    async def management_open_pairing_window(self, client_id: str) -> None:
-        """Open a pairing window on the device over its management session, sparing the gesture."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result = await self._management_call(
-                session.connection, session.connection.open_pairing_window()
-            )
-        _check_management_result(result)
-
-    def pairing_config_snapshot(self, client_id: str) -> ManagementResultData | None:
-        """
-        Return the last management-fetched pairing config for the client's current connection.
-
-        While the connection it was fetched on is still the active one, the snapshot is
-        fresher than the hello advertisement (which cannot change until reconnect); after a
-        reconnect the new hello is authoritative and the snapshot is dropped.
-        """
-        snapshot = self._pairing_config_snapshots.get(client_id)
-        if snapshot is None:
-            return None
-        connection, data = snapshot
-        client = self.server_api.get_client(client_id)
-        if client is None or client.connection is not connection:
-            self._pairing_config_snapshots.pop(client_id, None)
-            return None
-        return data
-
-    async def management_set_pairing_config(
-        self, client_id: str, patch: ManagementSetPairingConfigPayload
-    ) -> None:
-        """Apply a pairing-config patch on the device and refresh the cached snapshot."""
-        session = self._management_session_or_raise(client_id)
-        async with session.lock:
-            self._arm_management_idle_timeout(session)
-            result = await self._management_call(
-                session.connection, session.connection.set_pairing_config(patch)
-            )
-        _check_management_result(result)
-        await self.management_get_pairing_config(client_id)
-
-    @property
-    def supported_features(self) -> set[ProviderFeature]:
-        """Return the features supported by this Provider."""
-        return {
-            ProviderFeature.SYNC_PLAYERS,
-        }
-
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
         await super().loaded_in_mass()
@@ -813,7 +746,27 @@ class SendspinProvider(PlayerProvider):
         self.unregister_cbs.append(
             self.mass.webserver.auth.subscribe_user_access_revoked(self._on_user_access_revoked)
         )
-        self._remove_orphan_virtual_player_configs()
+        await self._remove_orphan_virtual_player_configs()
+        self.sources.start()
+        await self.calibration.start()
+        # the speakers of the stored multi-channel players are known before any of them connects
+        self._restore_multi_channel_players()
+        zeroconf_interfaces: list[str] | None = None
+        # a specific bind IP keeps the Sendspin mDNS on that address
+        if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
+            use_all_interfaces = (
+                self.mass.config.get_raw_core_config_value(
+                    "discovery", CONF_ZEROCONF_INTERFACES, "default"
+                )
+                == "all"
+            )
+            # looked up on each load, so a reload picks up the current addresses
+            interfaces = get_zeroconf_args(use_all_interfaces)["interfaces"]
+            if isinstance(interfaces, list):
+                # the Sendspin server runs its mDNS on IPv4 only
+                zeroconf_interfaces = [
+                    ip for ip in interfaces if isinstance(ip_address(ip), IPv4Address)
+                ] or None
         # Start server for handling incoming Sendspin connections from clients
         # and mDNS discovery of new clients
         try:
@@ -852,6 +805,8 @@ class SendspinProvider(PlayerProvider):
         :param is_removed: True when the provider is removed from the configuration.
         """
         self._unloading = True
+        # first, while the speakers of a running calibration can still be given back
+        await self.calibration.close()
         # call_later timers are not swept by mass.stop(), so cancel them explicitly here.
         for session in self._pin_sessions.values():
             if session.task is not None:
@@ -880,13 +835,107 @@ class SendspinProvider(PlayerProvider):
         self._client_event_task_counts.clear()
         self._client_event_versions.clear()
         self._virtual_players.clear()
-        await asyncio.gather(
-            *(
-                self.mass.players.unregister(player_id, permanent=is_removed)
-                for player_id in player_ids
-            ),
-            return_exceptions=True,
+        self._multi_channel_speakers.clear()
+        self._bridge_waiters.clear()
+
+    async def get_audio_sources(self) -> list[AudioSource]:
+        """Return the line-ins of the connected and approved held clients, and the calibration track."""
+        return [*await self.sources.get_audio_sources(), self.calibration.audio_source]
+
+    def get_player_input_sources(self, player_id: str) -> list[AudioSource]:
+        """Return the line-in of the Sendspin client of the given player."""
+        return self.sources.get_player_input_sources(player_id)
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Return the StreamDetails of a Sendspin line-in, or of the calibration track."""
+        if item_id == CALIBRATION_SOURCE_ID:
+            return self.calibration.get_stream_details()
+        return await self.sources.get_stream_details(item_id, media_type)
+
+    async def on_source_selected(
+        self, source_id: str, player_id: str, owner_player_id: str, stream_session_id: str
+    ) -> None:
+        """Claim a Sendspin line-in and ask its client to start streaming."""
+        if source_id == CALIBRATION_SOURCE_ID:
+            self.calibration.on_source_selected(owner_player_id, stream_session_id)
+            return
+        await self.sources.on_source_selected(
+            source_id, player_id, owner_player_id, stream_session_id
         )
+
+    async def on_source_unselected(
+        self, source_id: str, owner_player_id: str, stream_session_id: str
+    ) -> None:
+        """Release a Sendspin line-in when its stream is torn down."""
+        if source_id == CALIBRATION_SOURCE_ID:
+            self.calibration.on_source_unselected(owner_player_id, stream_session_id)
+            return
+        await self.sources.on_source_unselected(source_id, owner_player_id, stream_session_id)
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Return the PCM of a Sendspin line-in or the calibration track; neither can seek."""
+        source = (
+            self.calibration.get_audio_stream()
+            if streamdetails.item_id == CALIBRATION_SOURCE_ID
+            else self.sources.get_audio_stream(streamdetails)
+        )
+        async with aclosing(source) as stream:
+            async for chunk in stream:
+                yield chunk
+
+    def _static_delay_player(self, protocol_id: str) -> SendspinPlayer:
+        """
+        Return the Sendspin player behind a static delay read or write.
+
+        :param protocol_id: Id of the Sendspin protocol to resolve.
+        :raises PlayerUnavailableError: No available protocol with this id exists.
+        :raises UnsupportedFeaturedException: The protocol is not a Sendspin player, or its
+            player role does not accept a static delay.
+        """
+        player = self.mass.players.get_protocol(protocol_id)
+        if player is None or not player.available:
+            msg = f"Player {protocol_id} is not available"
+            raise PlayerUnavailableError(msg)
+        if not isinstance(player, SendspinPlayer):
+            msg = f"Player {protocol_id} is not a Sendspin player"
+            raise UnsupportedFeaturedException(msg)
+        # A player whose role won't take a static delay has no config entry for it, so a
+        # write would report success while changing nothing and a read would only ever
+        # see the default.
+        if not player.supports_static_delay:
+            msg = f"Player {protocol_id} does not accept a Sendspin static delay"
+            raise UnsupportedFeaturedException(msg)
+        return player
+
+    def _static_delay_carrier(self, player: SendspinPlayer) -> str | None:
+        """
+        Return the id of the protocol the stored static delay of an output belongs to.
+
+        :param player: The Sendspin player of the output.
+        :return: The id of the carrier, None for a Sendspin client of its own.
+        """
+        if (live_carrier_id := player.underlying_protocol_id) is None:
+            return None
+        # what is stored names the next carrier ahead of the client during a hand-over
+        return stored_carrier_of(self.mass, player.protocol_id) or live_carrier_id
+
+    @staticmethod
+    def _check_static_delay_range(protocol_id: str, delay_ms: int) -> None:
+        """
+        Raise when a static delay falls outside the range Sendspin carries.
+
+        :param protocol_id: Id of the Sendspin protocol the delay is for.
+        :param delay_ms: The delay to check, in milliseconds.
+        :raises InvalidDataError: delay_ms falls outside the supported range.
+        """
+        if not MIN_SENDSPIN_STATIC_DELAY <= delay_ms <= MAX_SENDSPIN_STATIC_DELAY:
+            msg = (
+                f"Static delay {delay_ms} ms for player {protocol_id} is outside the supported "
+                f"range of {MIN_SENDSPIN_STATIC_DELAY}-{MAX_SENDSPIN_STATIC_DELAY} ms"
+            )
+            raise InvalidDataError(msg)
 
     def _set_aiosendspin_log_level(self) -> None:
         """Keep aiosendspin's (very chatty) logging quiet unless verbose logging is enabled."""
@@ -896,6 +945,25 @@ class SendspinProvider(PlayerProvider):
             logging.getLogger("aiosendspin").setLevel(logging.DEBUG)
         else:
             logging.getLogger("aiosendspin").setLevel(self.logger.level + 10)
+
+    def _streams_audio(self) -> bool:
+        """Return whether the Sendspin server streams audio to any of its groups."""
+        return any(client.group.has_active_stream for client in self.server_api.clients)
+
+    def _add_client_without_protocol(self, client_id: str) -> None:
+        """Add a client that has no protocol, unless its player does not want one."""
+        # a client whose add, update or removal is being handled is left to that, and a
+        # speaker of a multi-channel player to that player
+        if (
+            self.get_protocol(client_id) is not None
+            or client_id in self._client_event_versions
+            or client_id in self._multi_channel_speakers
+        ):
+            return
+        if not self.mass.players.wants_protocol(client_id):
+            return
+        event_version = self._begin_client_event(client_id)
+        self.mass.create_task(self._handle_client_added(client_id, event_version))
 
     def _begin_client_event(self, client_id: str) -> int:
         """Increment version and in-flight task count for a client event."""
@@ -946,7 +1014,7 @@ class SendspinProvider(PlayerProvider):
             device_infos = await hass.get_media_player_device_infos(
                 [mac_address for _, mac_address in mac_players], platform="esphome"
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - the home assistant enrichment is optional
             self.logger.warning("Failed to apply Home Assistant enrichment: %s", err)
             return
         for player, mac_address in mac_players:
@@ -969,8 +1037,7 @@ class SendspinProvider(PlayerProvider):
             return
         await self._apply_hass_esphome_enrichment(players)
         for player in players:
-            if player.initialized.is_set():
-                player.update_state()
+            player.update_state()
 
     async def _handle_client_added(self, client_id: str, event_version: int) -> None:  # noqa: PLR0915
         """Handle a new client connection asynchronously."""
@@ -1006,8 +1073,10 @@ class SendspinProvider(PlayerProvider):
             if not self._is_current_client_event(client_id, event_version):
                 self.logger.debug("Skipping stale add event for %s", client_id)
                 return
-            if not self.mass.config.get_raw_player_config_value(client_id, CONF_ENABLED, True):
-                self.logger.debug("Ignoring disabled sendspin client: %s", client_id)
+            if client_id in self._multi_channel_speakers:
+                # a speaker of a multi-channel player is no protocol of its own
+                await self._auto_trust_guest_access(client_id, sendspin_client, event_version)
+                self._refresh_speaker(client_id)
                 return
             await self._auto_trust_guest_access(client_id, sendspin_client, event_version)
             existing_player = self.mass.players.get_player(client_id)
@@ -1015,6 +1084,7 @@ class SendspinProvider(PlayerProvider):
                 dict(existing_player.device_info.identifiers) if existing_player is not None else {}
             )
             if existing_player is not None:
+                # the new object takes the place of the attached one on its player
                 self.logger.debug("Refreshing existing player object for %s", client_id)
                 await self.mass.players.unregister(client_id)
                 if not self._is_current_client_event(client_id, event_version):
@@ -1036,13 +1106,27 @@ class SendspinProvider(PlayerProvider):
                     player.device_info.add_identifier(id_type, id_value)
             for id_type, id_value in preserved_identifiers.items():
                 player.device_info.add_identifier(id_type, id_value)
-            self.logger.debug("Client %s connected", client_id)
-            await self._apply_hass_esphome_enrichment([player])
-            if not self._is_current_client_event(client_id, event_version):
-                self.logger.debug("Skipping stale add event for %s after HA enrichment", client_id)
-                player._unsubscribe_client_callbacks()
+            # asked with the object: a browser is no output of the player its config names
+            if not self.mass.players.wants_protocol(client_id, player):
+                # nothing is set up for a client of a disabled player or a switched off output
+                self.logger.debug("Ignoring disabled sendspin client: %s", client_id)
                 return
+            # the client can report its state before the attach, while the protocol does not
+            # follow it yet, and a later connection of it may not report it again
+            if isinstance(player, SendspinPlayer):
+                player.take_volume_reports()
             try:
+                await self._auto_trust_guest_access(client_id, sendspin_client, event_version)
+                self.logger.debug("Client %s connected", client_id)
+                await self._apply_hass_esphome_enrichment([player])
+                if not self._is_current_client_event(client_id, event_version):
+                    self.logger.debug(
+                        "Skipping stale add event for %s after HA enrichment", client_id
+                    )
+                    return
+                if client_id in self._multi_channel_speakers:
+                    # it went up in a multi-channel player meanwhile
+                    return
                 await self.mass.players.register(player)
             except AlreadyRegisteredError:
                 self.logger.debug(
@@ -1144,30 +1228,39 @@ class SendspinProvider(PlayerProvider):
             if not self._is_current_client_event(client_id, event_version):
                 self.logger.debug("Skipping stale update event for %s", client_id)
                 return
-            existing_player = self.mass.players.get_player(client_id)
+            existing_player = self.get_protocol(client_id)
             if not isinstance(existing_player, SendspinBasePlayer):
                 return
             previous_device_info = existing_player.device_info
-            previous_type = existing_player.type
+            was_session_only = existing_player.session_only
             existing_player._refresh_client_info(sendspin_client)
             await self._auto_trust_guest_access(client_id, sendspin_client, event_version)
             if isinstance(existing_player, SendspinPlayer):
-                existing_player.restore_bridge_identity(previous_device_info, previous_type)
+                existing_player.restore_bridge_identity(previous_device_info)
             await self._apply_hass_esphome_enrichment([existing_player])
             if not self._is_current_client_event(client_id, event_version):
                 self.logger.debug("Skipping stale update event for %s after refresh", client_id)
                 return
-            if previous_type == PlayerType.PROTOCOL and existing_player.type != PlayerType.PROTOCOL:
-                existing_player.set_protocol_parent_id(None)
-                existing_player._attr_underlying_player_id = None
-            await self.mass.players.register_or_update(existing_player)
+            if client_id in self._multi_channel_speakers:
+                # it went up in a multi-channel player meanwhile
+                return
+            if was_session_only != existing_player.session_only:
+                # whether it is a player of its own while connected is fixed at attach
+                existing_player._attr_underlying_protocol_id = None
+                existing_player._attr_role = (
+                    ProtocolRole.NATIVE
+                    if existing_player.session_only
+                    else self._device_role(existing_player)
+                )
+                await self.mass.players.unregister(client_id)
+            await self.mass.players.register(existing_player)
         finally:
             self._finish_client_event(client_id)
 
     def _get_virtual_player_config_owner(self, player_id: str) -> str | None:
         """Return the owner instance id from a stored virtual player config, if any."""
-        raw_conf = self.mass.config.get(f"{CONF_PLAYERS}/{player_id}")
-        if not isinstance(raw_conf, dict) or raw_conf.get("provider") != self.instance_id:
+        raw_conf = self.mass.config.get_protocol_record(player_id)
+        if raw_conf is None or raw_conf.get("provider") != self.instance_id:
             return None
         values = raw_conf.get("values")
         if not isinstance(values, dict):

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from music_assistant_models.media_items import Playlist, UniqueList
+from music_assistant_models.media_items import (
+    Album,
+    Playlist,
+    Radio,
+    RecommendationFolder,
+    UniqueList,
+)
 
 from music_assistant.providers.apple_music.provider import AppleMusicProvider
 
@@ -15,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Coroutine
 
 INSTANCE_ID = "apple_music--test1"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _station(station_id: str, name: str, is_live: bool = False) -> dict[str, Any]:
@@ -112,7 +121,7 @@ async def test_rows_and_items_share_one_backend_fetch(provider: AppleMusicProvid
 
     api_get_data.assert_awaited_once()
     assert [item.item_id for item in items_one] == ["ra.111"]
-    assert all(isinstance(item, Playlist) for item in items_one)
+    assert all(isinstance(item, Radio) and item.is_dynamic for item in items_one)
     # the live station in the payload is skipped
     assert [item.item_id for item in items_two] == ["ra.222"]
 

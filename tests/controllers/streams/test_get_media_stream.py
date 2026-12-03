@@ -3,22 +3,38 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderType, StreamType
 from music_assistant_models.errors import AudioError, ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import (
+    HLS_RADIO_INPUT_BURST,
+    HLS_RADIO_SEGMENT_RETRIES,
+    RADIO_BUFFER_SIZE,
+)
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.helpers.audio import (
+    HTTP_HEADERS,
+    get_measured_duration,
+    store_measured_duration,
+)
+from music_assistant.helpers.mp3 import NO_SEEK_HINTS, Mp3SeekHints
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from tests.common import use_real_create_task
 
 # input args a provider may attach to its StreamDetails (podcastfeed does exactly this).
 # Kept as a tuple so the tests below can never assert against a mutated expectation.
@@ -47,7 +63,8 @@ class _FakeFFMpeg:
         # which one the controller picked.
         self.input_format = input_format
         self._probed_codec_type = ContentType.FLAC  # arbitrary, distinct from PCM/OGG
-        self.parsed_duration: int | None = None
+        self.parsed_duration: float | None = None
+        self.duration_estimated = False
         # mirrors the real FFMpeg: unset while the process runs, filled in on reap
         self.returncode: int | None = None
         self.log_history: list[str] = []
@@ -78,6 +95,45 @@ class _FakeFFMpeg:
         self.returncode = -9
 
 
+class _FakeCache:
+    """Cache double that keeps what is stored in it and counts the writes."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, int, str], Any] = {}
+        self.writes = 0
+
+    async def get(self, key: str, provider: str = "default", category: int = 0) -> Any:
+        return self.entries.get((provider, category, key))
+
+    async def set(
+        self, key: str, data: Any, provider: str = "default", category: int = 0, **_kwargs: Any
+    ) -> None:
+        self.entries[(provider, category, key)] = data
+        self.writes += 1
+
+
+class _FakeProbe:
+    """Stand-in for the remote MP3 probe that records the URLs and headers it is asked for."""
+
+    def __init__(self) -> None:
+        self.result: Mp3SeekHints | None = NO_SEEK_HINTS
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    async def __call__(
+        self, _http_session: object, url: str, headers: dict[str, str]
+    ) -> Mp3SeekHints | None:
+        self.calls.append((url, headers))
+        return self.result
+
+
+@pytest.fixture(autouse=True)
+def mp3_probe(monkeypatch: pytest.MonkeyPatch) -> _FakeProbe:
+    """Keep every test off the network: the probe finds nothing unless a test says so."""
+    probe = _FakeProbe()
+    monkeypatch.setattr(audio_mod, "probe_mp3_seek_hints", probe)
+    return probe
+
+
 @pytest.fixture
 def patch_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> type[_FakeFFMpeg]:
     """Swap the real FFMpeg in the streams.audio module for the fake."""
@@ -99,7 +155,14 @@ def _make_audio_controller() -> StreamsAudio:
     audio = StreamsAudio(MagicMock())
     audio.mass.loop = MagicMock()
     audio.mass.loop.time = MagicMock(return_value=0.0)
+    audio.mass.cache = cast("Any", _FakeCache())
+    use_real_create_task(audio.mass)
     return audio
+
+
+def _cache_of(audio: StreamsAudio) -> _FakeCache:
+    """Return the cache double of an audio controller from `_make_audio_controller`."""
+    return cast("_FakeCache", audio.mass.cache)
 
 
 def _make_pcm_format() -> AudioFormat:
@@ -168,10 +231,25 @@ class _TwoMinuteFFMpeg(_FakeFFMpeg):
     """FFMpeg double that emits exactly two minutes of PCM at the format below."""
 
     seconds_emitted = 120
+    reported_duration: float | None = None
+    reported_duration_estimated = False
 
     async def iter_chunked(self, _chunk_size: int) -> AsyncGenerator[bytes]:
+        self.parsed_duration = self.reported_duration
+        self.duration_estimated = self.reported_duration_estimated
         for _ in range(self.seconds_emitted):
             yield b"\x00" * _PCM_SAMPLE_SIZE
+
+
+class _TrackFFMpeg(_TwoMinuteFFMpeg):
+    """FFMpeg double that emits a track of 215.487 seconds."""
+
+    seconds_emitted = 215
+
+    async def iter_chunked(self, _chunk_size: int) -> AsyncGenerator[bytes]:
+        async for chunk in super().iter_chunked(_chunk_size):
+            yield chunk
+        yield b"\x00" * (round(0.487 * 44100) * _PCM_SAMPLE_SIZE // 44100)
 
 
 class _AlreadyExitedFFMpeg(_FakeFFMpeg):
@@ -212,7 +290,7 @@ class _SourceConsumingFFMpeg(_FakeFFMpeg):
         try:
             async for chunk in self.audio_input:
                 yield chunk
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - records any source failure like the real feeder
             self.stdin_feeder_exception = err
 
 
@@ -265,7 +343,7 @@ def _provider_http_streamdetails(provider: MusicProvider) -> StreamDetails:
     )
 
 
-def _multi_part_streamdetails() -> StreamDetails:
+def _multi_part_streamdetails(duration: int = 3600) -> StreamDetails:
     """Build StreamDetails for a multi-file audiobook of two 30 minute parts."""
     return StreamDetails(
         provider="test_provider",
@@ -277,7 +355,7 @@ def _multi_part_streamdetails() -> StreamDetails:
             MultiPartPath(path="http://test.invalid/part-1.mp3", duration=1800),
             MultiPartPath(path="http://test.invalid/part-2.mp3", duration=1800),
         ],
-        duration=3600,
+        duration=duration,
         can_seek=True,
         allow_seek=True,
     )
@@ -392,8 +470,8 @@ async def test_get_media_stream_stores_measured_duration_for_full_playthrough(
     monkeypatch: pytest.MonkeyPatch,
     patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
 ) -> None:
-    """A multi-file item streamed from the start gets its measured duration stored."""
-    streamdetails = _multi_part_streamdetails()
+    """A multi-file item of unknown length gets its measured duration stored."""
+    streamdetails = _multi_part_streamdetails(duration=0)
     audio = _make_audio_controller()
     fake_stream, _ = _recording_multi_file_stream()
     monkeypatch.setattr(audio, "get_multi_file_stream", fake_stream)
@@ -401,6 +479,146 @@ async def test_get_media_stream_stores_measured_duration_for_full_playthrough(
     await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
 
     assert streamdetails.duration == patch_two_minute_ffmpeg.seconds_emitted
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_duration_when_the_source_stops_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source that ends mid-item must not shrink the item's own length to it."""
+    streamdetails = _multi_part_streamdetails()
+    audio = _make_audio_controller()
+    fake_stream, _ = _recording_multi_file_stream()
+    monkeypatch.setattr(audio, "get_multi_file_stream", fake_stream)
+    monkeypatch.setattr(audio_mod, "FFMpeg", _TwoMinuteFFMpeg)
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+
+    # the fake source delivered two minutes of a one hour book
+    assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_duration_when_the_source_reports_more_than_it_served(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """A source announcing the whole item but ending after two minutes did not finish."""
+    streamdetails = _seekable_streamdetails()
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 3600)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+
+    assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_corrects_a_declared_length_the_source_never_had(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """A source that served everything it reports corrects a declared length that was too long."""
+    streamdetails = _seekable_streamdetails()
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 120)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+
+    assert streamdetails.duration == 120
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_corrects_a_declared_length_after_ffmpeg_seeked(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """Resuming an item that is shorter than declared still corrects its length."""
+    streamdetails = _seekable_streamdetails()
+    # unlike an MP3, a FLAC file is sought exactly
+    streamdetails.audio_format = AudioFormat(content_type=ContentType.FLAC)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 180)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), seek_position=60))
+
+    assert patch_two_minute_ffmpeg.last_instance is not None
+    assert "-ss" in (patch_two_minute_ffmpeg.last_instance.extra_input_args or [])
+    # 60 s skipped plus the two minutes ffmpeg delivered is all the 180 s source has
+    assert streamdetails.duration == 180
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_duration_when_ffmpeg_seeked_into_a_source_that_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """A resumed source that stops before the end it announced keeps the declared length."""
+    streamdetails = _seekable_streamdetails()
+    # unlike an MP3, a FLAC file is sought exactly
+    streamdetails.audio_format = AudioFormat(content_type=ContentType.FLAC)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 3600)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), seek_position=60))
+
+    assert patch_two_minute_ffmpeg.last_instance is not None
+    extra_input_args = patch_two_minute_ffmpeg.last_instance.extra_input_args or []
+    assert "-ss" in extra_input_args
+    assert "+fastseek" not in extra_input_args
+    assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_duration_when_ffmpeg_fast_seeks_an_mp3_by_itself(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """Ffmpeg fast-seeks a remote MP3 whether or not the probe found hints for it."""
+    streamdetails = _seekable_streamdetails()
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 3600)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), seek_position=3500))
+
+    assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_keeps_duration_when_the_seek_only_lands_approximately(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+    mp3_probe: _FakeProbe,
+) -> None:
+    """A fast seek may land anywhere, so what follows it says nothing about the length."""
+    streamdetails = _seekable_streamdetails()
+    mp3_probe.result = Mp3SeekHints(True, 0)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "reported_duration", 3600)
+    audio = _make_audio_controller()
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), seek_position=3500))
+
+    assert patch_two_minute_ffmpeg.last_instance is not None
+    assert "+fastseek" in (patch_two_minute_ffmpeg.last_instance.extra_input_args or [])
+    assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_media_stream_stores_measured_duration_that_ends_a_little_short(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_two_minute_ffmpeg: type[_TwoMinuteFFMpeg],
+) -> None:
+    """A declared length a second too long is still corrected to what the source served."""
+    streamdetails = _multi_part_streamdetails(duration=120)
+    monkeypatch.setattr(patch_two_minute_ffmpeg, "seconds_emitted", 119)
+    audio = _make_audio_controller()
+    fake_stream, _ = _recording_multi_file_stream()
+    monkeypatch.setattr(audio, "get_multi_file_stream", fake_stream)
+
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+
+    # inside the tolerance, so the delivery stands in for the item's length
+    assert streamdetails.duration == 119
 
 
 @pytest.mark.asyncio

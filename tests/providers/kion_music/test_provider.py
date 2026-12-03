@@ -11,14 +11,23 @@ The cache decorator does need a server, so those tests attach the minimal
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 import pytest
 from music_assistant_models.enums import ProviderFeature
 
-from music_assistant.providers.kion_music.constants import MY_WAVE_PLAYLIST_ID
+from music_assistant.models.music_provider import SYNC_RUN_STATE, SyncRunState
+from music_assistant.providers.kion_music.constants import (
+    LIKED_TRACKS_PLAYLIST_ID,
+    MY_WAVE_PLAYLIST_ID,
+)
 from music_assistant.providers.kion_music.provider import KionMusicProvider
+
+from .conftest import DE_JSON_CLIENT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,6 +77,35 @@ async def _wait_for_gated_fetch(started: Callable[[], bool]) -> None:
     # a caller arriving after the gate is released would start a second fetch,
     # which the await-count assertions below catch
     await asyncio.sleep(0.05)
+
+
+async def _cache_key_exists(provider: KionMusicProvider, key: str) -> bool:
+    """Return whether the provider cache contains a key after pending writes settle."""
+    for _ in range(200):
+        _, _, found = await provider.mass.cache.get_with_freshness(
+            key,
+            provider=provider.instance_id,
+            include_expired=True,
+        )
+        if found:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+async def test_playlist_kinds_use_helper_specific_cache_keys(
+    cached_provider: tuple[KionMusicProvider, mock.AsyncMock],
+) -> None:
+    """Regular and My Mix results are cached at their helper boundaries."""
+    provider, mock_client = cached_provider
+    mock_client.get_playlist.return_value = type("PL", (), {"tracks": [], "track_count": 0})()
+    mock_client.get_my_wave_tracks.return_value = ([], None)
+
+    assert await provider.get_playlist_tracks("12345:67") == []
+    assert await provider.get_playlist_tracks(MY_WAVE_PLAYLIST_ID) == []
+
+    assert await _cache_key_exists(provider, "_get_regular_playlist_tracks.12345:67.0")
+    assert await _cache_key_exists(provider, "_get_my_wave_playlist_tracks.0")
 
 
 async def test_regular_playlist_fetch_is_shared_between_callers(

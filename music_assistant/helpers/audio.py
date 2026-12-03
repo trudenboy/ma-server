@@ -19,10 +19,12 @@ from music_assistant_models.enums import (
     VolumeNormalizationMode,
 )
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import MultiPartPath
 
 from music_assistant.constants import (
     MASS_LOGGER_NAME,
+    MASS_USER_AGENT,
     VERBOSE_LOG_LEVEL,
 )
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
@@ -31,15 +33,14 @@ from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import AsyncProcess, communicate
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.audio")
 
-HTTP_HEADERS = {"User-Agent": "Lavf/60.16.100.MusicAssistant"}
+HTTP_HEADERS = {"User-Agent": MASS_USER_AGENT}
 HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 
 SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
@@ -52,6 +53,16 @@ _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
 }
+
+DSD_CONTENT_TYPES: Final[frozenset[ContentType]] = frozenset(
+    {
+        ContentType.DSF,
+        ContentType.DSD_LSBF,
+        ContentType.DSD_MSBF,
+        ContentType.DSD_LSBF_PLANAR,
+        ContentType.DSD_MSBF_PLANAR,
+    }
+)
 
 
 def get_mime_type(format_str: str) -> str:
@@ -749,7 +760,6 @@ def create_wave_header(
         bitspersample,  # 16 bits for two byte samples, etc.
     )
     # Generate data chunk
-    # duration = 3600*6.7
     data_chunk_spec = b"<4sL"
     if duration is None:
         # use max value possible
@@ -780,15 +790,15 @@ def create_wave_header(
     file.write(format_chunk)
     file.write(data_chunk)
 
-    # return file.getvalue(), all_chunks_size + 8
     return file.getvalue()
 
 
-def create_streaming_wave_header(audio_format: AudioFormat) -> bytes:
+def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
     """
-    Generate a wave header for a stream whose length is not known up front.
+    Generate the wave header of a stream.
 
     :param audio_format: The PCM format the audio behind the header is in.
+    :param data_size: Size of that audio in bytes, or None when it is not known up front.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
@@ -797,16 +807,21 @@ def create_streaming_wave_header(audio_format: AudioFormat) -> bytes:
     block_align = channels * (bits_per_sample // 8)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
     # length fields don't cut the stream off (create_wave_header hardcodes ~6.7h).
+    riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is not None:
+        # a size these fields can not hold leaves them as they are
+        riff_size = min(WAVE_HEADER_SIZE - 8 + data_size, riff_size)
+        data_chunk_size = min(data_size, data_chunk_size)
     return (
         b"RIFF"
-        + struct.pack("<L", 0xFFFFFFFF)
+        + struct.pack("<L", riff_size)
         + b"WAVE"
         + b"fmt "
         + struct.pack(
             "<LHHLLHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample
         )
         + b"data"
-        + struct.pack("<L", 0xFFFFFFFF)
+        + struct.pack("<L", data_chunk_size)
     )
 
 
@@ -1107,7 +1122,8 @@ def get_parts_from_position(
         # the previous track. If we're within 2 second of the end, skip the current track
         if position + 2 >= part.duration:
             LOGGER.debug(
-                f"Skipping to the next part due to seek position being at the end: {position}",
+                "Skipping to the next part due to seek position being at the end: %s",
+                position,
             )
             if i + 1 < len(parts):
                 return parts[i + 1 :], 0
@@ -1221,10 +1237,13 @@ def calculate_content_length(
     :param fmt: The audio format to estimate size for.
     :param seconds: Duration in seconds.
     """
-    pcm_size = int(fmt.sample_rate * (fmt.bit_depth / 8) * fmt.channels * seconds)
+    # whole frames: a length with a fraction of a second would else end inside one
+    pcm_size = int(fmt.sample_rate * seconds) * (fmt.bit_depth // 8) * fmt.channels
     if fmt.content_type.is_pcm():
         return pcm_size
-    if fmt.content_type in (ContentType.WAV, ContentType.AIFF, ContentType.DSF):
+    if fmt.content_type == ContentType.WAV:
+        return WAVE_HEADER_SIZE + pcm_size
+    if fmt.content_type in (ContentType.AIFF, ContentType.DSF):
         return pcm_size
     if fmt.bit_rate and fmt.bit_rate < 10000:
         return int(((fmt.bit_rate * 1000) / 8) * seconds)
@@ -1243,13 +1262,23 @@ def calculate_content_length(
     return int((320000 / 8) * seconds)
 
 
+# Bump whenever an encoder setting in get_ffmpeg_args, or the header get_ffmpeg_stream
+# writes, moves the encoded size. The content-length cache holds measured bytes, so a
+# stale entry announces a body we no longer produce. Older entries are never read again
+# and expire on their own.
+OUTPUT_ENCODING_REVISION: Final[int] = 3
+
+
 def get_output_format_key(fmt: AudioFormat) -> str:
     """
     Get a stable key representing the output encoding parameters.
 
     :param fmt: The output audio format.
     """
-    return f"{fmt.content_type.value}_{fmt.sample_rate}_{fmt.bit_depth}_{fmt.channels}"
+    return (
+        f"{fmt.content_type.value}_{fmt.sample_rate}_{fmt.bit_depth}"
+        f"_{fmt.channels}_r{OUTPUT_ENCODING_REVISION}"
+    )
 
 
 CONTENT_LENGTH_CACHE_CATEGORY = 50
@@ -1329,7 +1358,7 @@ PROBED_DURATION_CACHE_PROVIDER = "audio"
 PROBED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
 
 
-async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
+async def get_probed_duration(mass: MusicAssistant, uri: str) -> float | None:
     """
     Get the duration determined during an earlier playback of the given item, if any.
 
@@ -1340,7 +1369,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     :param uri: The media item URI (e.g. "overcast--1://podcast_episode/abc").
     :return: The duration in seconds, or None if the item was never played.
     """
-    duration: int | None = await mass.cache.get(
+    duration: float | None = await mass.cache.get(
         uri,
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
@@ -1348,7 +1377,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     return duration
 
 
-async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -> None:
+async def store_probed_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
     """
     Store the duration of an item that was determined while streaming it.
 
@@ -1367,6 +1396,51 @@ async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
         persistent=True,
+    )
+
+
+MEASURED_DURATION_CACHE_CATEGORY = 52
+MEASURED_DURATION_CACHE_PROVIDER = "audio"
+MEASURED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
+
+
+async def get_measured_duration(mass: MusicAssistant, uri: str) -> float | None:
+    """
+    Get the exact length an earlier stream measured for the audio of a provider's item, if any.
+
+    Use for the length of the audio that plays: the one a source reports of itself can be
+    rounded, a little off or missing.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :return: The length in seconds, or None if no length was measured for the item.
+    """
+    duration: float | None = await mass.cache.get(
+        uri,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
+    )
+    return duration
+
+
+async def store_measured_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
+    """
+    Store the exact length of the audio of a provider's item, measured by decoding it to its end.
+
+    A length that is stored already is not written again.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :param duration: The length in seconds.
+    """
+    if await get_measured_duration(mass, uri) == duration:
+        return
+    await mass.cache.set(
+        uri,
+        duration,
+        expiration=MEASURED_DURATION_CACHE_EXPIRATION,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
     )
 
 
@@ -1403,42 +1477,45 @@ def get_bit_rate(fmt: AudioFormat) -> int:
 
 def resolve_output_player_ids(
     mass: MusicAssistant,
-    player_ids: Iterable[str],
+    protocol_ids: Iterable[str],
 ) -> set[str]:
     """
-    Resolve output destinations to their user-facing player identifiers.
+    Resolve output destinations a device protocol reports to their user-facing player identifiers.
 
     :param mass: Music Assistant instance.
-    :param player_ids: Player or protocol-player identifiers to resolve.
+    :param protocol_ids: Ids as a device protocol reports them (its group members): an id
+        names a protocol first, a player only when no protocol has it.
     :return: Deduplicated user-facing player identifiers.
     """
     resolved_ids: set[str] = set()
-    for player_id in player_ids:
-        player = mass.players.get_player(player_id)
-        resolved_ids.add(
-            player.protocol_parent_id if player and player.protocol_parent_id else player_id
-        )
+    for protocol_id in protocol_ids:
+        player = mass.players.get_player_by_protocol(protocol_id)
+        resolved_ids.add(player.player_id if player else protocol_id)
     return resolved_ids
 
 
-def is_grouping_preventing_dsp(player: Player) -> bool:
+def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     """
     Check if grouping is preventing DSP from being applied to this leader/PlayerGroup.
 
     If this returns True, no DSP should be applied to the player.
     This function will not check if the Player is in a group, the caller should do that first.
+
+    :param player: The protocol that renders the audio of the player.
     """
-    # We require the caller to handle non-leader cases themselves since player.state.synced_to
+    # We require the caller to handle non-leader cases themselves since synced_to
     # can be unreliable in some edge cases
-    multi_device_dsp_supported = PlayerFeature.MULTI_DEVICE_DSP in player.state.supported_features
-    child_count = len(player.state.group_members) if player.state.group_members else 0
+    multi_device_dsp_supported = PlayerFeature.MULTI_DEVICE_DSP in player.supported_features
+    # a protocol that leads no group reports no members, or only itself
+    members = player.group_members
+    child_count = 0 if members == [player.protocol_id] else len(members)
 
     is_multiple_devices: bool
     if player.provider.domain == "player_group":
         # PlayerGroups have no leader, so having a child count of 1 means
         # the group actually contains only a single player.
         is_multiple_devices = child_count > 1
-    elif player.state.type == PlayerType.GROUP:
+    elif player.type == PlayerType.GROUP:
         # This is an group player external to Music Assistant.
         is_multiple_devices = True
     else:
@@ -1526,3 +1603,28 @@ def get_normalization_mode(
 
     # simply return the preference
     return preference
+
+
+async def _relay_to_queue(
+    inner: AsyncGenerator[bytes], queue: asyncio.Queue[bytes | Exception | None]
+) -> None:
+    """
+    Put the chunks of a stream on a queue, followed by None at its end or the error it raised.
+
+    :param inner: The stream to relay.
+    :param queue: The queue its consumer reads from.
+    """
+    try:
+        async with aclosing(inner) as managed_inner:
+            async for chunk in managed_inner:
+                await queue.put(chunk)
+    except (Exception, asyncio.CancelledError) as err:
+        task = asyncio.current_task()
+        assert task is not None
+        # Cancellation must not wait for a queue the closing consumer no longer drains.
+        if task.cancelling():
+            raise
+        # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
+        await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
+    else:
+        await queue.put(None)

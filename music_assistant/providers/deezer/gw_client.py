@@ -7,19 +7,28 @@ cookie based on the api_token.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiohttp import ClientSession, ClientTimeout
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, RateLimited
 from yarl import URL
 
 from music_assistant.helpers.datetime import future_timestamp, utc_timestamp
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    parse_retry_after,
+    throttle_with_retries,
+)
+
+from .constants import API_RATE_LIMIT, API_RATE_PERIOD
 
 if TYPE_CHECKING:
     from aiohttp import ClientResponse
     from music_assistant_models.streamdetails import StreamDetails
 
+# mimics a browser on the Deezer web player, whose private gw-light API this uses (#625)
 USER_AGENT_HEADER = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/79.0.3945.130 Safari/537.36"
@@ -178,7 +187,8 @@ class GWClient:
                 "media": {
                     "id": last_track.item_id,
                     "type": "song",
-                    "format": last_track.data["format"],
+                    # Deezer drops a listen reported as FLAC_24, a hi-res play counts as FLAC
+                    "format": last_track.data["format"].removesuffix("_24"),
                 },
                 "type": 1,
                 "stat": {
@@ -188,7 +198,8 @@ class GWClient:
                     "next": bool(next_track),
                 },
                 "lt": int(seconds_streamed),
-                "ctxt": {"t": "search_page", "id": last_track.item_id},
+                "ctxt": last_track.data.get("context")
+                or {"t": "search_page", "id": last_track.item_id},
                 "dev": {"v": "10020230525142740", "t": 0},
                 "ls": [],
                 "ts_listen": int(last_track.data["start_ts"]),

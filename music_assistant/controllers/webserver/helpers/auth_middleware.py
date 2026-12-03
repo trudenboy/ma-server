@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Self, cast
@@ -19,7 +20,7 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
 )
 
-from .auth_providers import get_ha_user_details, get_ha_user_role
+from .auth_providers import get_ha_user_details, get_or_create_ha_user
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 
@@ -27,14 +28,44 @@ if TYPE_CHECKING:
     from aiohttp import web
 
     from music_assistant import MusicAssistant
+    from music_assistant.models.player import Player
 
 # Context key for storing authenticated user in request
 USER_CONTEXT_KEY = "authenticated_user"
+# API websocket query parameter and Sendspin auth message field with which a browser
+# identifies itself over Home Assistant Ingress
+INGRESS_CLIENT_KEY: Final = "ingress_client_key"
 
 # TEMPORARY workaround for the 2.9 stable branch until the scope based authorization
 # from 2.10 lands: admin-only commands the Home Assistant system user may execute,
 # so add-on users are not blocked by the insufficient rights error.
 SYSTEM_USER_ALLOWED_ADMIN_COMMANDS = ("players/remove", "config/players/remove", "auth/users")
+
+# Scopes that stay with the builtin admin role, as each one reaches past a household member
+# into accounts, the private things of other members or the server itself: users.manage sets
+# the password of any user, users.impersonate acts as any user, library.manage manages every
+# playlist including private ones, config.providers.write reconfigures every provider
+# including the Home Assistant plugin that signs users in, config.core.write changes the
+# addresses and sign-up settings of the server and system.manage runs its maintenance
+CUSTOM_ROLE_FORBIDDEN_SCOPES: Final[frozenset[Scope]] = frozenset(
+    {
+        Scope.ALL,
+        Scope.UNKNOWN,
+        Scope.USERS_MANAGE,
+        Scope.USERS_IMPERSONATE,
+        Scope.LIBRARY_MANAGE,
+        Scope.CONFIG_PROVIDERS_WRITE,
+        Scope.CONFIG_CORE_WRITE,
+        Scope.SYSTEM_MANAGE,
+    }
+)
+# Scopes a custom role holds along with a scope that is of no use without them
+_CUSTOM_ROLE_IMPLIED_SCOPES: Final[Mapping[Scope, frozenset[Scope]]] = {
+    Scope.CONFIG_PLAYERS_WRITE: frozenset({Scope.CONFIG_PLAYERS_READ}),
+    Scope.CONFIG_PROVIDERS_OWN: frozenset({Scope.CONFIG_PROVIDERS_READ}),
+}
+# Scopes granted to each of the custom roles, by role id (see set_custom_role_scopes)
+_custom_role_scopes: Final[dict[str, frozenset[Scope]]] = {}
 
 # ContextVar for tracking current user and token across async calls
 current_user: ContextVar[User | None] = ContextVar("current_user", default=None)
@@ -212,15 +243,103 @@ async def get_authenticated_user(request: web.Request) -> User | None:
     return user
 
 
-def has_scope(user: User, scope: Scope) -> bool:
+async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str]) -> User | None:
+    """
+    Resolve the user of a Home Assistant Ingress request, creating it on a first sign-in.
+
+    :param mass: The MusicAssistant instance.
+    :param headers: The request headers Home Assistant Ingress sets.
+    :return: The user, or None when the headers name no Home Assistant user, the user is not
+        linked yet and Home Assistant can not confirm it, or its account is disabled.
+    """
+    ingress_user_id = headers.get("X-Remote-User-ID")
+    ingress_username = headers.get("X-Remote-User-Name")
+    ingress_display_name = headers.get("X-Remote-User-Display-Name")
+
+    # Require all Ingress headers to be present for security
+    if not (ingress_user_id and ingress_username):
+        return None
+
+    ha_username, ha_display_name, avatar_url = await get_ha_user_details(mass, ingress_user_id)
+    linked_user = await mass.webserver.auth.get_user_by_provider_link(
+        AuthProviderType.HOME_ASSISTANT, ingress_user_id, include_disabled=True
+    )
+    # an account not linked yet may only be matched or created under a username HA confirms
+    if linked_user is None and ha_username is None:
+        LOGGER.warning(
+            "Refused Home Assistant Ingress sign-in for %s: "
+            "Home Assistant could not confirm the user",
+            ingress_username,
+        )
+        return None
+    # Ingress users are created on first sign-in, as HA already authenticated them
+    user = await get_or_create_ha_user(
+        mass,
+        ingress_user_id,
+        ha_username or ingress_username,
+        ha_display_name or ingress_display_name,
+        avatar_url,
+        allow_create=True,
+    )
+    if user and not user.enabled:
+        LOGGER.warning(
+            "Refused Home Assistant Ingress sign-in for %s: "
+            "the Music Assistant account %s is disabled",
+            ingress_username,
+            user.username,
+        )
+        return None
+    return user
+
+
+def has_scope(user: User, scope: Scope | tuple[Scope, ...]) -> bool:
     """
     Check if the given user is granted the given scope (through its role).
 
     :param user: The user to check.
-    :param scope: The scope required.
+    :param scope: The scope required, or a tuple of scopes of which one suffices.
     """
-    role_scopes = ROLE_SCOPES.get(user.role, frozenset())
-    return Scope.ALL in role_scopes or scope in role_scopes
+    role_scopes = ROLE_SCOPES.get(user.role)
+    if role_scopes is None:
+        role_scopes = _custom_role_scopes.get(user.role, frozenset())
+    if Scope.ALL in role_scopes:
+        return True
+    if isinstance(scope, tuple):
+        return any(one in role_scopes for one in scope)
+    return scope in role_scopes
+
+
+def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
+    """
+    Return the sorted scopes a custom role holds when it is granted the given scopes.
+
+    A custom role always holds the scopes of a guest, and the scopes that a granted
+    scope is of no use without.
+
+    :param scopes: The scopes to grant the custom role.
+    :raises InvalidDataError: If a custom role can not be granted one of the scopes.
+    """
+    granted = set(scopes)
+    if refused := granted & CUSTOM_ROLE_FORBIDDEN_SCOPES:
+        raise InvalidDataError(
+            f"A custom role can not be granted {', '.join(sorted(refused))}",
+            translation_key="role_scope_not_allowed",
+        )
+    for scope in list(granted):
+        granted |= _CUSTOM_ROLE_IMPLIED_SCOPES.get(scope, frozenset())
+    return sorted(granted | _GUEST_SCOPES)
+
+
+def set_custom_role_scopes(role_scopes: Mapping[str, Iterable[Scope]]) -> None:
+    """
+    Set the scopes granted by the custom roles, replacing the ones set before.
+
+    :param role_scopes: The scopes each custom role grants, by role id.
+    """
+    _custom_role_scopes.clear()
+    _custom_role_scopes.update(
+        {role_id: frozenset(scopes) for role_id, scopes in role_scopes.items()}
+    )
 
 
 async def resolve_impersonated_user(
@@ -228,19 +347,22 @@ async def resolve_impersonated_user(
     provider_type: AuthProviderType,
     provider_user_id: str,
     required: bool = True,
+    required_scope: Scope | tuple[Scope, ...] | None = None,
 ) -> User | None:
     """
     Resolve and validate the user to impersonate for the current call.
 
     A builtin user is looked up by user_id or username, users of other auth providers
     by their provider link. The authenticated caller may always impersonate itself,
-    impersonating another user requires the users.impersonate scope.
+    impersonating another user requires the users.impersonate scope. The target must hold
+    the command's required scope itself, so impersonation never grants more than its role.
 
     :param mass: The MusicAssistant instance.
     :param provider_type: The auth provider the user reference belongs to.
     :param provider_user_id: The user's id at that provider.
     :param required: Raise if the user cannot be found, instead of
         resolving to None (no impersonation).
+    :param required_scope: The scope(s) the command requires, None for no check.
     """
     authenticated_user = current_user.get()
     if authenticated_user is None:
@@ -273,10 +395,19 @@ async def resolve_impersonated_user(
         raise InsufficientPermissions(
             "The users.impersonate scope is required to impersonate another user."
         )
+    if required_scope and not has_scope(target_user, required_scope):
+        scopes = required_scope if isinstance(required_scope, tuple) else (required_scope,)
+        raise InsufficientPermissions(
+            f"The impersonated user lacks the {' or '.join(map(str, scopes))} scope"
+        )
     return target_user
 
 
-async def resolve_command_impersonation(mass: MusicAssistant, args: dict[str, Any]) -> User | None:
+async def resolve_command_impersonation(
+    mass: MusicAssistant,
+    args: dict[str, Any],
+    required_scope: Scope | tuple[Scope, ...] | None = None,
+) -> User | None:
     """
     Pop and resolve the optional impersonation argument for an API command invocation.
 
@@ -288,6 +419,8 @@ async def resolve_command_impersonation(mass: MusicAssistant, args: dict[str, An
 
     :param mass: The MusicAssistant instance.
     :param args: The (mutable) arguments dict of the incoming command.
+    :param required_scope: The scope(s) the command requires; the impersonated user
+        must hold it as well, so impersonation never grants more than its own role.
     """
     user_arg = args.pop("user", None)
     # username is accepted as (deprecated) alias for user
@@ -298,8 +431,12 @@ async def resolve_command_impersonation(mass: MusicAssistant, args: dict[str, An
     if not target:
         return None
     if isinstance(target, Mapping):
-        return await resolve_impersonated_user(mass, *_parse_provider_user_arg(target))
-    return await resolve_impersonated_user(mass, AuthProviderType.BUILTIN, str(target))
+        return await resolve_impersonated_user(
+            mass, *_parse_provider_user_arg(target), required_scope=required_scope
+        )
+    return await resolve_impersonated_user(
+        mass, AuthProviderType.BUILTIN, str(target), required_scope=required_scope
+    )
 
 
 def _parse_provider_user_arg(value: Mapping[str, Any]) -> tuple[AuthProviderType, str, bool]:
@@ -328,6 +465,65 @@ def get_current_user() -> User | None:
     return current_user.get()
 
 
+def is_own_client_player(player: Player | None) -> bool:
+    """
+    Return whether the given player is the private client player the caller connected on.
+
+    A private client player (browser session, desktop or mobile app) is bound to the
+    connection that announced it, so its owner may always use it regardless of their
+    player filter. Only private players qualify, so a shared speaker cannot be claimed
+    by announcing its id. Another user the caller acts as never connected on it, so it does
+    not count for them.
+
+    :param player: The player to check, or None.
+    """
+    # a client announces the id of its own protocol, which is attached to its player
+    client_protocol = (
+        player.attached_protocols.get(get_sendspin_player_id() or "") if player else None
+    )
+    if client_protocol is None or not client_protocol.private:
+        return False
+    acting_user = get_impersonated_user()
+    authenticated_user = current_user.get()
+    return acting_user is None or (
+        authenticated_user is not None and acting_user.user_id == authenticated_user.user_id
+    )
+
+
+def player_access_filter(user: User | None) -> list[str] | None:
+    """
+    Return the player ids the user is limited to, or None when unrestricted.
+
+    An empty player_filter, or the full-access Scope.ALL, leaves the user unrestricted.
+    The private client player exemption is per player and not reflected here; use
+    has_player_access for an access decision that honors it.
+
+    :param user: The user to check, or None for an unauthenticated caller.
+    """
+    if user is None or has_scope(user, Scope.ALL):
+        return None
+    return user.player_filter or None
+
+
+def has_player_access(user: User | None, player_id: str, player: Player | None = None) -> bool:
+    """
+    Return whether the given user may use the player (or queue) with the given id.
+
+    A user limited to a player_filter may only use the players in it; an empty filter,
+    or the full-access Scope.ALL, leaves the user unrestricted. A user may always use the
+    private client player they connected on, even when it is not in their filter.
+
+    :param user: The user to check, or None for an unauthenticated caller.
+    :param player_id: The id of the player (or queue) to check access to.
+    :param player: The player looked up for that id, when available. Its own id is checked
+        instead of the given one (which may be a legacy id), and it honors the private
+        client exemption.
+    """
+    allowed = player_access_filter(user)
+    checked_id = player.player_id if player else player_id
+    return allowed is None or checked_id in allowed or is_own_client_player(player)
+
+
 def set_current_user(user: User | None) -> None:
     """
     Set the current authenticated user in context.
@@ -353,6 +549,29 @@ def set_impersonated_user(user: User | None) -> None:
     :param user: The user to set as impersonated.
     """
     impersonated_user.set(user)
+
+
+@contextmanager
+def user_auth_context(user: User | None) -> Iterator[None]:
+    """
+    Run the enclosed block as the given user instead of the requesting one.
+
+    :param user: The user to run the block as; None for the server itself.
+    """
+    current_user_token = current_user.set(user)
+    impersonated_user_token = impersonated_user.set(None)
+    try:
+        yield
+    finally:
+        impersonated_user.reset(impersonated_user_token)
+        current_user.reset(current_user_token)
+
+
+@contextmanager
+def system_auth_context() -> Iterator[None]:
+    """Run the enclosed block as the server itself, without the requesting user."""
+    with user_auth_context(None):
+        yield
 
 
 def get_current_token() -> str | None:
@@ -468,7 +687,7 @@ def is_request_from_ingress(request: web.Request) -> bool:
                 expected_ip, expected_port = ingress_site_params
                 # Request must match the ingress site's bind address and port
                 return bool(server_ip == expected_ip and server_port == expected_port)
-    except Exception:  # noqa: S110
+    except TypeError, ValueError:
         pass
 
     return False

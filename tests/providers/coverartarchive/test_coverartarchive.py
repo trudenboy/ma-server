@@ -1,10 +1,12 @@
 """Tests for the Cover Art Archive metadata provider."""
 
-from unittest.mock import AsyncMock, MagicMock
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.errors import ResourceTemporarilyUnavailable
 
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.coverartarchive import (
     SUPPORTED_FEATURES,
     CoverArtArchiveMetadataProvider,
@@ -27,7 +29,11 @@ def provider() -> CoverArtArchiveMetadataProvider:
     manifest.domain = "coverartarchive"
     config = MagicMock()
     config.get_value.return_value = "GLOBAL"
-    return CoverArtArchiveMetadataProvider(mass, manifest, config, SUPPORTED_FEATURES)
+    provider = CoverArtArchiveMetadataProvider(mass, manifest, config, SUPPORTED_FEATURES)
+    # the shared throttler paces lookups a second apart and backs off for minutes on a
+    # failure; a test gets one of its own that does neither
+    provider.throttler = ThrottlerManager(rate_limit=100, period=1, initial_backoff=0)
+    return provider
 
 
 def _response_cm(response: MagicMock) -> MagicMock:
@@ -80,7 +86,7 @@ async def test_get_cover_art_url_without_a_cover_is_one_request(
     head.assert_called_once_with(COVER_URL, allow_redirects=False)
 
 
-async def test_get_cover_art_url_propagates_transient_error(
+async def test_release_group_cover_url_retries_a_transient_error(
     provider: CoverArtArchiveMetadataProvider,
 ) -> None:
     """A 5xx failure surfaces as ResourceTemporarilyUnavailable, not cached as 'no cover art'."""

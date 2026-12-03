@@ -3,13 +3,14 @@ Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
 item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, and cleaning up stale buffers. Owns no per-queue state; it is mixed into the controller
-and reads/mutates the controller's `PlayerQueueData` records.
+playback, and releasing the audio of a queue that stops or is cleared. Owns no per-queue state; it
+is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import (
@@ -20,17 +21,23 @@ from music_assistant_models.errors import (
     AudioError,
     MediaNotFoundError,
     QueueEmpty,
+    ResourceBusyError,
 )
 
-from music_assistant.constants import (
-    VERBOSE_LOG_LEVEL,
-)
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
+from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from music_assistant_models.auth import User
+    from music_assistant_models.media_items import Album, Playlist, Track
     from music_assistant_models.queue_item import QueueItem
+
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 
 
 class StreamFeederMixin(_PlayerQueuesBase):
@@ -103,10 +110,12 @@ class StreamFeederMixin(_PlayerQueuesBase):
                 await self.mass.streams.audio.get_audio_buffer(
                     prepared_item,
                     reason="prepare_next",
-                    capacity_wait_timeout=STREAM_SLOT_WAIT_TIMEOUT,
-                    # speculative preparation gives up softly, so it must stay cheap:
-                    # leave the cross-provider search to the actual playback start
+                    capacity_wait_timeout=capacity_wait_timeout,
+                    # speculative preparation gives up softly, so it must stay cheap and
+                    # harmless: leave the cross-provider search around a stream limit and
+                    # taking another queue's slot over to the actual playback start
                     allow_provider_match=False,
+                    take_over_slots=False,
                 )
                 # removal paths that do not cancel this task (replace_next, delete) can take
                 # the item off the queue while the buffer fills; the stale-buffer sweep walks
@@ -205,20 +214,12 @@ class StreamFeederMixin(_PlayerQueuesBase):
             # ignore this for flow mode
             return
 
-        async def _enqueue_next_item_on_player(next_item: QueueItem) -> None:
-            # Player state updates can lag behind queue loading, so wait before validating.
-            async with self.mass.players.wait_for_player_update(
-                queue_id,
-                attribute_name="playback_state",
-                attribute_value=PlaybackState.PLAYING,
-            ):
-                pass
-
+        async def _hand_over_to_player(next_item: QueueItem) -> None:
             player = self.mass.players.get_player(queue_id)
             if (
                 player is None
-                or player.state.playback_state != PlaybackState.PLAYING
-                or player.state.active_source not in (queue.queue_id, None)
+                or player.playback_state != PlaybackState.PLAYING
+                or player.active_source not in (queue.queue_id, None)
                 or queue_data.session_id != session_id
                 or queue.flow_mode
             ):
@@ -229,8 +230,8 @@ class StreamFeederMixin(_PlayerQueuesBase):
                     "(state: %s, source: %s, same session: %s, flow mode: %s)",
                     next_item.name,
                     queue.display_name,
-                    player.state.playback_state if player else "player unavailable",
-                    player.state.active_source if player else None,
+                    player.playback_state if player else "player unavailable",
+                    player.active_source if player else None,
                     queue_data.session_id == session_id,
                     queue.flow_mode,
                 )
@@ -244,6 +245,13 @@ class StreamFeederMixin(_PlayerQueuesBase):
                 # this handover can have replaced the scheduled one of the item that follows now
                 self.update_next_item_on_player(queue_id)
                 return
+            if (
+                next_item.queue_item_id == current_item.queue_item_id
+                and next_item.streamdetails is not None
+                and next_item.streamdetails.seek_position
+            ):
+                # a repeat plays the item over from the start, not from where this pass started
+                await self._load_item(next_item)
 
             await self.mass.players.enqueue_next_media(
                 player_id=queue_id,
@@ -308,9 +316,9 @@ class StreamFeederMixin(_PlayerQueuesBase):
 
         task_id = f"preload_next_item_{queue_id}"
         self.mass.create_task(
-            _preload_streamdetails,
-            item_id_in_buffer,
+            _preload_streamdetails(item_id_in_buffer),
             task_id=task_id,
+            task_name=task_id,
             abort_existing=True,
         )
 
@@ -364,6 +372,7 @@ class StreamFeederMixin(_PlayerQueuesBase):
         This clears:
         - All audio buffers attached to queue item streamdetails
         - Any pending crossfade data for the queue
+        - The files players fetched its tracks as
 
         :param queue_id: The queue ID to clean up.
         :param session_id: The playback session being stopped. Audio the queue's currently

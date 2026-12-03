@@ -6,12 +6,14 @@ import time
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.enums import SleepTimerMode
+from music_assistant_models.errors import InvalidCommand, MediaNotFoundError
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 
 QUEUE_ID = "q1"
@@ -57,8 +59,9 @@ def _controller_with_stale_queue() -> tuple[
 
 
 async def test_play_index_resets_elapsed_with_item_switch() -> None:
-    """Starting a new item zeroes elapsed_time and freshens its timestamp."""
+    """Starting a new item zeroes elapsed_time, freshens its timestamp and takes its speed."""
     ctrl, queue, signals = _controller_with_stale_queue()
+    queue.playback_speed = 2.0
     before = time.time()
 
     await ctrl.play_index(QUEUE_ID, 1)
@@ -67,6 +70,7 @@ async def test_play_index_resets_elapsed_with_item_switch() -> None:
     assert queue.current_item.queue_item_id == "new"
     assert queue.elapsed_time == 0
     assert queue.elapsed_time_last_updated >= before
+    assert queue.playback_speed == 1.0
     # no signaled state may pair the new item with the previous item's elapsed
     assert all(elapsed == 0 for item_id, elapsed in signals if item_id == "new"), signals
 
@@ -79,6 +83,29 @@ async def test_play_index_sets_elapsed_to_seek_position() -> None:
 
     assert queue.elapsed_time == 30
     assert all(elapsed == 30 for item_id, elapsed in signals if item_id == "new"), signals
+
+
+async def test_play_index_moves_the_sleep_timer_stop_to_the_new_item() -> None:
+    """A user switch moves the point a sleep timer stops at to the end of the new item."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    queue_data.sleep_timer_target = SleepTimerTarget(SleepTimerMode.END_OF_ITEM, "old", 50_000)
+
+    await ctrl.play_index(QUEUE_ID, 1)
+
+    assert queue_data.sleep_timer_target == SleepTimerTarget(SleepTimerMode.END_OF_ITEM, "new", 279)
+
+
+async def test_play_index_drops_a_step_that_has_not_played_yet() -> None:
+    """An item that starts to play takes the place of a next or a previous that still waits."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+
+    await ctrl._play_index(QUEUE_ID, 1, None, fade_in=False)
+
+    # the second for which the step holds its item back, and its move once that waits
+    step = f"queue_play_index_{QUEUE_ID}"
+    ctrl.mass.cancel_timer.assert_any_call(step)  # type: ignore[attr-defined]
+    ctrl.mass.cancel_task.assert_any_call(step)  # type: ignore[attr-defined]
 
 
 async def test_seek_publishes_target_before_restarting_stream() -> None:
@@ -145,6 +172,17 @@ async def test_play_index_retry_fallback_discards_failed_items_seek_position() -
     assert all(elapsed == 0 for item_id, elapsed in signals if item_id == "fallback"), signals
 
 
+async def test_seek_past_duration_still_raises() -> None:
+    """The absolute seek keeps rejecting out-of-range positions (relative skip clamps instead)."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(InvalidCommand, match="outside of duration range") as error:
+        await ctrl.seek(QUEUE_ID, 50_001)
+    assert error.value.translation_key == "seek_past_end"
+    assert error.value.translation_args == ["old"]
+
+
 async def test_play_index_stops_and_reports_a_source_capacity_failure() -> None:
     """Exhausted source capacity stops the queue instead of skipping to another item."""
     ctrl, _queue, _signals = _controller_with_stale_queue()
@@ -161,6 +199,28 @@ async def test_play_index_stops_and_reports_a_source_capacity_failure() -> None:
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]
 
     with pytest.raises(ProviderStreamLimitError):
+        await ctrl.play_index(QUEUE_ID, 1)
+
+    assert queue_item.available
+    assert ctrl._load_item.await_count == 1
+    ctrl.stop.assert_awaited_once_with(QUEUE_ID)
+
+
+@pytest.mark.asyncio
+async def test_play_index_stops_and_reports_a_full_radio_station() -> None:
+    """A full radio station stops the queue and reaches the user instead of a skip."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+    queue_item = ctrl._queue_data[QUEUE_ID].items[1]
+    ctrl._load_item = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RadioStreamRefusedError(
+            "http://radio.example.com/stream", "403 Too many clients connected"
+        )
+    )
+    # another item is available, so a skip would otherwise be attempted
+    ctrl._get_next_index = Mock(return_value=0)  # type: ignore[method-assign]
+    ctrl.stop = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(RadioStreamRefusedError):
         await ctrl.play_index(QUEUE_ID, 1)
 
     assert queue_item.available

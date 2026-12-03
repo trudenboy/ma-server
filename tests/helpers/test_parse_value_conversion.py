@@ -7,6 +7,7 @@ import logging
 from typing import get_type_hints
 
 import pytest
+from music_assistant_models.config_entries import ConfigValueType
 
 from music_assistant.helpers.api import parse_arguments, parse_value
 

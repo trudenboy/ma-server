@@ -1,0 +1,15 @@
+{
+  "type": "music",
+  "domain": "yoto",
+  "name": "Yoto",
+  "stage": "beta",
+  "description": "Stream music, audiobooks, or podcasts, purchased from the Yoto store or provided free by the service.",
+  "codeowners": [
+    "@pantsman0"
+  ],
+  "provides": ["album", "radio", "audiobook", "podcast"],
+  "multi_instance": true,
+  "credits": ["[Yoto API](https://github.com/cdnninja/yoto_api)"],
+  "requirements": ["yoto-api==4.6.0"],
+  "documentation": "https://music-assistant.io/music-providers/yoto/"
+}

@@ -10,6 +10,7 @@ database); the unit tests at the bottom exercise the selection with mocked sourc
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -22,6 +23,7 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_SELECT_ARTIST,
+    ArtistOrder,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 
@@ -186,10 +188,10 @@ def _track_obj(name: str, version: str = "") -> Track:
     return Track(item_id=name, provider="test", name=name, version=version, provider_mappings=set())
 
 
-def _prov_mapping(instance: str, item_id: str) -> ProviderMapping:
+def _prov_mapping(instance: str, item_id: str, in_library: bool = False) -> ProviderMapping:
     """Create a provider mapping for the given (streaming) provider instance."""
     return ProviderMapping(
-        item_id=item_id, provider_domain="test", provider_instance=instance, in_library=False
+        item_id=item_id, provider_domain="test", provider_instance=instance, in_library=in_library
     )
 
 
@@ -202,6 +204,14 @@ def _fake_queues(selection: str) -> MagicMock:
     """Create a mock standing in for the media resolver, with the artist option preselected."""
     fake = MagicMock()
     fake.mass.config.get_raw_core_config_value = MagicMock(return_value=selection)
+    fake._resolve_library_artist = AsyncMock(
+        return_value=_artist_obj({_prov_mapping("p1", "a1", in_library=True)})
+    )
+    fake.get_artist_order = MagicMock(return_value=ArtistOrder.SHUFFLED_TRACKS)
+    fake._album_order_applies = MagicMock(return_value=False)
+    # the real resolution under the shuffled order
+    fake.resolve_artist_tracks = partial(MediaResolver.resolve_artist_tracks, fake)
+    fake._shuffled_artist_tracks = partial(MediaResolver._shuffled_artist_tracks, fake)
     return fake
 
 

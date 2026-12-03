@@ -80,20 +80,23 @@ def _reset_image_caches() -> Iterator[None]:
 
 def _fake_image_provider(instance_id: str, resolved_path: str) -> LocalFileSystemProvider:
     """
-    Build a bare filesystem provider that resolves any image path to `resolved_path`.
+    Build a bare filesystem provider that resolves any image path to the file at `resolved_path`.
 
-    A real provider instance is used rather than a mock because the image helpers narrow
-    on the concrete provider types before calling `resolve_image`.
+    A real provider instance is used rather than a mock so the image helpers resolve the
+    path through the provider's own `resolve_image`.
 
     :param instance_id: Instance id to register the provider under.
-    :param resolved_path: Absolute path every image path resolves to.
+    :param resolved_path: Absolute path of the file every image path resolves to.
     """
     provider = LocalFileSystemProvider.__new__(LocalFileSystemProvider)
     provider.config = MagicMock(instance_id=instance_id)
     provider.manifest = MagicMock(domain="filesystem_local")
     provider.logger = MagicMock()
     provider.available = True
-    provider.resolve_image = AsyncMock(return_value=resolved_path)  # type: ignore[method-assign]
+    # the image data itself, like the provider's own resolve_image returns
+    provider.resolve_image = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda _path: Path(resolved_path).read_bytes()
+    )
     return provider
 
 
@@ -527,6 +530,29 @@ def test_is_svg_data() -> None:
     assert not is_svg_data(b'<?xml version="1.0"?><rss></rss>')
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\xef\xbb\xbf<?xml version='1.0'?>\n<!-- logo -->\n<svg viewBox='0 0 1 1'/>", True),
+        (b'<!DOCTYPE svg [\n<!ENTITY ns "http://www.w3.org/2000/svg">\n]>\n<svg>', True),
+        (b"<!DOCTYPE html><html><head><svg></svg>", False),
+        (b"<!-- icon --><html><svg></svg>", False),
+        (b"<svgfoo></svgfoo>", False),
+    ],
+)
+def test_is_svg_data_requires_an_svg_root(data: bytes, expected: bool) -> None:
+    """Only a document whose root element is <svg> counts as SVG data."""
+    assert is_svg_data(data) is expected
+
+
+@pytest.mark.parametrize("data", [b"<!---->" * 146, b"<!--" + b"a" * 5000])
+def test_is_svg_data_is_fast_on_adversarial_prologs(data: bytes) -> None:
+    """A prolog that never reaches an <svg> root is rejected without backtracking."""
+    start = time.perf_counter()
+    assert not is_svg_data(data)
+    assert time.perf_counter() - start < 0.5
+
+
 def test_detect_image_content_format() -> None:
     """Image format is sniffed from leading magic bytes (png/jpg/svg)."""
     assert detect_image_content_format(b"\x89PNG\r\n\x1a\n....") == "png"
@@ -749,7 +775,7 @@ async def test_absolute_path_is_read_without_its_provider(
     """
     An absolute image path stays readable while its provider is unavailable.
 
-    Providers that write their own image files (playlist artwork, collages) pair an
+    Providers that write their own image files (such as playlist artwork) pair an
     absolute path with their instance id, and such a file needs no provider to be read.
     """
     mass = metadata_controller.mass

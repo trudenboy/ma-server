@@ -1,13 +1,11 @@
-"""Tests for protocol player linking and universal player creation."""
+"""Tests for which player a protocol belongs to, and what a player of several protocols is."""
 
-import asyncio
-import inspect
-import logging
+from __future__ import annotations
+
 import re
-from collections.abc import Awaitable, Iterator
+import secrets
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
 
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
@@ -26,6 +24,7 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.constants import ATTR_ENABLED, CONF_PLAYERS
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.matching import DeviceIdentity, identifiers_match
 from music_assistant.helpers.util import enrich_device_mac_address
 from music_assistant.models.player import DeviceInfo, LinkedOutputProtocol, Player
 from music_assistant.models.player_provider import PlayerProvider
@@ -37,256 +36,23 @@ from music_assistant.providers.universal_player.player import (
 from music_assistant.providers.universal_player.provider import UniversalPlayerProvider
 
 
-def create_mock_config(name: str) -> MagicMock:
-    """Create a mock player config with the given name."""
-    config = MagicMock()
-    config.name = None  # No custom name, use default
-    config.default_name = name
-    return config
-
-
-def create_mock_universal_provider(mock_mass: MagicMock) -> UniversalPlayerProvider:
-    """Create a mock UniversalPlayerProvider for testing."""
-    # Create a mock manifest
-    manifest = MagicMock()
-    manifest.domain = "universal_player"
-    manifest.name = "Universal Player"
-
-    # Create provider with the mock manifest
-    provider = UniversalPlayerProvider.__new__(UniversalPlayerProvider)
-    provider.mass = mock_mass
-    provider.manifest = manifest
-    provider.logger = logging.getLogger("test.universal_player")
-    # Add config mock for instance_id property
-    config = MagicMock()
-    config.instance_id = "universal_player"
-    config.name = None
-    provider.config = config
-    # Initialize the lock that would normally be set in handle_async_init
-    provider._lock = asyncio.Lock()
-    return provider
-
-
-# Player id of the universal player a device was wrapped in earlier, as minted once
-# by UniversalPlayerProvider.mint_player_id.
-STORED_UNIVERSAL_ID = "up1a2b3c4d"
-
-
-def _wire_nested_config(mock_mass: MagicMock, store: dict[str, Any]) -> None:
-    """Wire mass.config get/set/remove to a nested, path-addressable store."""
-
-    def _get(key: str, default: object = None) -> object:
-        node: Any = store
-        for part in key.split("/"):
-            if not isinstance(node, dict) or part not in node:
-                return default
-            node = node[part]
-        return node
-
-    def _set(key: str, value: object) -> None:
-        parts = key.split("/")
-        node: dict[str, Any] = store
-        for part in parts[:-1]:
-            node = node.setdefault(part, {})
-        node[parts[-1]] = value
-
-    def _remove(key: str) -> None:
-        parts = key.split("/")
-        node: Any = store
-        for part in parts[:-1]:
-            node = node.get(part) if isinstance(node, dict) else None
-            if node is None:
-                return
-        if isinstance(node, dict):
-            node.pop(parts[-1], None)
-
-    mock_mass.config.get = MagicMock(side_effect=_get)
-    mock_mass.config.set = MagicMock(side_effect=_set)
-    mock_mass.config.remove = MagicMock(side_effect=_remove)
-
-
-def _fake_create_default_player_config(
-    store: dict[str, Any],
-    player_id: str,
-    provider: str,
-    player_type: PlayerType,
-    name: str | None = None,
-    enabled: bool = True,
-    values: dict[str, Any] | None = None,
-) -> None:
-    """
-    Mirror ConfigController.create_default_player_config against a plain dict store.
-
-    Only the parts the universal player flows depend on: a fresh config keeps the
-    creation-time name as the default name only, an existing config keeps its type.
-    """
-    players: dict[str, Any] = store.setdefault(CONF_PLAYERS, {})
-    if existing := players.get(player_id):
-        if name and name != existing.get("default_name"):
-            existing["default_name"] = name
-        return
-    players[player_id] = {
-        "player_id": player_id,
-        "provider": provider,
-        "player_type": player_type.value,
-        "enabled": enabled,
-        "name": None,
-        "default_name": name,
-        "values": dict(values or {}),
-    }
-
-
-class MockProvider:
-    """Mock player provider for testing."""
-
-    def __init__(
-        self, domain: str, instance_id: str = "test_instance", mass: MagicMock | None = None
-    ) -> None:
-        """Initialize the mock provider."""
-        self.domain = domain
-        self.instance_id = instance_id
-        self.name = f"Mock {domain.title()}"
-        self.manifest = MagicMock()
-        self.manifest.name = f"Mock {domain} Provider"
-        self.mass = mass or MagicMock()
-        self.logger = logging.getLogger(f"test.{domain}")
-        # the controller iterates these when a group related field changes
-        self.players: list[Player] = []
-
-
-class MockPlayer(Player):
-    """Mock player for testing."""
-
-    def __init__(
-        self,
-        provider: MockProvider,
-        player_id: str,
-        name: str,
-        player_type: PlayerType = PlayerType.PLAYER,
-        identifiers: dict[IdentifierType, str] | None = None,
-    ) -> None:
-        """Initialize the mock player."""
-        # Set up the mock config before calling super().__init__
-        # because the parent __init__ accesses config
-        provider.mass.config.get_base_player_config.return_value = create_mock_config(name)
-
-        super().__init__(provider, player_id)  # type: ignore[arg-type]
-        self._attr_name = name
-        # Set type as instance attribute (overrides class attribute)
-        self._attr_type = player_type
-        self._attr_available = True
-        self._attr_powered = True
-        self._attr_supported_features = {PlayerFeature.VOLUME_SET}
-        self._attr_can_group_with = set()
-
-        # Set up device info with identifiers
-        self._attr_device_info = DeviceInfo(
-            model="Test Model",
-            manufacturer="Test Manufacturer",
-        )
-        if identifiers:
-            for conn_type, value in identifiers.items():
-                self._attr_device_info.add_identifier(conn_type, value)
-
-        # Clear cached properties after modifying attributes
-        self._cache.clear()
-
-        # Update state to reflect the modified attributes
-        self.update_state(signal_event=False)
-
-    async def stop(self) -> None:
-        """Stop playback - required abstract method."""
-
-    async def set_members(
-        self,
-        player_ids_to_add: list[str] | None = None,
-        player_ids_to_remove: list[str] | None = None,
-    ) -> None:
-        """Mock implementation of set_members."""
-        current_members = set(getattr(self, "_attr_group_members", []))
-
-        if player_ids_to_add:
-            current_members.update(player_ids_to_add)
-
-        if player_ids_to_remove:
-            current_members.difference_update(player_ids_to_remove)
-
-        # Always include self as first member if there are members
-        if current_members:
-            self._attr_group_members = [self.player_id] + [
-                pid for pid in current_members if pid != self.player_id
-            ]
-        else:
-            self._attr_group_members = []
-
-        # Clear cache to reflect changes
-        self._cache.clear()
-
-
-class SessionBoundMockPlayer(MockPlayer):
-    """Mock player whose native grouping attaches members to its own stream (e.g. AirPlay)."""
-
-    @property
-    def native_grouping_requires_own_stream(self) -> bool:
-        """Return True: native members ride this player's own stream session."""
-        return True
-
-
-@pytest.fixture
-def mock_mass() -> Iterator[MagicMock]:
-    """Create a mock MusicAssistant instance."""
-    mass = MagicMock()
-    mass.closing = False
-    mass.config = MagicMock()
-    mass.config.get = MagicMock(return_value=[])
-
-    def _get_raw_player_config_value(
-        _player_id: str, key: str, default: str | int | None = None
-    ) -> str | int | None:
-        """Return appropriate defaults for player config values."""
-        if key == "min_volume":
-            return 0
-        if key == "max_volume":
-            return 100
-        return default
-
-    mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_player_config_value)
-    # Return "GLOBAL" for log level config (standard default)
+def _server() -> tuple[PlayerController, MagicMock]:
+    """Return a players controller on a mocked server, and that server."""
+    mass = mock_player_mass()
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
-    mass.config.set = MagicMock()
-    mass.signal_event = MagicMock()
-    mass.get_providers = MagicMock(return_value=[])
-    # awaited by the tests that replay the tasks scheduled during a config wipe
-    mass.webserver.auth.remove_from_user_filters = AsyncMock()
-    mass.webserver.auth.replace_player_in_user_filters = AsyncMock()
-    yield mass
-    for call in mass.create_task.call_args_list:
-        if call.args and inspect.iscoroutine(coro := call.args[0]):
-            coro.close()
+    controller = PlayerController(mass)
+    mass.players = controller
+    return controller, mass
 
 
-class TestIdentifiersMatch:
-    """Tests for identifier matching logic."""
+def _edge(scenario: Scenario, protocol_id: str) -> str | None:
+    """Return the id of the player a protocol is stored as belonging to."""
+    record = scenario.mass.config.get_protocol_record(protocol_id)
+    return record.get("player_id") if record else None
 
-    def test_mac_address_match(self, mock_mass: MagicMock) -> None:
-        """Test that MAC addresses match correctly."""
-        controller = PlayerController(mock_mass)
 
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "aa:bb:cc:dd:ee:ff"},  # lowercase
-        )
+# What a protocol reports about its device for matching
 
-        assert controller._identifiers_match(player_a, player_b) is True
 
     def test_mac_address_no_match(self, mock_mass: MagicMock) -> None:
         """Test that different MAC addresses don't match."""
@@ -981,10 +747,8 @@ class TestResolveStoredUniversalPlayer:
             mock_mass,
             "upnp_media_renderer",
             {
-                "player_id": "upnp_media_renderer",
-                "provider": "some_native_provider",
-                "enabled": True,
-                "values": {"linked_protocol_ids": ["ap_123456"]},
+                IdentifierType.MAC_ADDRESS: "00:0E:58:12:34:56",
+                IdentifierType.UUID: "RINCON_000E58123456",
             },
         )
         registry: dict[str, Player] = {}
@@ -2742,139 +2506,11 @@ class TestJoinActiveNativeSession:
         "member_order",
         [["wiim_c", "sonos_b"], ["sonos_b", "wiim_c"]],
     )
-    def test_native_active_parent_keeps_mixed_batch_cohesive(
-        self, mock_mass: MagicMock, member_order: list[str]
-    ) -> None:
-        """
-        A mixed batch stays cohesive on one protocol regardless of member order.
 
-        When an AirPlay-only child forces the group onto AirPlay, the natively-groupable Sonos
-        child adopts that same protocol rather than splitting off into a native sub-group -
-        whether it is added before or after the AirPlay-only child.
-        """
-        controller, players = self._build_topology(mock_mass)
-        self._add_airplay_only_child(controller, players, mock_mass)
-        self._mark_native_playing(players["sonos_a"])
-
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=member_order,
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        assert native_members == []
-        assert set(protocol_members) == {"airplay_c", "airplay_b"}
-        assert protocol_domain == "airplay"
-
-
-class TestSessionBoundNativeGrouping:
-    """
-    Grouping a parent whose native grouping only works while it renders its own stream.
-
-    Such native members are attached to that very stream, so they cannot stay natively
-    grouped once the group is moved onto one of the parent's output protocols. Parents
-    with device-side native grouping are unaffected and keep their hybrid groups.
-    """
-
-    @staticmethod
-    def _link_bridge(player: MockPlayer, bridge_id: str) -> None:
-        """Link a bridge protocol player to a native player."""
-        player.set_linked_output_protocols(
-            [
-                LinkedOutputProtocol(
-                    output_protocol_id=bridge_id,
-                    protocol_domain="sendspin",
-                    priority=40,
-                )
-            ]
-        )
-
-    def _build_topology(
-        self,
-        mock_mass: MagicMock,
-        parent_class: type[MockPlayer],
-        with_orphan: bool = False,
-    ) -> tuple[PlayerController, dict[str, MockPlayer]]:
-        """
-        Build a leader with a natively groupable member and a bridge-only member.
-
-        The leader and its member speak the same (speaker) provider, so they group natively.
-        Both also expose a bridge protocol player, which is the only way to reach the third
-        member: a native player of the bridge domain.
-
-        :param mock_mass: The mocked MusicAssistant instance.
-        :param parent_class: The player class to build the leader from.
-        :param with_orphan: Add a second natively groupable member without a bridge protocol.
-        """
-        controller = PlayerController(mock_mass)
-        speaker_provider = MockProvider("speaker", instance_id="speaker_instance", mass=mock_mass)
-        bridge_provider = MockProvider("sendspin", instance_id="sendspin_instance", mass=mock_mass)
-
-        leader = parent_class(speaker_provider, "speaker_leader", "Living Room")
-        leader._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        leader._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        leader._cache.clear()
-
-        member = MockPlayer(speaker_provider, "speaker_member", "Kitchen")
-        member._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        member._cache.clear()
-
-        bridge_leader = MockPlayer(
-            bridge_provider,
-            "bridge_leader",
-            "Living Room (Bridge)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        bridge_leader._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        bridge_leader._cache.clear()
-        bridge_leader.set_protocol_parent_id("speaker_leader")
-
-        bridge_member = MockPlayer(
-            bridge_provider,
-            "bridge_member",
-            "Kitchen (Bridge)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        bridge_member._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        bridge_member._cache.clear()
-        bridge_member.set_protocol_parent_id("speaker_member")
-
-        # native player of the bridge domain: only reachable through the bridge protocol
-        bridge_only = MockPlayer(bridge_provider, "bridge_only", "Voice Assistant")
-        bridge_only._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        bridge_only._cache.clear()
-
-        self._link_bridge(leader, "bridge_leader")
-        self._link_bridge(member, "bridge_member")
-
-        players: dict[str, MockPlayer] = {
-            "speaker_leader": leader,
-            "speaker_member": member,
-            "bridge_leader": bridge_leader,
-            "bridge_member": bridge_member,
-            "bridge_only": bridge_only,
-        }
-        if with_orphan:
-            orphan = MockPlayer(speaker_provider, "speaker_orphan", "Bedroom")
-            orphan._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-            orphan._cache.clear()
-            players["speaker_orphan"] = orphan
-
-        mock_mass.players = controller
-        controller._players = dict(players)
-        for player in players.values():
-            player.update_state(signal_event=False)
-        return controller, players
-
-    @pytest.mark.parametrize(
-        "member_order",
-        [
-            ["speaker_member", "bridge_only"],
-            ["bridge_only", "speaker_member"],
-        ],
+    assert controller._identity_of(protocol) == DeviceIdentity(
+        identifiers=frozenset(identifiers.items()),
+        domains=frozenset({domain}),
+        native=native,
     )
     def test_native_members_follow_the_group_protocol(
         self, mock_mass: MagicMock, member_order: list[str]
@@ -4833,61 +4469,49 @@ class TestNativeProtocolDomainPlayerGrouping:
 class TestEnrichPlayerIdentifiers:
     """Tests for MAC address enrichment via ARP lookup."""
 
-    @pytest.mark.asyncio
-    async def test_no_ip_skips_enrichment(self, mock_mass: MagicMock) -> None:
-        """Test that enrichment is skipped when no IP address is available."""
-        provider = MockProvider("sendspin", mass=mock_mass)
-        # Sendspin bridge player has MAC but no IP
-        player = MockPlayer(
-            provider,
-            "spb_62e5974593d3",
-            "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
+    @staticmethod
+    def _protocol(domain: str, identifiers: dict[IdentifierType, str]) -> MockProtocol:
+        """Return a protocol of the given domain that reports the given identifiers."""
+        _, mass = _server()
+        return MockProtocol(
+            MockProvider(domain, mass=mass), f"{domain}_1", "Device", identifiers=identifiers
         )
 
-        await enrich_device_mac_address(player.device_info)
+    async def test_no_ip_skips_enrichment(self) -> None:
+        """Test that enrichment is skipped when no IP address is available."""
+        # Sendspin bridge with a MAC but no IP
+        protocol = self._protocol("sendspin", {IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"})
+
+        await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged (no IP = no ARP lookup)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
 
-    @pytest.mark.asyncio
-    async def test_valid_hardware_mac_skips_enrichment(self, mock_mass: MagicMock) -> None:
+    async def test_valid_hardware_mac_skips_enrichment(self) -> None:
         """Test that a valid, non-locally-administered MAC skips enrichment."""
-        provider = MockProvider("sonos", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "sonos_123",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={
+        protocol = self._protocol(
+            "sonos",
+            {
                 IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.100",
             },
         )
 
-        await enrich_device_mac_address(player.device_info)
+        await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged (valid hardware MAC, not locally administered)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-    @pytest.mark.asyncio
-    async def test_locally_administered_bit_difference_replaces_mac(
-        self, mock_mass: MagicMock
-    ) -> None:
+    async def test_locally_administered_bit_difference_replaces_mac(self) -> None:
         """
         Test that ARP MAC replaces reported MAC when only the locally-administered bit differs.
 
         Example: AirPlay reports 56:78:C9:E6:0D:A0, ARP resolves 54:78:C9:E6:0D:A0.
         These differ only in bit 1 of the first octet (locally-administered bit).
         """
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_5678c9e60da0",
-            "WiiM Pro (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.50",
             },
@@ -4898,13 +4522,12 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="54:78:C9:E6:0D:A0",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be replaced with the ARP-resolved hardware MAC
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-    @pytest.mark.asyncio
-    async def test_completely_different_mac_replaced_by_arp(self, mock_mass: MagicMock) -> None:
+    async def test_completely_different_mac_replaced_by_arp(self) -> None:
         """
         Test that ARP result always replaces a locally-administered MAC.
 
@@ -4913,13 +4536,9 @@ class TestEnrichPlayerIdentifiers:
         because it's the hardware truth that reliably unifies protocols.
         Sendspin bridges match via AIRPLAY_ID/CAST_UUID, not MAC.
         """
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap62e5974593d3",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PLAYER,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.IP_ADDRESS: "192.168.1.200",
             },
@@ -4930,43 +4549,30 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="C0:95:6D:51:34:E0",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be replaced with ARP result (hardware truth)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
 
-    @pytest.mark.asyncio
-    async def test_no_reported_mac_uses_arp_result(self, mock_mass: MagicMock) -> None:
+    async def test_no_reported_mac_uses_arp_result(self) -> None:
         """Test that ARP MAC is used when no MAC was reported at all."""
-        provider = MockProvider("chromecast", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "cc_123",
-            "Chromecast",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.IP_ADDRESS: "192.168.1.75"},
-        )
+        protocol = self._protocol("chromecast", {IdentifierType.IP_ADDRESS: "192.168.1.75"})
 
         with patch(
             "music_assistant.helpers.util.resolve_real_mac_address",
             new_callable=AsyncMock,
             return_value="AA:BB:CC:DD:EE:FF",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be set from ARP since there was none before
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "AA:BB:CC:DD:EE:FF"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "AA:BB:CC:DD:EE:FF"
 
-    @pytest.mark.asyncio
-    async def test_invalid_mac_replaced_by_arp(self, mock_mass: MagicMock) -> None:
+    async def test_invalid_mac_replaced_by_arp(self) -> None:
         """Test that an invalid MAC (00:00:00:00:00:00) is replaced by ARP result."""
-        provider = MockProvider("dlna", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "dlna_123",
-            "DLNA Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "dlna",
+            {
                 IdentifierType.MAC_ADDRESS: "00:00:00:00:00:00",
                 IdentifierType.IP_ADDRESS: "192.168.1.60",
             },
@@ -4977,21 +4583,16 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="11:22:33:44:55:66",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # Invalid MAC should be replaced
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "11:22:33:44:55:66"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "11:22:33:44:55:66"
 
-    @pytest.mark.asyncio
-    async def test_arp_returns_none_no_change(self, mock_mass: MagicMock) -> None:
+    async def test_arp_returns_none_no_change(self) -> None:
         """Test that MAC is unchanged when ARP lookup returns None."""
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_123",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.IP_ADDRESS: "192.168.1.100",
             },
@@ -5002,27 +4603,22 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value=None,
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
 
-    @pytest.mark.asyncio
-    async def test_ipv6_mapped_ipv4_normalized(self, mock_mass: MagicMock) -> None:
+    async def test_ipv6_mapped_ipv4_normalized(self) -> None:
         """Test that IPv6-mapped IPv4 addresses are normalized."""
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_123",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "::ffff:192.168.1.100",
             },
         )
 
-        await enrich_device_mac_address(player.device_info)
+        await enrich_device_mac_address(protocol.device_info)
 
         # IP should be normalized to IPv4
         assert player.device_info.identifiers[IdentifierType.IP_ADDRESS] == "192.168.1.100"
@@ -5477,24 +5073,20 @@ class TestEnrichAndMatchIntegration:
     completely different address) works correctly with the identifier matching system.
     """
 
-    @pytest.mark.asyncio
-    async def test_apple_device_sendspin_matches_via_airplay_id(self, mock_mass: MagicMock) -> None:
+    async def test_apple_device_sendspin_matches_via_airplay_id(self) -> None:
         """
         Test the full Apple device scenario end-to-end.
 
-        1. AirPlay player registers with private MAC 62:E5:97:45:93:D3
+        1. AirPlay protocol reports private MAC 62:E5:97:45:93:D3
         2. ARP resolves to hardware MAC C0:95:6D:51:34:E0 (always used)
         3. Sendspin bridge matches via AIRPLAY_ID, not MAC
         """
-        controller = PlayerController(mock_mass)
-
-        # Create AirPlay player (Apple TV - native PLAYER type)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
+        controller, mass = _server()
+        # Apple TV: its own protocol is AirPlay
+        airplay = MockProtocol(
+            MockProvider("airplay", mass=mass),
             "ap62e5974593d3",
             "Apple TV",
-            player_type=PlayerType.PLAYER,
             identifiers={
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3",
@@ -5508,44 +5100,38 @@ class TestEnrichAndMatchIntegration:
             new_callable=AsyncMock,
             return_value="C0:95:6D:51:34:E0",
         ):
-            await enrich_device_mac_address(airplay_player.device_info)
+            await enrich_device_mac_address(airplay.device_info)
 
         # MAC replaced with ARP result
-        assert (
-            airplay_player.device_info.identifiers[IdentifierType.MAC_ADDRESS]
-            == "C0:95:6D:51:34:E0"
-        )
+        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
 
-        # Create Sendspin bridge player with AIRPLAY_ID (how Sendspin actually matches)
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        sendspin_player = MockPlayer(
-            sendspin_provider,
+        # Sendspin bridge with AIRPLAY_ID (how Sendspin actually matches)
+        sendspin = MockProtocol(
+            MockProvider("sendspin", mass=mass),
             "spb_62e5974593d3",
             "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3"},
         )
 
         # Identifiers match via AIRPLAY_ID
-        assert controller._identifiers_match(airplay_player, sendspin_player, "sendspin") is True
+        assert identifiers_match(
+            controller._identity_of(airplay), controller._identity_of(sendspin)
+        )
 
-    @pytest.mark.asyncio
-    async def test_wiim_device_mac_replaced_still_matches(self, mock_mass: MagicMock) -> None:
+    async def test_wiim_device_mac_replaced_still_matches(self) -> None:
         """
         Test that WiiM devices match after ARP enrichment.
 
         WiiM AirPlay reports 56:78:C9:E6:0D:A0 (locally administered), ARP resolves to
         54:78:C9:E6:0D:A0 (hardware). The MAC is always replaced with the ARP result.
         """
-        controller = PlayerController(mock_mass)
-
-        # Create AirPlay player (WiiM - PROTOCOL type)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
+        controller, mass = _server()
+        airplay = MockProtocol(
+            MockProvider("airplay", mass=mass),
             "ap_5678c9e60da0",
             "WiiM Pro (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={
                 IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.50",
@@ -5558,21 +5144,17 @@ class TestEnrichAndMatchIntegration:
             new_callable=AsyncMock,
             return_value="54:78:C9:E6:0D:A0",
         ):
-            await enrich_device_mac_address(airplay_player.device_info)
+            await enrich_device_mac_address(airplay.device_info)
 
         # MAC should be replaced (only bit difference)
-        assert (
-            airplay_player.device_info.identifiers[IdentifierType.MAC_ADDRESS]
-            == "54:78:C9:E6:0D:A0"
-        )
+        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-        # DLNA player also reports hardware MAC
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
+        # DLNA protocol also reports hardware MAC
+        dlna = MockProtocol(
+            MockProvider("dlna", mass=mass),
             "dlna_5478c9e60da0",
             "WiiM Pro (DLNA)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
         )
 
@@ -9090,76 +8672,62 @@ class TestCachedProtocolLinkRecovery:
 class TestMultiMACMatching:
     """Tests for multi-MAC matching (reported MAC vs ARP MAC)."""
 
-    def test_match_on_reported_mac_when_arp_mac_differs(self, mock_mass: MagicMock) -> None:
-        """Two players match when one's reported MAC equals the other's ARP-resolved MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Player A has ARP-resolved MAC in identifiers, reported MAC saved in extra_data
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+    @staticmethod
+    def _protocols(
+        mac_a: str, mac_b: str
+    ) -> tuple[PlayerController, MagicMock, MockProtocol, MockProtocol]:
+        """Return the controller, its server and two protocols reporting the given MACs."""
+        controller, mass = _server()
+        protocol_a = MockProtocol(
+            MockProvider("test", mass=mass),
+            "protocol_a",
+            "Protocol A",
+            identifiers={IdentifierType.MAC_ADDRESS: mac_a},
         )
-        player_a.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
-
-        # Player B has a MAC that matches player_a's reported MAC
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
+        protocol_b = MockProtocol(
+            MockProvider("other", mass=mass),
+            "protocol_b",
+            "Protocol B",
+            identifiers={IdentifierType.MAC_ADDRESS: mac_b},
         )
+        return controller, mass, protocol_a, protocol_b
 
-        assert controller._identifiers_match(player_a, player_b) is True
+    def test_match_on_reported_mac_when_arp_mac_differs(self) -> None:
+        """Two protocols match when one's reported MAC equals the other's ARP-resolved MAC."""
+        # A has its ARP-resolved MAC in its identifiers, the MAC its provider reported apart
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"
+        )
+        protocol_a.set_reported_mac("AA:BB:CC:DD:EE:02")
 
-    def test_match_on_reported_mac_reverse(self, mock_mass: MagicMock) -> None:
-        """Match when player_b's reported MAC matches player_a's ARP MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
 
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+    def test_match_on_reported_mac_reverse(self) -> None:
+        """Match when protocol_b's reported MAC matches protocol_a's ARP MAC."""
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"
         )
-        player_b.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
+        protocol_b.set_reported_mac("AA:BB:CC:DD:EE:02")
 
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_no_match_when_both_macs_differ(self, mock_mass: MagicMock) -> None:
-        """No match when all MACs differ between players."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
-        player_a.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
 
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
+    def test_no_match_when_both_macs_differ(self) -> None:
+        """No match when all MACs differ between protocols."""
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:03"
         )
-        player_b.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:04"
+        protocol_a.set_reported_mac("AA:BB:CC:DD:EE:02")
+        protocol_b.set_reported_mac("AA:BB:CC:DD:EE:04")
 
-        assert controller._identifiers_match(player_a, player_b) is False
+        assert not identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
+        )
 
-    def test_match_reported_mac_with_la_bit_normalization(self, mock_mass: MagicMock) -> None:
+    def test_match_reported_mac_with_la_bit_normalization(self) -> None:
         """Reported MAC matching also applies LA bit normalization."""
         controller = PlayerController(mock_mass)
 
@@ -10173,6 +9741,7 @@ class TestUniversalPlayerRestoreOrphanCleanup:
         mock_mass.players.delete_player_config.assert_called_once_with(
             universal_id, replacement_player_id="native_a"
         )
+        protocol_a.set_reported_mac("56:78:C9:E6:0D:A0")  # LA variant
 
     @pytest.mark.asyncio
     async def test_restore_native_claims_carries_config_and_deletes_wrapper(
