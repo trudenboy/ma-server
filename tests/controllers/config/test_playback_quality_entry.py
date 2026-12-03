@@ -13,6 +13,7 @@ from music_assistant_models.enums import ConfigEntryType, ContentType, PlayerFea
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
@@ -128,7 +129,7 @@ async def _playback_quality_entry(
 async def test_entry_lists_every_level_with_the_protocol_default(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """A protocol with the default codecs can pick every level, lossless compressed by default."""
+    """A protocol with the default codecs can pick every level, lossless uncompressed by default."""
     entry = await _playback_quality_entry(mass_minimal, MockProtocol)
 
     assert entry is not None
@@ -137,7 +138,7 @@ async def test_entry_lists_every_level_with_the_protocol_default(
         ("lossless_compressed", False),
         ("compressed", False),
     ]
-    assert entry.default_value == "lossless_compressed"
+    assert entry.default_value == "lossless_uncompressed"
     assert entry.advanced is False
     assert entry.hidden is False
     assert entry.requires_reload is True
@@ -255,7 +256,7 @@ async def test_radio_entry_follows_the_station_by_default(mass_minimal: MusicAss
 async def test_the_playback_quality_entries_lead_the_settings_of_a_protocol(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """The playback quality comes first, then the one for radio and the one for live sources."""
+    """The playback quality comes first, then radio, live sources and the playback method."""
     _, protocol = attach_on_config(
         mass_minimal, "dlna", "proto_1", features=set(FEATURES), protocol_class=_OwnEntryProtocol
     )
@@ -263,13 +264,14 @@ async def test_the_playback_quality_entries_lead_the_settings_of_a_protocol(
     entries = await mass_minimal.config._get_protocol_config_entries(protocol)
 
     keys = [entry.key for entry in entries]
-    assert keys[:3] == [
+    assert keys[:4] == [
         CONF_PLAYBACK_QUALITY,
         CONF_RADIO_PLAYBACK_QUALITY,
         CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+        CONF_PLAYBACK_METHOD,
     ]
     # the entry of the protocol itself still comes before the shared ones
-    assert keys[3] == "own_entry"
+    assert keys[4] == "own_entry"
     assert keys.index("own_entry") < keys.index(CONF_OUTPUT_CHANNELS)
 
 

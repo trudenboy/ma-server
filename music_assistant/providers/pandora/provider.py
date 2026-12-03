@@ -125,7 +125,8 @@ class PandoraProvider(MusicProvider):
     _listener_id: str | None = None
     _sessions: dict[str, PandoraStationSession]
     _socks_proxy: bool = False
-    _high_quality_available: bool = False
+    # None until a login has told, and when Pandora reports no flags for the account
+    _high_quality_available: bool | None = None
     _on_demand_available: bool = False
     # whether any login of this instance had it, as a later one can come back without
     _had_on_demand: bool = False
@@ -151,7 +152,7 @@ class PandoraProvider(MusicProvider):
                 default_value=QUALITY_STANDARD,
                 options=[
                     ConfigValueOption(QUALITY_STANDARD),
-                    ConfigValueOption(QUALITY_HIGH),
+                    ConfigValueOption(QUALITY_HIGH, disabled=self._high_quality_available is False),
                 ],
             ),
             ConfigEntry(
@@ -271,7 +272,7 @@ class PandoraProvider(MusicProvider):
 
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """Get full station details by id."""
-        async for station in self._get_stations():
+        async for station in self._get_stations(take_stream_over=True):
             if station.item_id == prov_radio_id:
                 return station
         raise MediaNotFoundError(f"Station {prov_radio_id} not found")
@@ -545,7 +546,7 @@ class PandoraProvider(MusicProvider):
                 # on some accounts, so read through them rather than guarding after the fact.
                 flags = read_account_flags(response_data)
                 self._listener_id = str(response_data.get("listenerId") or "") or None
-                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags
+                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags if flags else None
                 self._on_demand_available = ACCOUNT_FLAG_ON_DEMAND in flags
                 self._had_on_demand = self._had_on_demand or self._on_demand_available
 
@@ -799,13 +800,18 @@ class PandoraProvider(MusicProvider):
         if not self._on_demand_available:
             raise ProviderPermissionDenied(NO_ON_DEMAND_MESSAGE)
 
-    async def _get_stations(self) -> AsyncGenerator[Radio]:
-        """Retrieve the user's stations from the provider."""
+    async def _get_stations(self, *, take_stream_over: bool = False) -> AsyncGenerator[Radio]:
+        """
+        Retrieve the user's stations from the provider.
+
+        :param take_stream_over: Take the stream over from another device when Pandora refuses
+            the listing with a stream violation, instead of raising.
+        """
         response = await self._api_request(
             "POST",
             STATIONS_ENDPOINT,
             data={"pageSize": 250},
-            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+            exhausted_retry_reasons=frozenset() if take_stream_over else NO_STREAM_TAKEOVER,
         )
         for station in response.get("stations", []):
             yield parse_station(self, station)
@@ -1042,4 +1048,7 @@ class PandoraProvider(MusicProvider):
         This allows a graceful fallback to standard quality if the account is not eligible for
         high-quality streaming, while still respecting the user's preference if they are eligible.
         """
-        return self._high_quality_available and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        return (
+            self._high_quality_available is True
+            and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        )
