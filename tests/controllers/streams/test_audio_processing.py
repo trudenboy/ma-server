@@ -1615,23 +1615,14 @@ class _FlowStreamRequested(Exception):
     """Signal that a flow stream handler asked for the audio of its flow."""
 
 
-@pytest.mark.parametrize(
-    ("start_bit_depth", "output_bit_depth", "restart_bit_depth"),
-    [
-        # a flow that starts at a 16 bit item restarts for an item with more bits
-        (16, 16, 16),
-        # and comes back with 24 bit when it starts at that item
-        (24, 24, None),
-    ],
-)
+@pytest.mark.parametrize(("start_bit_depth", "output_bit_depth"), [(16, 16), (24, 24)])
 @pytest.mark.asyncio
-async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
+async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
     monkeypatch: pytest.MonkeyPatch,
     start_bit_depth: int,
     output_bit_depth: int,
-    restart_bit_depth: int | None,
 ) -> None:
-    """A processed flow carries the bits of its first item and restarts for more."""
+    """A processed flow carries the bits of its first item."""
     controller, request, _ = _native_stream_handler_context(monkeypatch)
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
     streamdetails.audio_format = _format(ContentType.FLAC, 48000, start_bit_depth)
@@ -1650,9 +1641,7 @@ async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
     with pytest.raises(_FlowStreamRequested):
         await controller.serve_queue_flow_stream(request)
 
-    assert picked[0].bit_depth == output_bit_depth
-    kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
-    assert kwargs.get("restart_bit_depth") == restart_bit_depth
+    assert [output_format.bit_depth for output_format in picked] == [output_bit_depth]
 
 
 @pytest.mark.asyncio
@@ -2002,6 +1991,54 @@ async def test_duplicate_flow_producer_does_not_interleave_the_play_log() -> Non
 
     await first.aclose()
     await second.aclose()
+
+
+@pytest.mark.parametrize(
+    ("second_finished_an_item", "first_still_runs", "hands_back"),
+    [(False, True, True), (True, True, False), (False, False, False)],
+    ids=["probe", "reconnect_that_played", "reconnect_after_first_ended"],
+)
+@pytest.mark.asyncio
+async def test_dropped_second_flow_producer_hands_back_the_play_log(
+    second_finished_an_item: bool, first_still_runs: bool, hands_back: bool
+) -> None:
+    """A second flow request that only probed the url hands the play log back when it drops."""
+    audio, mass, queue, _ = _consumer_flow_context()
+    items = {item_id: _flow_queue_item(item_id) for item_id in ("item-1", "item-2", "item-3")}
+
+    async def _load_next(_queue_id: str, current_id: str) -> Any:
+        if current_id == "item-1":
+            return items["item-2"]
+        if current_id == "item-2":
+            return items["item-3"]
+        raise QueueEmpty
+
+    mass.player_queues.load_next_queue_item = _load_next
+    queue_data = mass.player_queues.queue_data.return_value
+    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+
+    first = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(first)
+    first_log = queue_data.flow_mode_stream_log
+
+    # a second connection opens the same url and drops again
+    second = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
+    await anext(second)
+    if second_finished_an_item:
+        await anext(second)
+    second_log = queue_data.flow_mode_stream_log
+    if not first_still_runs:
+        await first.aclose()
+    await second.aclose()
+
+    if hands_back:
+        assert queue_data.flow_mode_stream_log is first_log
+        await anext(first)
+        assert [entry.queue_item_id for entry in first_log] == ["item-1", "item-2"]
+    else:
+        assert queue_data.flow_mode_stream_log is second_log
+
+    await first.aclose()
 
 
 @pytest.mark.parametrize("produces_audio", [True, False], ids=["audio", "no_audio"])
@@ -3244,7 +3281,6 @@ def _native_stream_handler_context(
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
     controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
     controller._boundary_mix_owners = {}
 
     response = MagicMock()

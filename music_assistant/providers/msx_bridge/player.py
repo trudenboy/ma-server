@@ -19,7 +19,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import DeviceInfo
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -78,9 +78,19 @@ class MSXPlayer(PlayerProtocol):
         self._accepted_position = False
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """MSX plays individual tracks — flow mode breaks progress tracking."""
-        return False
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track, as the TV app asks for each next track, and the continuous stream."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track, which keeps the progress of each track on the TV."""
+        return PlaybackMethod.TRACK_BY_TRACK
+
+    @property
+    def requests_next_item(self) -> bool:
+        """Return True: the TV app asks for each next track itself when one ends."""
+        return True
 
     @property
     def needs_poll(self) -> bool:
