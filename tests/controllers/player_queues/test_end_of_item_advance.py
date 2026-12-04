@@ -182,6 +182,30 @@ async def test_a_player_that_plays_track_by_track_gets_the_next_item_after_a_sho
     rig.ctrl.play_index.assert_awaited_once_with(QUEUE_ID, 1)  # type: ignore[attr-defined]
 
 
+async def test_a_player_without_a_next_track_set_to_track_by_track_gets_the_next_item() -> None:
+    """A player that takes no next track plays track by track, the queue starting each next item."""
+    rig = _Rig(player_kinds.no_next_track(PlaybackMethod.TRACK_BY_TRACK))
+    assert rig.protocol.playback_method is PlaybackMethod.TRACK_BY_TRACK
+
+    rig.stop()
+    sleep = await rig.wait()
+
+    sleep.assert_awaited_once_with(TRACK_BY_TRACK_ADVANCE_DELAY)
+    rig.ctrl.play_index.assert_awaited_once_with(QUEUE_ID, 1)  # type: ignore[attr-defined]
+
+
+async def test_an_mpd_server_set_to_track_by_track_gets_the_next_item_from_the_queue() -> None:
+    """MPD is handed one item at a time, so the queue starts each next one on it."""
+    rig = _Rig(player_kinds.mpd_server(PlaybackMethod.TRACK_BY_TRACK))
+    assert rig.protocol.playback_method is PlaybackMethod.TRACK_BY_TRACK
+
+    rig.stop()
+    sleep = await rig.wait()
+
+    sleep.assert_awaited_once_with(TRACK_BY_TRACK_ADVANCE_DELAY)
+    rig.ctrl.play_index.assert_awaited_once_with(QUEUE_ID, 1)  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize(
     ("player_kind", "flow_mode", "wait"),
     [
@@ -189,8 +213,10 @@ async def test_a_player_that_plays_track_by_track_gets_the_next_item_after_a_sho
         (player_kinds.player_queue_without_gapless, False, None),
         (player_kinds.player_queue_set_to_continuous, True, None),
         (player_kinds.continuous_only, True, None),
+        (player_kinds.no_next_track, True, None),
         (player_kinds.dlna_renderer, False, 5),
         (player_kinds.msx_tv, False, None),
+        (player_kinds.mpd_server, True, None),
         (lambda: player_kinds.sync_group(player_kinds.gapless_player_queue()), False, None),
         (lambda: player_kinds.sync_group(None), False, None),
         (player_kinds.universal_group, True, None),
@@ -200,8 +226,10 @@ async def test_a_player_that_plays_track_by_track_gets_the_next_item_after_a_sho
         "player queue without gapless",
         "player queue set to the continuous stream",
         "continuous stream only",
+        "no next track",
         "DLNA renderer",
         "MSX TV",
+        "MPD server",
         "sync group led by a gapless player queue",
         "sync group without a leader",
         "universal group",

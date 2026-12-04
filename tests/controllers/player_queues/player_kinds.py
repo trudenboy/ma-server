@@ -1,9 +1,9 @@
 """
 Protocols that stand for each kind of player a queue plays on.
 
-They are the real protocol classes where a provider declares how it plays a queue (DLNA, the MSX
-bridge, the groups), and a protocol that declares nothing but its features for the others, as
-those providers do. What a queue reads of them (the playback method, the wait at the end of an
+They are the real protocol classes where a provider declares how it plays a queue (AirPlay, DLNA,
+the MSX bridge, the groups), and a protocol that declares nothing but its features for the others,
+as those providers do. What a queue reads of them (the playback method, the wait at the end of an
 item, the protocol that renders a group) then comes from the code that ships.
 """
 
@@ -16,7 +16,9 @@ from music_assistant_models.enums import PlayerFeature
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.dlna.player import DLNAPlayer
+from music_assistant.providers.mpd.player import MPDPlayer
 from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
@@ -59,8 +61,20 @@ def player_queue_set_to_continuous() -> Any:
 
 
 def continuous_only() -> Any:
-    """Return a player that takes no next track, so plays a queue as one stream (AirPlay)."""
-    return _protocol(FeaturesOnlyProtocol, {PlayerFeature.PLAY_MEDIA})
+    """Return a player that gets a queue as one stream pushed to it (AirPlay)."""
+    player = _protocol(AirPlayPlayer, set())
+    # a device that carries no set of speakers, which reports its own features
+    player.airplay_discovery_info = None
+    return player
+
+
+def no_next_track(stored: PlaybackMethod | None = None) -> Any:
+    """
+    Return a player that takes no next track (HEOS, Home Assistant).
+
+    :param stored: The playback method the user picked, None for none.
+    """
+    return _protocol(FeaturesOnlyProtocol, {PlayerFeature.PLAY_MEDIA}, stored)
 
 
 def dlna_renderer() -> Any:
@@ -71,6 +85,15 @@ def dlna_renderer() -> Any:
 def msx_tv() -> Any:
     """Return a TV of the MSX bridge, whose app asks for each next track itself."""
     return _protocol(MSXPlayer, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE})
+
+
+def mpd_server(stored: PlaybackMethod | None = None) -> Any:
+    """
+    Return an MPD server, which is handed one item at a time.
+
+    :param stored: The playback method the user picked, None for none.
+    """
+    return _protocol(MPDPlayer, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE}, stored)
 
 
 def track_by_track() -> Any:
