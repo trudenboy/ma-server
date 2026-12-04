@@ -2,8 +2,9 @@
 The part of the troubleshooter for the playback problems of a player.
 
 It asks what the user notices on a player and offers the change of its settings that helps,
-which the flow engine saves when the flow finishes. When there is nothing left to change, the
-flow ends in a report of the problem instead.
+which the flow engine saves when the flow finishes. A problem its protocol declares can also
+hand over to something else that helps. When there is nothing left to change, the flow ends in
+a report of the problem instead.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -16,7 +17,6 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
-from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
@@ -40,12 +40,14 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
+    DECLARED_FIX_STEP_ID,
     DECLARED_PROBLEM_STEP_ID,
     NOT_LISTED,
     PLAYER_SAVED_STEP_ID,
     PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
+    create_declared_fix_entry,
     create_declared_hint,
     create_problem_entry,
     describe_settings,
@@ -113,8 +115,9 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     """
     Run the part of the troubleshooter for a player.
 
-    Finishes with the values to save, by the key of their entry in the config of the player, or
-    on the report step with the problem and the details of the player to report.
+    Finishes with the values to save, by the key of their entry in the config of the player, on
+    the step a declared problem hands over on, or on the report step with the problem and the
+    details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -126,7 +129,7 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         instance_id=player.provider_id,
         player_id=player.player_id,
     )
-    protocol = _get_playback_protocol(mass, player)
+    protocol = mass.players.get_playback_protocol(player)
     declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
     declared_keys = [key for problem in declared for key in problem.settings]
     settings = await _get_playback_settings(mass, player, protocol, declared_keys)
@@ -164,6 +167,14 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         and protocol is not None
         and (changes := get_declared_changes(declared_problem, settings.entries))
     ):
+        if declared_problem.handover_step_id is not None:
+            fix_entry = create_declared_fix_entry(declared_problem, protocol.translation_owner)
+            values = await session.form([fix_entry], step_id=DECLARED_FIX_STEP_ID)
+            if values[fix_entry.key] == declared_problem.handover_step_id:
+                session.finish_step_id = declared_problem.handover_step_id
+                session.finish_translation_owner = protocol.translation_owner
+                await session.finish({"player_id": player.player_id})
+                return
         await _offer_player_changes(
             session,
             player,
@@ -249,7 +260,7 @@ async def get_group_leader_values(
     if not player.synced_to or (leader := mass.players.get_player(player.synced_to)) is None:
         return None
     leader_settings = await _get_playback_settings(
-        mass, leader, _get_playback_protocol(mass, leader)
+        mass, leader, mass.players.get_playback_protocol(leader)
     )
     leader_values: dict[str, ConfigValueType] = {}
     for key, value in values.items():
@@ -359,27 +370,6 @@ async def _get_playback_settings(
             if f"{prefix}{key}" in config.values
         },
     )
-
-
-def _get_playback_protocol(mass: MusicAssistant, player: Player) -> PlayerProtocol | None:
-    """
-    Return the protocol a player plays through, as far as it is known.
-
-    That is the one it plays on, else the one it played on last, else the one it would pick.
-
-    :param mass: The MusicAssistant instance.
-    :param player: The player.
-    """
-    if player.active_output_protocol:
-        return player.resolve_output_protocol()
-    if (last_protocol := player.last_output_protocol) is not None:
-        return last_protocol
-    try:
-        protocol, _ = mass.players._select_best_output_protocol(player)
-    except PlayerCommandFailed:
-        # nothing can be played to right now, such as while the device is away
-        return player.resolve_output_protocol()
-    return protocol
 
 
 def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:

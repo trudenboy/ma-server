@@ -42,6 +42,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
                 get_player=lambda _client_id: player, trigger_player_update=Mock()
             ),
             create_task=Mock(side_effect=AssertionError("refresh must not spawn tasks")),
+            call_later=Mock(),
         ),
     )
     provider.server_api = cast(

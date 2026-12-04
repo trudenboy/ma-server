@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
+    from music_assistant.providers.sendspin.announce import GroupAnnouncement
 
 
 SUPPORTED_FEATURES = {
@@ -465,6 +467,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 self.logger.info("Client %s can no longer use its pairing", client_id)
                 self.mass.create_task(self._refresh_player(client_id))
             case ClientConnectedEvent(client_id):
+                # a new connection may have lost what was sent over the one before
+                self._sent_groups.pop(client_id, None)
                 client = self.server_api.get_client(client_id)
                 if client is not None and client.connection_security is None:
                     self._unencrypted_clients.add(client_id)
@@ -738,7 +742,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 "sendspin/pair_web_player",
                 self.pair_web_player,
                 # Guests pair their own web player too, since party mode plays through Sendspin.
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         # Pairings bound to a user's access must not outlive it (guest access switched
@@ -832,10 +836,15 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         for cb in self.unregister_cbs:
             cb()
         self.unregister_cbs = []
+        for remove_listener in self._report_listeners.values():
+            remove_listener()
+        self._report_listeners.clear()
         self._client_event_task_counts.clear()
         self._client_event_versions.clear()
         self._virtual_players.clear()
         self._multi_channel_speakers.clear()
+        self._released_speakers.clear()
+        self._sent_groups.clear()
         self._bridge_waiters.clear()
 
     async def get_audio_sources(self) -> list[AudioSource]:
@@ -991,24 +1000,18 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Apply Home Assistant-sourced enrichment to ESPHome-backed Sendspin players.
 
-        Applies the HA display name and resolves the HA media_player entity that
-        announcements are relayed to: ESPHome devices support announcements
-        natively, but that capability is only reachable through the HA API.
-        Players are correlated by the MAC address they report.
+        Applies the HA display name. Players are correlated by the MAC address they
+        report.
         """
-        mac_players: list[tuple[SendspinBasePlayer, str]] = []
-        for player in players:
-            if mac_address := _reported_mac_address(player):
-                mac_players.append((player, mac_address))
-            elif isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(None)
+        mac_players = [
+            (player, mac_address)
+            for player in players
+            if (mac_address := _reported_mac_address(player))
+        ]
         if not mac_players:
             return
         hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
         if hass is None or not hass.available:
-            for player, _ in mac_players:
-                if isinstance(player, SendspinPlayer):
-                    player.set_hass_announce_entity(None)
             return
         try:
             device_infos = await hass.get_media_player_device_infos(
@@ -1021,10 +1024,6 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             device_info = device_infos.get(mac_address)
             if device_info is not None and device_info["name"]:
                 player._attr_name = device_info["name"]
-            if isinstance(player, SendspinPlayer):
-                player.set_hass_announce_entity(
-                    device_info["announce_entity_id"] if device_info is not None else None
-                )
 
     async def _refresh_hass_esphome_enrichment(self) -> None:
         """Re-apply the HA enrichment to all registered players that report a MAC address (in place)."""

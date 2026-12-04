@@ -11,6 +11,13 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_ENTRY_SYNC_ADJUST
 from music_assistant.controllers.streams.constants import SEEK_WAIT_THRESHOLD
+from music_assistant.helpers.announcements import (
+    ANNOUNCEMENT_DUCK_DB,
+    ANNOUNCEMENT_DUCK_LEAD_S,
+    ANNOUNCEMENT_DUCK_TAIL_S,
+    ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS,
+    ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS,
+)
 
 DOMAIN = "airplay"
 

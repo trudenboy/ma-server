@@ -313,8 +313,8 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
     """
     Return the sorted scopes a custom role holds when it is granted the given scopes.
 
-    A custom role always holds the scopes of a guest, and the scopes that a granted
-    scope is of no use without.
+    A custom role always reads the library, players, player settings, queues and providers,
+    controls players and queues, and holds the scopes that a granted scope is of no use without.
 
     :param scopes: The scopes to grant the custom role.
     :raises InvalidDataError: If a custom role can not be granted one of the scopes.
@@ -327,7 +327,7 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
         )
     for scope in list(granted):
         granted |= _CUSTOM_ROLE_IMPLIED_SCOPES.get(scope, frozenset())
-    return sorted(granted | _GUEST_SCOPES)
+    return sorted(granted | _BASE_SCOPES)
 
 
 def set_custom_role_scopes(role_scopes: Mapping[str, Iterable[Scope]]) -> None:

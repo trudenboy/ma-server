@@ -135,6 +135,7 @@ from .constants import (
     SOURCE_AUTOSTART_OFF,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
+    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
 )
 from .helpers import (
     AlertText,
@@ -350,7 +351,6 @@ if TYPE_CHECKING:
         SendspinBridgeManager,
         SendspinChromecastBridge,
     )
-    from music_assistant.providers.hass import HomeAssistantProvider
 
     from .provider import PinPairingSession, SendspinProvider
 
@@ -502,12 +502,15 @@ class SendspinBasePlayer(PlayerProtocol):
         return True
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec of each playback quality level the client offers, while connected."""
-        if (player_role := self._player_role) is None:
-            return {}
-        codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
-        return {PlaybackQuality.from_codec(codec): codec for codec in codecs}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the client offers while connected, in the order it lists them."""
+        codecs: list[ContentType] = []
+        if (player_role := self._player_role) is not None:
+            codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
+        # without a codec of its own the player still has the sample rates it plays
+        return playable_formats_for(
+            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
+        )
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -517,6 +520,11 @@ class SendspinBasePlayer(PlayerProtocol):
         ):
             return PlaybackQuality.from_codec(_content_type(formats[0].codec))
         return super().default_playback_quality
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is pushed to it."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
     def needs_setup(self) -> bool:
@@ -969,6 +977,14 @@ class SendspinBasePlayer(PlayerProtocol):
             if isinstance(role, PlayerRoleProtocol):
                 return role
         return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs the player is streamed in.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        return [(44100, 16)]
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:
         """
@@ -1526,8 +1542,6 @@ class SendspinPlayer(SendspinBasePlayer):
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
     # output delay the device reported before its config was loaded, stored once it is
     _reported_static_delay: int | None = None
-    # HA media_player entity announcements are relayed to (ESPHome-backed devices)
-    _hass_announce_entity_id: str | None = None
     # Volume/mute features fixed by a hello command list instead of following client/state
     control_features_pinned: bool = False
     # sample rate an automatic Sendspin format follows, set by the last playback session
@@ -1587,50 +1601,67 @@ class SendspinPlayer(SendspinBasePlayer):
             else:
                 self._attr_supported_features.discard(feature)
 
-    def set_hass_announce_entity(self, entity_id: str | None) -> None:
-        """
-        Set or clear the Home Assistant entity used to relay announcements.
-
-        ESPHome devices support announcements natively (ducking any running
-        playback), but that capability is only reachable through their Home
-        Assistant media_player entity; the PLAY_ANNOUNCEMENT feature follows it.
-
-        :param entity_id: The HA media_player entity id, or None to clear.
-        """
-        self._hass_announce_entity_id = entity_id
-        if entity_id is not None:
-            self._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
-        else:
-            self._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+    @property
+    def supported_features(self) -> set[PlayerFeature]:
+        """Return the supported features of the player."""
+        features = super().supported_features
+        # An announcement is mixed into the audio the player's session is sending, so
+        # that is only offered while there is such audio. Without it, the players
+        # controller plays the announcement its own way.
+        if announce.offers_announcement(self):
+            return {*features, PlayerFeature.PLAY_ANNOUNCEMENT}
+        return features
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
-        """Drop SUPPORTS_VOLUME while relaying: the HA announce pipeline ignores the level."""
-        if self._hass_announce_entity_id is not None:
-            return set()
-        return {AnnouncementFeature.SUPPORTS_VOLUME}
+        """
+        Return how the player plays an announcement that is mixed into its playback.
+
+        It starts together with the other players of its session and of its group, and
+        gets its volume when the player has a volume to set.
+        """
+        if not announce.offers_announcement(self):
+            return super().announcement_features
+        features = {AnnouncementFeature.COORDINATES_START}
+        if announce.volume_can_be_set(self):
+            features |= {
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.APPLIES_VOLUME,
+            }
+        return features
+
+    @property
+    def output_delay_us(self) -> int:
+        """Return how long before its timestamp the player plays audio, in microseconds."""
+        provider = cast("SendspinProvider", self.provider)
+        # the clients that play for this player: itself, or the speakers of a set
+        return max(
+            (
+                role.get_output_delay_us()
+                for client in self.api.group.clients
+                if provider.speaker_output(client.client_id)[0] == self.protocol_id
+                for role in client.roles_by_family("player")
+            ),
+            default=0,
+        )
+
+    def session_players(self) -> list[SendspinPlayer]:
+        """Return the players that play in the Sendspin group of this one, its leader first."""
+        provider = cast("SendspinProvider", self.provider)
+        members = _member_clients(provider, self.api.group.clients)
+        leader_id = _group_leader_id(members)
+        players = [
+            protocol
+            for client in members
+            if isinstance(protocol := provider.get_protocol(client.client_id), SendspinPlayer)
+        ]
+        return sorted(players, key=lambda protocol: protocol.protocol_id != leader_id)
 
     async def play_announcement(
         self, announcement: PlayerMedia, volume_level: int | None = None
     ) -> None:
         """Handle (provider native) playback of an announcement on given player."""
-        entity_id = self._hass_announce_entity_id
-        hass = cast("HomeAssistantProvider | None", self.mass.get_provider("hass"))
-        if entity_id is None or hass is None or not hass.available:
-            raise PlayerCommandFailed(
-                f"Announcement relay via Home Assistant is not available for {self.display_name}"
-            )
-        self.logger.info(
-            "Playing announcement %s on %s (via Home Assistant)",
-            announcement.uri,
-            self.display_name,
-        )
-        if volume_level is not None:
-            # the HA announce pipeline plays at its own volume; a requested level is
-            # applied through the builtin path instead, so it should not reach here
-            self.logger.debug("Ignoring announcement volume level for player %s", self.display_name)
-        await hass.play_announcement_on_entity(entity_id, announcement)
-        self.logger.debug("Playing announcement on %s completed", self.display_name)
+        await announce.play_announcement(self, announcement, volume_level)
 
     def restore_bridge_identity(self, previous_device_info: DeviceInfo) -> None:
         """
@@ -2163,9 +2194,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Match the Sendspin format to the sample rate of the item the session sends.
 
-        The rate follows the player's sample rate setting for that item, in the codec of its
-        playback quality setting. Without an item, the client plays its own first format in
-        that codec.
+        The rate is that of the item, snapped to a rate the player plays, in the codec of its
+        playback quality setting; a later item switches it only up, to a higher rate. Without
+        an item, the client plays its own first format in that codec.
 
         :param item_streamdetails: Stream details of the item the session sends, if any.
         :param crossfade_enabled: Whether the session blends the audio of its items.
@@ -2189,9 +2220,7 @@ class SendspinPlayer(SendspinBasePlayer):
             )
             sample_rate = pcm_format.sample_rate
             if later_item and self._session_sample_rate is not None:
-                sample_rate = later_item_sample_rate(
-                    self.config, sample_rate, self._session_sample_rate
-                )
+                sample_rate = later_item_sample_rate(sample_rate, self._session_sample_rate)
             self._session_sample_rate = sample_rate
             # the codec only stands for a lossless one here
             output_format = await self.mass.streams.audio.get_output_format(
@@ -2619,7 +2648,13 @@ class SendspinPlayer(SendspinBasePlayer):
         ):
             return []
         return [
-            TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SENDSPIN_STATIC_DELAY: None})
+            TroubleshootProblem(
+                PROBLEM_OUT_OF_SYNC,
+                settings={CONF_SENDSPIN_STATIC_DELAY: None},
+                handover_step_id=(
+                    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID if await self._can_be_measured() else None
+                ),
+            )
         ]
 
     def take_volume_reports(self) -> None:
@@ -3083,6 +3118,19 @@ class SendspinPlayer(SendspinBasePlayer):
                     "a group's next session is predicted from their first choice"
                 )
             return None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs of the client's formats in its streamed codec.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        # not cached: the player role / reported formats can change after the
+        # client (re)registers, so we always re-resolve from the live role state
+        if player_role is None:
+            return [(44100, 16)]
+        formats = self._codec_formats(player_role)
+        return sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats}) or [(44100, 16)]
 
     def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """

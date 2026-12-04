@@ -1,8 +1,10 @@
-"""Tests for the pacing of the Universal Group Player stream."""
+"""Tests for the stream of the Universal Group Player."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+import asyncio
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import patch
 
@@ -11,6 +13,52 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.constants import output_pacing_args
 from music_assistant.providers.universal_group.ugp_stream import UGPStream
+
+PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2
+)
+# the audio of a stream, one recognisable chunk after the other
+CHUNKS = [bytes([number]) * 8 for number in range(40)]
+
+
+def _stream_of(audio_source: AsyncGenerator[bytes]) -> UGPStream:
+    """Return a group stream of an audio source."""
+    return UGPStream(
+        audio_source=audio_source,
+        audio_format=PCM_FORMAT,
+        base_pcm_format=PCM_FORMAT,
+        queue_id="q",
+        session_id="s",
+    )
+
+
+async def _paced(chunks: list[bytes], hold: asyncio.Event | None = None) -> AsyncGenerator[bytes]:
+    """
+    Yield chunks at the pace of playback.
+
+    :param chunks: The chunks to yield.
+    :param hold: Wait for this event before the first chunk, if given.
+    """
+    if hold is not None:
+        await hold.wait()
+    for chunk in chunks:
+        await asyncio.sleep(STREAM_CHUNK_SECONDS)
+        yield chunk
+
+
+@contextmanager
+def _runner_hands_the_source_over() -> Iterator[None]:
+    """Let the runner of a group stream hand its source to the subscribers as it comes."""
+
+    async def fake_ffmpeg_stream(**kwargs: Any) -> AsyncGenerator[bytes]:
+        async for chunk in kwargs["audio_input"]:
+            yield chunk
+
+    with patch(
+        "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream",
+        fake_ffmpeg_stream,
+    ):
+        yield
 
 
 async def test_ugp_stream_is_paced_like_the_flow_stream() -> None:

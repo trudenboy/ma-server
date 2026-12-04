@@ -8,7 +8,6 @@ import struct
 import urllib.parse
 from collections.abc import AsyncGenerator, Iterator
 from io import BytesIO
-from math import isfinite
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import (
@@ -27,7 +26,6 @@ from music_assistant.constants import (
     MASS_USER_AGENT,
     VERBOSE_LOG_LEVEL,
 )
-from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import AsyncProcess, communicate
@@ -46,12 +44,21 @@ HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
 
 _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+_EBUR128_INTEGRATED_RE: Final = re.compile(
+    r"Integrated loudness:.*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL
+)
+_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:.*?LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.DOTALL)
+_EBUR128_TRUE_PEAK_RE: Final = re.compile(
+    r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
+)
 
 # Mapping of audio format identifiers to their correct IANA MIME types
 # where the format name differs from the MIME subtype.
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # the playlist of an HLS stream
+    "m3u8": "application/vnd.apple.mpegurl",
 }
 
 DSD_CONTENT_TYPES: Final[frozenset[ContentType]] = frozenset(
@@ -70,7 +77,7 @@ def get_mime_type(format_str: str) -> str:
     Get the proper IANA MIME type for a given audio format string.
 
     :param format_str: The audio format string (e.g. "mp3", "flac",
-        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2").
+        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2"), or "m3u8" for an HLS playlist.
     """
     base_format = format_str.split(";")[0]
     if override := _MIME_TYPE_OVERRIDES.get(base_format):
@@ -1262,97 +1269,6 @@ def calculate_content_length(
     return int((320000 / 8) * seconds)
 
 
-# Bump whenever an encoder setting in get_ffmpeg_args, or the header get_ffmpeg_stream
-# writes, moves the encoded size. The content-length cache holds measured bytes, so a
-# stale entry announces a body we no longer produce. Older entries are never read again
-# and expire on their own.
-OUTPUT_ENCODING_REVISION: Final[int] = 3
-
-
-def get_output_format_key(fmt: AudioFormat) -> str:
-    """
-    Get a stable key representing the output encoding parameters.
-
-    :param fmt: The output audio format.
-    """
-    return (
-        f"{fmt.content_type.value}_{fmt.sample_rate}_{fmt.bit_depth}"
-        f"_{fmt.channels}_r{OUTPUT_ENCODING_REVISION}"
-    )
-
-
-CONTENT_LENGTH_CACHE_CATEGORY = 50
-CONTENT_LENGTH_CACHE_PROVIDER = "audio"
-CONTENT_LENGTH_CACHE_EXPIRATION = 365 * 86400  # 1 year
-
-
-async def get_content_length(
-    mass: MusicAssistant,
-    uri: str,
-    output_format: AudioFormat,
-    seconds: float,
-) -> int:
-    """
-    Get the estimated encoded size, using cached actual measurement when available.
-
-    After a track has been fully streamed, its actual content size and duration
-    are cached. On subsequent plays this gives a near-exact content_length:
-    - Exact when the requested duration matches the cached duration.
-    - Very accurate when the duration differs (derived bytes-per-second).
-
-    Falls back to the static estimate from calculate_content_length() if no cache entry exists.
-
-    :param mass: The MusicAssistant instance (for cache access).
-    :param uri: The media URI (e.g. "qobuz://track/12345").
-    :param output_format: The output audio format.
-    :param seconds: Duration in seconds to estimate.
-    """
-    cache_key = f"{uri}/{get_output_format_key(output_format)}"
-    cached: dict[str, float] | None = await mass.cache.get(
-        cache_key,
-        provider=CONTENT_LENGTH_CACHE_PROVIDER,
-        category=CONTENT_LENGTH_CACHE_CATEGORY,
-    )
-    if cached is not None:
-        cached_size = cached["size"]
-        cached_duration = cached["duration"]
-        if abs(seconds - cached_duration) < 1:
-            # same duration: return the exact cached size
-            return int(cached_size)
-        # different duration: derive bytes-per-second from the cached measurement
-        return int((cached_size / cached_duration) * seconds)
-    return calculate_content_length(output_format, seconds)
-
-
-async def store_content_length_in_cache(
-    mass: MusicAssistant,
-    uri: str,
-    output_format: AudioFormat,
-    content_size: int,
-    seconds_streamed: float,
-) -> None:
-    """
-    Store the actual content size after a track has been fully streamed.
-
-    :param mass: The MusicAssistant instance (for cache access).
-    :param uri: The media URI (e.g. "qobuz://track/12345").
-    :param output_format: The output audio format used for encoding.
-    :param content_size: Total encoded bytes sent to the player.
-    :param seconds_streamed: Duration of audio streamed in seconds.
-    """
-    if seconds_streamed < 10 or content_size < 1000:
-        return
-    cache_key = f"{uri}/{get_output_format_key(output_format)}"
-    await mass.cache.set(
-        cache_key,
-        {"size": content_size, "duration": seconds_streamed},
-        expiration=CONTENT_LENGTH_CACHE_EXPIRATION,
-        provider=CONTENT_LENGTH_CACHE_PROVIDER,
-        category=CONTENT_LENGTH_CACHE_CATEGORY,
-        persistent=True,
-    )
-
-
 PROBED_DURATION_CACHE_CATEGORY = 51
 PROBED_DURATION_CACHE_PROVIDER = "audio"
 PROBED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
@@ -1523,27 +1439,22 @@ def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     return is_multiple_devices and not multi_device_dsp_supported
 
 
-def parse_loudnorm(raw_stderr: bytes | str) -> float | None:
-    """Parse Loudness measurement from ffmpeg stderr output."""
-    stderr_data = raw_stderr.decode() if isinstance(raw_stderr, bytes) else raw_stderr
-    # the report is the last thing the filter logs, and ffmpeg prints it as a block of its
-    # own below the marker line, so the object is delimited rather than on a known line.
-    # the marker carries the filter's position in the chain, which is only zero when
-    # loudnorm runs on its own
-    marker = stderr_data.rfind("[Parsed_loudnorm_")
-    if marker < 0:
-        return None
-    start = stderr_data.find("{", marker)
-    if start < 0 or (end := stderr_data.find("}", start)) < 0:
-        return None
-    try:
-        loudness_data = json_loads(stderr_data[start : end + 1])
-        measurement = float(loudness_data["input_i"])
-    except (*JSON_DECODE_EXCEPTIONS, KeyError, ValueError):
-        return None
-    # digital silence reads as -inf, which is a report that the clip has no level rather
-    # than a level to correct against
-    return measurement if isfinite(measurement) else None
+def parse_ebur128_metrics(
+    log_lines: Iterable[str],
+) -> tuple[float | None, float | None, float | None]:
+    """
+    Read the summary that ffmpeg's ebur128 filter logs when its input ends.
+
+    :param log_lines: The lines ffmpeg logged while it ran the filter.
+    :returns: The integrated loudness in LUFS, the loudness range in LU and the true peak in
+        dBFS, each None when the summary does not hold it. With no audio above ebur128's
+        absolute gate (silence), the integrated loudness reads -70 LUFS.
+    """
+    log = "\n".join(log_lines)
+    integrated = _match_float(_EBUR128_INTEGRATED_RE, log)
+    lra = _match_float(_EBUR128_LRA_RE, log)
+    true_peak = _match_float(_EBUR128_TRUE_PEAK_RE, log)
+    return integrated, lra, true_peak
 
 
 def get_normalization_mode(
@@ -1575,14 +1486,17 @@ def get_normalization_mode(
         # that out loud - the audio is levelled, just not by us
         return VolumeNormalizationMode.SOURCE
     if streamdetails.media_type == MediaType.SOUND_EFFECT:
-        # never measured, and the dynamic fallback compresses short clips
+        # sound effects are never measured
         return VolumeNormalizationMode.DISABLED
     if streamdetails.target_loudness is None:
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # handle no measurement available but fallback to dynamic mode is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC:
+    # Automatic without a measurement: a gain from the best estimate
+    if streamdetails.loudness is None and preference in (
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+        VolumeNormalizationMode.DYNAMIC,
+    ):
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
@@ -1597,7 +1511,6 @@ def get_normalization_mode(
     if streamdetails.loudness is not None and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
-        VolumeNormalizationMode.DYNAMIC,
     ):
         return VolumeNormalizationMode.MEASUREMENT_ONLY
 
@@ -1628,3 +1541,13 @@ async def _relay_to_queue(
         await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
     else:
         await queue.put(None)
+
+
+def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
+    match = pattern.search(text)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None

@@ -8,7 +8,12 @@ import pytest
 from aiosendspin.models.types import PlayerCommand
 from aiosendspin.server.roles.player.events import OutputDelayChangedEvent
 
-from music_assistant.providers.sendspin.constants import CONF_SENDSPIN_STATIC_DELAY
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC
+from music_assistant.providers.sendspin.calibration_session import CalibrationPlayer
+from music_assistant.providers.sendspin.constants import (
+    CONF_SENDSPIN_STATIC_DELAY,
+    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
+)
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
 

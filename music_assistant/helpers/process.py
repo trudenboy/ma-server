@@ -207,6 +207,11 @@ class AsyncProcess:
         return self._stdin_eof or self.closed
 
     @property
+    def stdin_bytes_written(self) -> int:
+        """Return how many bytes were handed to stdin since the process was created."""
+        return self._stdin_bytes_written
+
+    @property
     def returncode(self) -> int | None:
         """Return the erturncode of the process."""
         if self._returncode is not None:
@@ -311,6 +316,8 @@ class AsyncProcess:
             if self._stdin_eof:
                 return
             self.proc.stdin.write(data)
+            # counted before the drain: the bytes reach the process also when that wait is cancelled
+            self._stdin_bytes_written += len(data)
             await self.proc.stdin.drain()
 
     @asynccontextmanager

@@ -218,6 +218,10 @@
     }
   },
   "setup_flow": {
+    "sendspin_sync": {
+      "title": "Measure it with Speaker sync",
+      "description": "Speaker sync measures your speakers with the microphone of your phone and sets their delays for you. To open it, go to the settings of Sendspin and select Sync speaker timing."
+    },
     "approve_device": {
       "title": "How do you want to connect?",
       "description": "You can connect to this device straight away, or set up a secure pairing first. Without pairing the connection can be intercepted."

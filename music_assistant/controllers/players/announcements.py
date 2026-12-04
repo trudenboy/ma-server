@@ -55,7 +55,11 @@ from music_assistant.helpers.tts import (
 )
 from music_assistant.helpers.util import TaskManager, validate_announcement_chime_url
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    NativeAnnouncementUnavailable,
+    PlayerProtocol,
+)
 
 from .base import _PlayerControllerBase
 from .constants import PlayerLockPurpose, SwitchedOffAction
@@ -452,6 +456,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
         volume_level: int | None,
         *,
         native_only: bool = False,
+        skip_native: bool = False,
+        announce_through: PlayerProtocol | None = None,
     ) -> bool:
         """
         Play an announcement on a player whose playback lock the caller holds.
@@ -463,7 +469,14 @@ class AnnouncementsMixin(_PlayerControllerBase):
             when the player does not announce in place (any more), see _announces_in_place.
             Set when the caller holds the player's lock without its group's, which the default
             implementation needs first.
+        :param announce_through: The protocol of the player that plays the announcement
+            natively, as its group picked it for an announcement of the group. Without it,
+            the player picks the protocol itself (see _resolve_announce_player).
+        :param skip_native: Use the default implementation, also when the player announces
+            natively. Set when the player could not play this announcement natively.
         :return: Whether the announcement played; False only when native_only skipped it.
+        :raises NativeAnnouncementUnavailable: When native_only is set and the player could
+            not play the announcement natively after all.
         """
         # Register right away, so the audio is (nearly always fully) rendered by the time
         # the player is ready for it. The render is shared by everything that consumes
@@ -480,16 +493,34 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 # that would announce for each member can line up its start with the others.
                 # Members that cannot would be heard out of step, so such a group plays the clip
                 # through its own (synchronized) stream instead.
-                if self._members_announce_in_step(player, volume_level):
-                    # forward the request to each individual player
+                members = self._members_announcing_in_step(player, volume_level)
+                if members is not None:
+                    # forward the request to each individual player, with the output that
+                    # was picked for it
+                    member_data = announce_data.copy()
+                    member_data["group_player_id"] = player.player_id
+                    skipped: set[str] = set()
                     async with TaskManager(self.mass) as tg:
-                        for member in self.iter_group_members(player):
+                        for member, member_announce_player in members:
                             tg.create_task(
                                 self._run_member_announcement(
-                                    member, announce_data.copy(), volume_level
+                                    member,
+                                    member_announce_player,
+                                    member_data.copy(),
+                                    volume_level,
+                                    skipped,
                                 )
                             )
-                    return True
+                    if not members or len(skipped) < len(members):
+                        return True
+                    # no member played it after all, so the group plays it through its
+                    # own stream
+                    self.logger.info(
+                        "Announcement to player %s - none of its members played it, "
+                        "using the default implementation",
+                        player.name,
+                    )
+                    skip_native = True
             url = announce_data["announcement_url"]
             self.logger.info(
                 "Playback announcement to player %s (with pre-announce: %s): %s",
@@ -497,8 +528,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 announce_data["pre_announce"],
                 url,
             )
-            announce_player = await self._resolve_ready_announce_player(
-                player, render, url, volume_level
+            announce_player = (
+                None
+                if skip_native
+                else await self._resolve_ready_announce_player(
+                    player, render, url, volume_level, announce_through
+                )
             )
             if native_only and (
                 announce_player is None
@@ -521,10 +556,24 @@ class AnnouncementsMixin(_PlayerControllerBase):
             )
             # handle native announce support (the own protocol or an audio protocol)
             if announce_player is not None:
-                await self._play_native_announcement(
-                    player, announce_player, announcement, volume_level
-                )
-                return True
+                try:
+                    await self._play_native_announcement(
+                        player, announce_player, announcement, volume_level
+                    )
+                except NativeAnnouncementUnavailable as err:
+                    if native_only:
+                        # the default implementation needs the group's lock first
+                        raise
+                    self.logger.info(
+                        "Announcement to player %s - %s, using the default implementation",
+                        player.name,
+                        err,
+                    )
+                    # the player itself fetches the clip now
+                    announce_data["announce_player_id"] = None
+                    announcement.custom_data = dict(announce_data)
+                else:
+                    return True
             # use fallback/default implementation
             await self._play_announcement(player, announcement, volume_level)
             return True
@@ -544,7 +593,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
             await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
 
     async def _run_member_announcement(
-        self, member: Player, announce_data: AnnounceData, volume_level: int | None
+        self,
+        member: Player,
+        announce_player: PlayerProtocol,
+        announce_data: AnnounceData,
+        volume_level: int | None,
+        skipped: set[str],
     ) -> None:
         """
         Play a group's announcement on one of its members, under the member's own lock.
@@ -553,18 +607,28 @@ class AnnouncementsMixin(_PlayerControllerBase):
         re-entrant in the task this runs in, so only the member's own lock is taken here.
 
         :param member: The group member the announcement is played on.
+        :param announce_player: The protocol of the member the group picked to play it.
         :param announce_data: The announcement to play.
         :param volume_level: Optional volume level override for the announcement.
+        :param skipped: Set that is filled in-place with the id of the member when it did
+            not play the announcement: it no longer announces natively, or could not after
+            all.
         """
         async with self.get_player_lock(member.player_id, PlayerLockPurpose.PLAYBACK):
-            if not await self._run_announcement(
-                member, announce_data, volume_level, native_only=True
-            ):
-                self.logger.warning(
-                    "Announcement to player %s - the player no longer announces "
-                    "natively, skipping it",
-                    member.name,
-                )
+            try:
+                if await self._run_announcement(
+                    member,
+                    announce_data,
+                    volume_level,
+                    native_only=True,
+                    announce_through=announce_player,
+                ):
+                    return
+                reason = "the player no longer announces natively"
+            except NativeAnnouncementUnavailable as err:
+                reason = str(err)
+            skipped.add(member.player_id)
+            self.logger.warning("Announcement to player %s - %s, skipping it", member.name, reason)
 
     def _native_route_ignores_wanted_volume(
         self, player: Player, announce_player: PlayerProtocol, volume_level: int | None
@@ -588,10 +652,22 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
     def _resolve_announce_player(self, player: Player) -> PlayerProtocol | None:
         """
-        Return the protocol of a player that plays an announcement natively.
+        Return the protocol of a player that plays an announcement on it natively.
 
         Returns None when nothing in the chain announces natively, so the caller has to
         fall back to the default implementation.
+
+        :param player: The player the announcement is played on.
+        """
+        return next(self._announcing_protocols(player), None)
+
+    def _announcing_protocols(self, player: Player) -> Iterator[PlayerProtocol]:
+        """
+        Yield the protocols of a player that play an announcement natively, the preferred first.
+
+        An announcement on the player itself goes to the first one. That of its group goes
+        to one that lines up its start with the other members, see
+        _members_announcing_in_step.
 
         :param player: The player the announcement is played on.
         """
@@ -600,18 +676,19 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # The device's own announcement handler is built for exactly this and
             # overlays the clip on whatever the speaker is playing - including the
             # stream an audio protocol renders into it (e.g. Sonos audioClip while
-            # the Sonos plays through its AirPlay protocol), so it always wins.
-            return own
+            # the Sonos plays through its AirPlay protocol), so it wins for an
+            # announcement on the player itself.
+            yield own
         if announce_player := self._get_control_target(
             player,
             required_feature=PlayerFeature.PLAY_ANNOUNCEMENT,
             require_active=True,
         ):
-            # No native handler, so the output that is ACTIVELY rendering announces:
+            # Without a native handler the output that is ACTIVELY rendering announces:
             # the announcement rides the same audio path as the music (mixed into
             # that live stream, in sync with the rest of the group) instead of a
             # second mechanism firing beside the playback.
-            return announce_player
+            yield announce_player
         if (
             (output := player.resolve_output_protocol())
             and (underlying_id := output.underlying_protocol_id)
@@ -620,7 +697,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         ):
             # The active output is a bridge (e.g. Sendspin over AirPlay) that streams
             # through the output it rides on, so that output mixes the clip into it.
-            return underlying
+            yield underlying
         if player.playback_state != PlaybackState.PLAYING:
             # An idle player may announce through any audio protocol. A
             # PLAYING player deliberately gets no such fallback: routing to
@@ -631,15 +708,21 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # protocol: the player would then mirror that protocol's playback
             # state, report PLAYING for the length of the clip and so fail
             # the check above on the next announcement.
-            return self._get_control_target(
+            idle_announce_player = self._get_control_target(
                 player,
                 required_feature=PlayerFeature.PLAY_ANNOUNCEMENT,
                 require_active=False,
             )
-        return None
+            if idle_announce_player is not None:
+                yield idle_announce_player
 
     async def _resolve_ready_announce_player(
-        self, player: Player, render: AnnouncementRender, url: str, volume_level: int | None
+        self,
+        player: Player,
+        render: AnnouncementRender,
+        url: str,
+        volume_level: int | None,
+        announce_player: PlayerProtocol | None = None,
     ) -> PlayerProtocol | None:
         """
         Return the protocol that plays the announcement natively, once its audio is ready.
@@ -651,8 +734,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
         :param render: The announcement audio being rendered.
         :param url: URL of the announcement, for logging.
         :param volume_level: Optional volume level override for the announcement.
+        :param announce_player: The protocol the group of the player picked to play the
+            announcement of the group, None for the one the player picks itself.
         """
-        if (announce_player := self._resolve_announce_player(player)) is None:
+        if announce_player is None:
+            announce_player = self._resolve_announce_player(player)
+        if announce_player is None:
             return None
         # hand the url to the player as soon as there is audio to serve from;
         # its exact length is resolved further downstream, while it plays
@@ -1287,7 +1374,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
     def _members_announce_in_step(self, group_player: Player) -> bool:
         """
-        Return True if every member of a group announces natively and in step with the others.
+        Return the members of a group with the protocol each plays its announcement through.
 
         A player only lines up its start with the members announcing through the same
         provider, so the outputs announcing for the members must all belong to one

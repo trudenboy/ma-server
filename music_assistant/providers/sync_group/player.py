@@ -13,6 +13,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     PlaybackState,
     PlayerFeature,
     PlayerType,

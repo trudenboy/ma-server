@@ -17,7 +17,6 @@ from aiosonos.group import PlaybackActions
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
-    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,

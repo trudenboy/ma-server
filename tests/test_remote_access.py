@@ -306,7 +306,7 @@ async def test_webrtc_gateway_local_ice_servers_skip_non_udp_turn(
     """Test the local peer connection only gets ICE servers libjuice can use."""
     cert_pem, key_pem = cert_pems
     cred = {"username": "u", "credential": "p"}
-    # shape of what HA Cloud hands us: one UDP TURN url plus TCP/TLS variants
+    # shape of what HA Link hands us: one UDP TURN url plus TCP/TLS variants
     ha_cloud_ice_servers = [
         {"urls": "stun:stun.cloudflare.com:3478"},
         {"urls": "turn:turn.cloudflare.com:3478?transport=udp", **cred},

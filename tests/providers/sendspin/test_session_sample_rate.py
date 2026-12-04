@@ -16,6 +16,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import (
     CONF_PREFERRED_SENDSPIN_FORMAT,
@@ -98,7 +99,112 @@ async def test_unlisted_explicit_format_reports_client_rates() -> None:
     """An explicit format the client no longer lists does not limit the supported rates."""
     player, _ = _player([FLAC_48K, FLAC_44K], preferred_format="flac:96000:24:2")
 
-    assert player.supported_sample_rates == [(44100, 16), (48000, 16)]
+    assert player.get_supported_sample_rates() == [(44100, 16), (48000, 16)]
+
+
+@pytest.mark.parametrize(
+    ("formats", "playback_quality", "levels", "default", "pairs"),
+    [
+        (
+            [OPUS_48K, FLAC_44K],
+            None,
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(48000, 16)],
+        ),
+        (
+            [OPUS_48K, FLAC_44K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(44100, 16)],
+        ),
+        (
+            [FLAC_96K, FLAC_48K, PCM_96K, OPUS_48K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.LOSSLESS_UNCOMPRESSED, ContentType.PCM),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(48000, 16), (96000, 24)],
+        ),
+        (
+            [FLAC_48K, FLAC_44K],
+            "compressed",
+            [(PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC)],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(44100, 16), (48000, 16)],
+        ),
+    ],
+)
+def test_formats_of_a_connected_client(
+    formats: list[SupportedAudioFormat],
+    playback_quality: str | None,
+    levels: list[tuple[PlaybackQuality, ContentType]],
+    default: PlaybackQuality,
+    pairs: list[tuple[int, int]],
+) -> None:
+    """A client offers the levels of its codecs, each in the pairs of the codec it is streamed in."""
+    player, _ = _player(formats, playback_quality=playback_quality)
+
+    assert offered_formats(player) == {
+        "levels": levels,
+        "default": default,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec(pairs),
+    }
+
+
+def test_formats_of_a_disconnected_client() -> None:
+    """A client that is not connected offers no levels, in 44.1 kHz/16 bit."""
+    player, _ = _player([FLAC_48K])
+    cast("MagicMock", player.api).roles_by_family.return_value = []
+
+    assert offered_formats(player) == {
+        "levels": [],
+        "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec([(44100, 16)]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("speaker_formats", "pairs"),
+    [
+        ([[FLAC_48K], [FLAC_44K, FLAC_96K]], [(44100, 16), (48000, 16), (96000, 24)]),
+        ([], [(44100, 16)]),
+    ],
+)
+def test_formats_of_a_multi_channel_player(
+    speaker_formats: list[list[SupportedAudioFormat]], pairs: list[tuple[int, int]]
+) -> None:
+    """A multi channel player plays the pairs its speakers play in the codec they are streamed in."""
+    player, _ = _player([FLAC_48K, OPUS_48K])
+    multi_channel = SendspinMultiChannelPlayer.__new__(SendspinMultiChannelPlayer)
+    multi_channel.__dict__.update(player.__dict__)
+    speaker_roles = [
+        (f"speaker-{index}", _player(formats, player_id=f"speaker-{index}")[1])
+        for index, formats in enumerate(speaker_formats)
+    ]
+
+    with patch.object(SendspinMultiChannelPlayer, "_speaker_roles", return_value=speaker_roles):
+        assert offered_formats(multi_channel) == {
+            "levels": [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+            "declares_rates": True,
+            "pairs": pairs_of_every_codec(pairs),
+        }
 
 
 async def test_late_joining_member_follows_session_rate() -> None:

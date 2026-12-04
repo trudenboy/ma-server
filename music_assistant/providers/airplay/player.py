@@ -33,7 +33,12 @@ from music_assistant.models.player import (
     DeviceInfo,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import AbortFlow
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
@@ -80,11 +85,13 @@ from .helpers import (
     default_buffer_depth,
     default_hires_enabled,
     get_decoded_property,
+    get_protocol_id,
     get_sync_offset_ms,
     is_macos_device,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
+    probe_receiver_info,
     supports_airplay2,
 )
 from .stream_session import AirPlayStreamSession
@@ -196,12 +203,6 @@ class AirPlayPlayer(PlayerProtocol):
         if (membership := self.set_membership) and membership.position == 0 and membership.name:
             return membership.name
         return super().name
-
-    @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
-        # the cliairplay binary always encodes ALAC
-        return {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
 
     @property
     def protocol(self) -> StreamingProtocol:
@@ -1070,7 +1071,12 @@ class AirPlayPlayer(PlayerProtocol):
             self.mass.create_task(self._adopt_device_volume(volume, airplay_volume))
 
     def set_discovery_info(self, discovery_info: AsyncServiceInfo, display_name: str) -> None:
-        """Set/update the discovery info for the player."""
+        """
+        Set/update the discovery info for the player.
+
+        A new address of the record is only taken where no other device answers (see
+        select_address).
+        """
         self._attr_name = display_name
         if discovery_info.type == AIRPLAY_DISCOVERY_TYPE:
             self.airplay_discovery_info = discovery_info
@@ -1083,10 +1089,12 @@ class AirPlayPlayer(PlayerProtocol):
             owner._announced.set()
         cur_address = self.address
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        new_address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if new_address is None:
-            # should always be set, but guard against None
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
+            # should always be set, but guard against none
             return
+        new_address = addresses[0]
+        select_task_id = f"select_address_{self.protocol_id}"
         if cur_address != new_address:
             # Ignore mDNS updates that replace a routable address with a Docker bridge one.
             try:
@@ -1108,6 +1116,38 @@ class AirPlayPlayer(PlayerProtocol):
             self.address = new_address
             self._attr_device_info.ip_address = new_address
         self.update_state()
+
+    async def select_address(self, addresses: list[str], port: int) -> None:
+        """
+        Move the player to the first of the given addresses where its own device answers.
+
+        The device at each address is asked who it is, in the given order; one that does not
+        say counts as the player's own. The audio formats the device at the address taken
+        advertises are learned from its answer. When another device answers at every address,
+        the player keeps its current address.
+
+        :param addresses: The addresses of an mDNS record of the device, preferred first.
+        :param port: The port of the device's _airplay._tcp service.
+        """
+        for address in addresses:
+            receiver = await probe_receiver_info(self.mass, address, port)
+            if (
+                receiver.device_id is not None
+                and get_protocol_id(receiver.device_id) != self.protocol_id
+            ):
+                self.logger.debug(
+                    "Not using %s for %s: another device answers there (%s)",
+                    address,
+                    self.display_name,
+                    receiver.device_id,
+                )
+                continue
+            if receiver.audio_formats:
+                self.advertised_audio_formats = receiver.audio_formats
+            if address != self.address:
+                self._take_address(address)
+                self.update_state()
+            return
 
     def set_airplay_record_gone(self) -> None:
         """Mark the _airplay._tcp record of the device as gone, until a fresh one arrives."""
@@ -2000,6 +2040,18 @@ class AirPlayPlayer(PlayerProtocol):
         # a freshly entered password deserves a clean slate: the reject marker
         # would otherwise keep the player in "needs setup" until the next connect
         self.set_password_invalid(False)
+
+    def _take_address(self, address: str) -> None:
+        """
+        Make an address the one the player plays to; the caller updates the state.
+
+        :param address: The new address of the device.
+        """
+        self.logger.debug(
+            "Address of %s updated from %s to %s", self.display_name, self.address, address
+        )
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, address)
+        self.address = address
 
     @property
     def _hires_route(self) -> bool:

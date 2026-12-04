@@ -121,6 +121,11 @@ class DLNAPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -635,9 +640,9 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # a renderer without the action to set its next track plays a queue in flow mode.
-            # One that lists it may still refuse it or stop at the end of a track: the queue
-            # then starts the next track on it (see end_of_item_advance_delay)
+            # a renderer without the action to set its next track plays a queue in flow mode
+            # by default. One that lists it may still refuse it or stop at the end of a track:
+            # the queue then starts the next track on it (see end_of_item_advance_delay)
             if self.device.has_next_transport_uri:
                 supported_features.add(PlayerFeature.ENQUEUE)
                 supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)

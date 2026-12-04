@@ -10,7 +10,9 @@ from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.qobuz import SUPPORTED_FEATURES, VARIOUS_ARTISTS_ID, QobuzProvider
+from tests.common import wait_for_cache_writes
 
 # ---------------------------------------------------------------------------
 # Module-level fixture data — API response shapes.
@@ -110,6 +112,16 @@ def mock_provider() -> QobuzProvider:
     provider = QobuzProvider(mass, manifest, config, SUPPORTED_FEATURES)
     provider._user_auth_info = {"user": {"id": 123}}
     return provider
+
+
+@pytest.fixture
+async def cached_provider(
+    mock_provider: QobuzProvider, mass_minimal: MusicAssistant
+) -> QobuzProvider:
+    """Return the QobuzProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    mock_provider.mass = mass_minimal
+    return mock_provider
 
 
 class TestParseArtist:

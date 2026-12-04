@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
-from music_assistant_models.enums import CrossfadeMode, TaskScheduleType
+from music_assistant_models.enums import (
+    CrossfadeMode,
+    TaskScheduleType,
+    VolumeNormalizationMode,
+)
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
@@ -45,6 +49,8 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
     NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -118,6 +124,12 @@ LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
 
 # removed player flow mode switch, only referenced by its migration
 LEGACY_FLOW_MODE_KEY = "flow_mode"
+
+# removed player flow mode sample rate config key, only referenced by its migration
+LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
+
+# removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
+LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
@@ -1256,6 +1268,14 @@ def _migrate_drop_ugp_output_format(data: dict[str, Any]) -> bool:
     changed = _drop_player_setting(data, LEGACY_UGP_OUTPUT_FORMAT_KEY)
     if changed:
         LOGGER.info("Dropped the removed output format from the universal group configuration(s)")
+    return changed
+
+
+def _migrate_drop_flow_mode_sample_rate(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed flow mode sample rate setting from every player."""
+    changed = _drop_player_setting(data, LEGACY_FLOW_MODE_SAMPLE_RATE_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed flow mode sample rate from the player configuration(s)")
     return changed
 
 

@@ -10,6 +10,7 @@ import pytest
 from aiosonos.exceptions import FailedCommand
 from music_assistant_models.enums import MediaType, RepeatMode
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -48,6 +49,14 @@ class _FakeQueues:
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue for the given id."""
         return self.queue if queue_id == QUEUE_ID else None
+
+    def queue_data_or_none(self, queue_id: str) -> None:
+        """Return no record of the queue: it plays in no session."""
+        return
+
+    def queue_data(self, queue_id: str) -> MagicMock:
+        """Return the record of the queue, which plays in no session."""
+        return MagicMock(session_id=None)
 
     def index_by_id(self, queue_id: str, item_id: str) -> int | None:
         """Return the index of the item with the given id."""

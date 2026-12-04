@@ -15,7 +15,7 @@ import os
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -33,7 +33,6 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     PlayerType,
-    ProviderFeature,
     ProviderType,
     SpeakerChannel,
     StreamType,
@@ -93,9 +92,17 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_WAIT_TIMEOUT,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
+    UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
+    BufferMode,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.item_gain import (
+    GainStage,
+    ItemGain,
+    ItemGains,
+    corrected_gain,
+)
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SMART_CROSSFADE_DURATION
@@ -144,13 +151,20 @@ from music_assistant.models.smart_fades import SmartFadesMode
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import MediaItemType, ProviderMapping
+    from music_assistant_models.media_items import (
+        MediaItemType,
+        PlayableMediaItemType,
+        ProviderMapping,
+    )
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
-    from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+    from music_assistant.controllers.streams.audio_analysis import (
+        AudioAnalysisController,
+        RelatedLoudness,
+    )
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
     from music_assistant.providers.sync_group import SyncGroupPlayer
@@ -577,6 +591,8 @@ class StreamsAudio:
         """
         self.mass = mass
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
+        # the gains of the items that play with Automatic normalization on an estimate
+        self.item_gains = ItemGains()
         self._crossfade_handover: dict[str, CrossfadeHandover] = {}
         # queue_id -> (item the fade is being built for, set once its data is stored).
         # The speaker asks for the next item's url before the outgoing stream is done,
@@ -1786,8 +1802,6 @@ class StreamsAudio:
             bit_depth=output_bit_depth,
             channels=1 if output_channels_str != "stereo" else 2,
         )
-        fmt.bit_rate = get_bit_rate(fmt)
-        return fmt
 
     async def select_flow_format(self, player: Player) -> AudioFormat:
         """Parse (player specific) flow stream PCM format."""
@@ -1877,7 +1891,6 @@ class StreamsAudio:
         seek_position: float = 0,
         playback_speed: float = 1.0,
         raise_on_error: bool = True,
-        normalization_override: VolumeNormalizationMode | None = None,
         session_id: str | None = None,
         prepared_buffer: AudioBuffer | None = None,
         exact_seek: bool = False,
@@ -2026,29 +2039,22 @@ class StreamsAudio:
         next_buffer_triggered = False
         stream_started_at = asyncio.get_event_loop().time()
         try:
-            if normalization_override is not None:
-                # crossfade path pins the body to the intro's mode; skip hydration/re-eval that could flip it
-                streamdetails.volume_normalization_mode = normalization_override
-            else:
-                # hydrate loudness from audio analysis (just-in-time, so that a measurement
-                # completed during a previous play is picked up here). A live analyzer run
-                # may have already populated streamdetails.loudness in memory — don't clobber
-                # that, and don't clobber a value set upstream by the music provider.
-                if streamdetails.loudness is None:
-                    if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
-                        streamdetails.item_id,
-                        streamdetails.provider,
-                        media_type=streamdetails.media_type,
-                        # provider loudness wins; the builtin measurement is the per-field fallback
-                        priority=LOUDNESS_PROVIDER_PRIORITY,
-                    ):
-                        if analysis.loudness_integrated is not None:
-                            streamdetails.loudness = round(analysis.loudness_integrated, 2)
-                        if (
-                            analysis.loudness_album is not None
-                            and streamdetails.loudness_album is None
-                        ):
-                            streamdetails.loudness_album = round(analysis.loudness_album, 2)
+            # hydrate loudness from audio analysis (just-in-time, so that a measurement
+            # completed during a previous play is picked up here). A live analyzer run
+            # may have already populated streamdetails.loudness in memory — don't clobber
+            # that, and don't clobber a value set upstream by the music provider.
+            if streamdetails.loudness is None:
+                if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
+                    streamdetails.item_id,
+                    streamdetails.provider,
+                    media_type=streamdetails.media_type,
+                    # provider loudness wins; the builtin measurement is the per-field fallback
+                    priority=LOUDNESS_PROVIDER_PRIORITY,
+                ):
+                    if analysis.loudness_integrated is not None:
+                        streamdetails.loudness = round(analysis.loudness_integrated, 2)
+                    if analysis.loudness_album is not None and streamdetails.loudness_album is None:
+                        streamdetails.loudness_album = round(analysis.loudness_album, 2)
 
                 # re-evaluate normalization mode: the background loudness analyzer may have
                 # updated streamdetails.loudness since get_stream_details was called
@@ -2153,6 +2159,7 @@ class StreamsAudio:
                 seek_position_ms=seek_position_ms,
                 filter_params=filter_params or None,
                 exact_seek=exact_seek,
+                gain_stage=gain_stage,
             )
 
             first_chunk_received = False
@@ -2160,6 +2167,7 @@ class StreamsAudio:
             finished = False
             start_reported = False
             next_buffer_triggered = False
+            hinted_item_id: str | None = None
             stream_started_at = asyncio.get_event_loop().time()
             try:
                 async for chunk in media_stream_gen:
@@ -2190,7 +2198,7 @@ class StreamsAudio:
                         not next_buffer_triggered
                         and streamdetails.duration
                         and (bytes_received / pcm_format.pcm_sample_size + seek_position)
-                        >= streamdetails.duration - 60
+                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
                         and (
                             next_item := self.mass.player_queues.get_next_item(
                                 queue_item.queue_id, queue_item.queue_item_id
@@ -2201,6 +2209,27 @@ class StreamsAudio:
                     ):
                         next_buffer_triggered = True
                         self.mass.player_queues.prepare_next_audio_buffer(
+                            queue_item.queue_id, queue_item.queue_item_id
+                        )
+                    # a realtime source can only line up the next item while it still delivers
+                    # this one, and it can be well ahead of what the player read: hint by how
+                    # far the source is, and again when another item comes to follow this one
+                    if (
+                        audio_buffer.is_realtime
+                        and not audio_buffer.eof
+                        and streamdetails.duration
+                        and audio_buffer.first_buffered_chunk + audio_buffer.seconds_available
+                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
+                        and (
+                            next_item := self.mass.player_queues.get_next_item(
+                                queue_item.queue_id, queue_item.queue_item_id
+                            )
+                        )
+                        and next_item.queue_item_id
+                        not in (queue_item.queue_item_id, hinted_item_id)
+                    ):
+                        hinted_item_id = next_item.queue_item_id
+                        self.mass.player_queues.hint_next_item(
                             queue_item.queue_id, queue_item.queue_item_id
                         )
                     yield chunk
@@ -2253,6 +2282,8 @@ class StreamsAudio:
                 # this reader leave when the stream ends
                 await media_stream_gen.aclose()
         finally:
+            if loudness_estimate is not None and not loudness_estimate[1].done():
+                loudness_estimate[1].cancel()
             self._claim_item(claim, None)
             buffer_user.release()
 
@@ -2685,7 +2716,8 @@ class StreamsAudio:
         """
         Get a flow stream of all tracks in the queue as raw PCM audio.
 
-        yields chunks of exactly 1 second of audio in the given pcm_format.
+        yields chunks of exactly 1 second of audio in the given pcm_format. Every item
+        plays in that format; the stream ends before a radio station or a live source.
 
         :param protocol_player: The protocol player actually consuming the flow stream.
             Must be the same player that was used to select ``pcm_format`` so
@@ -2816,22 +2848,7 @@ class StreamsAudio:
                     if _consumer_left():
                         return
 
-                consumer_restarts = (
-                    await flow_restart(queue_track.streamdetails)
-                    if flow_restart is not None
-                    and queue_track.streamdetails is not None
-                    and queue_track is not start_queue_item
-                    else None
-                )
-                if self._flow_stream_needs_restart(
-                    queue_track,
-                    pcm_format,
-                    flow_supported_sample_rates,
-                    flow_mode_sample_rate_conf,
-                    is_first_track=queue_track is start_queue_item,
-                    consumer_restarts=consumer_restarts,
-                    restart_bit_depth=restart_bit_depth,
-                ):
+                if self._flow_stream_needs_restart(queue_track):
                     break
 
             if queue_track.media_type == MediaType.RADIO:

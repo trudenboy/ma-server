@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
     from music_assistant.controllers.player_queues.state import PlayerQueueData
     from music_assistant.models.player import Player, PlayerMedia
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 
 class _PlayerQueuesBase(CoreController):

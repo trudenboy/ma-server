@@ -834,16 +834,23 @@ and still waits for another one, holds that off.
   Without such a protocol the controller plays the announcement as media and restores what the
   player did before. It does that too when the native route would ignore a requested volume, as
   long as it can set and restore that volume itself: the player has a volume control and a known
-  level. An announcement to a player plays on that player alone, also when it is a member of a group
+  level. And when a protocol turns out unable to play the announcement natively after all: it raises
+  `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
+  media instead, from the audio that is rendered already, by the group when none of its members
+  played it.
+  An announcement to a player plays on that player alone, also when it is a member of a group
   or leads others: played as media, it takes the player out of its group, or the members off the
   leader, for the clip and puts them back afterwards. An announcement to a group player plays on all
   its members: it goes to each member when they can start it together, else the group plays it as
-  media. An announcement holds the player (and its group) for as long as it plays. One that plays
-  in place (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`)
-  leaves the player in its group and holds that player alone, so announcements to several members
-  of one group play at the same time. A player whose music stops for an announcement played as
-  media stays published as playing, with its queue at the position the music stopped at, until the
-  music plays again.
+  media. Starting together comes first there: the members play it through protocols of one
+  provider, the first one in the order the first member prefers that all of them can start it in
+  step through, also when the own protocol of a member would play an announcement on the member
+  itself. An announcement holds the player (and its group) for as long as it plays. One
+  that plays in place (natively and lined up with other players, see
+  `AnnouncementFeature.COORDINATES_START`) leaves the player in its group and holds that player
+  alone, so announcements to several members of one group play at the same time. A player whose
+  music stops for an announcement played as media stays published as playing, with its queue at the
+  position the music stopped at, until the music plays again.
 - **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
   `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
   provider type can deliver them by mixing in `AudioSourceMixin`
