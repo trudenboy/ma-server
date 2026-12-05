@@ -28,7 +28,7 @@ from music_assistant.constants import (
 )
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
-from .process import AsyncProcess, communicate
+from .process import communicate
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -40,8 +40,6 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.audio")
 
 HTTP_HEADERS = {"User-Agent": MASS_USER_AGENT}
 HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
-
-SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
 
 _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 _EBUR128_INTEGRATED_RE: Final = re.compile(
@@ -83,25 +81,6 @@ def get_mime_type(format_str: str) -> str:
     if override := _MIME_TYPE_OVERRIDES.get(base_format):
         return override
     return f"audio/{format_str}"
-
-
-def parse_pcm_info(content_type: str) -> tuple[int, int, int]:
-    """
-    Parse PCM info from a codec/content_type string.
-
-    :param content_type: Content type string like "pcm;codec=pcm;rate=44100;bitrate=16;channels=2".
-    """
-    params = (
-        dict(urllib.parse.parse_qsl(content_type.replace(";", "&"))) if ";" in content_type else {}
-    )
-    sample_rate = int(params.get("rate", 44100))
-    sample_size = int(params.get("bitrate", 16))
-    channels = int(params.get("channels", 2))
-    return (sample_rate, sample_size, channels)
-
-
-CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
-CACHE_PROVIDER: Final[str] = "audio"
 
 
 def iter_pcm_slices(
@@ -813,7 +792,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off (create_wave_header hardcodes ~6.7h).
+    # length fields don't cut the stream off.
     riff_size = data_chunk_size = 0xFFFFFFFF
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
@@ -1104,14 +1083,11 @@ def get_parts_from_position(
     """
     Get the remaining parts list from a timestamp.
 
-    Arguments:
-    parts: The list of  parts
-    seek_position: The seeking position in seconds of the tracklist
-
-    Returns:
-        In a tuple, A list of  parts, starting with the one at the requested
-        seek position and the position in seconds to seek to in the first
-        track.
+    :param parts: The list of parts.
+    :param seek_position: The seeking position in seconds of the tracklist.
+    :return: The list of parts starting with the one at the requested seek position, and
+        the position in seconds to seek to in the first part.
+    :raises InvalidDataError: When a part is not a MultiPartPath.
     """
     skipped_duration = 0.0
     for i, part in enumerate(parts):

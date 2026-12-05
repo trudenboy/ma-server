@@ -18,12 +18,14 @@ from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     ProtocolRole,
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import DeviceInfo, OutputProtocol, PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem

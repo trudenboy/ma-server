@@ -29,8 +29,11 @@ from music_assistant.providers.spotify.backends import StreamSupersededError
 from music_assistant.providers.spotify.backends import soloist as soloist_backend
 from music_assistant.providers.spotify.backends.soloist import (
     _BYTES_PER_SECOND,
+    _CATCH_UP_RATE,
+    _EXCESS_LEAD_S,
     _FEED_LEAD_S,
     _FRAME_BYTES,
+    _MAX_LEAD_S,
     _MAX_LEAD_TRIM_S,
     _TAIL_PAD_GRACE_S,
     _TAIL_PAD_ZONE_S,
@@ -428,6 +431,20 @@ async def test_a_full_cushion_pauses_the_engine(tmp_path: Path) -> None:
     sink.resume.assert_awaited()
 
 
+async def test_room_in_the_cushion_gives_a_loading_engine_the_sink_back(tmp_path: Path) -> None:
+    """Spotify only plays what it loaded once the sink takes it again."""
+    run = _make_run(tmp_path)
+    item = run.current_item
+    while not item.chunks.full():
+        item.chunks.put_nowait(b"\x01")
+    blocked = asyncio.ensure_future(run._hand_over(item, b"\x02"))
+    await asyncio.sleep(0.01)
+    run._engine_buffering = True
+    item.chunks.get_nowait()
+    assert await blocked is True
+    _sink(run).resume.assert_awaited()
+
+
 async def test_a_full_cushion_still_ends_the_stream(tmp_path: Path) -> None:
     """The end of delivery survives a cushion with no room left for the sentinel."""
     # no duration: this covers the cushion, not how much audio arrived
@@ -580,6 +597,21 @@ def test_the_own_item_report_starts_the_run_and_refines_the_duration(tmp_path: P
     run._observe_item(TRACK_A, 179_000)
     assert run._started.is_set()
     assert run._duration_ms == 179_000
+
+
+async def test_a_fresh_run_starts_on_a_buffering_report_of_its_item(tmp_path: Path) -> None:
+    """An engine that restored the requested track only reports loading it, no track change."""
+    run = _make_run(tmp_path)
+    _swallow_tasks(run)
+    item = run.current_item
+    # the account's own track restored before the play command lands
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert not item.started.is_set()
+    run._play_sent = True
+    await run._handle_event(_playback_event("paused", uri=TRACK_A))
+    assert not item.started.is_set()
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
+    assert item.started.is_set()
 
 
 def test_a_seek_is_confirmed_only_near_its_target(tmp_path: Path) -> None:

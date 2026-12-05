@@ -48,6 +48,7 @@ from music_assistant_models.enums import (
     ContentType,
     EventType,
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     PlayerFeature,
@@ -55,6 +56,7 @@ from music_assistant_models.enums import (
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
 from music_assistant.constants import (
@@ -1299,6 +1301,8 @@ class SonosPlayer(Player):
             # the speaker drops the artwork of our own AirPlay session as soon as our stream
             # stops, while it still names it
             current_media.image_url = None
+        elif current_media and current_media.image_url:
+            current_media.image_url = self._proxied_artwork_url(current_media.image_url)
 
         self._attr_current_media = current_media
 

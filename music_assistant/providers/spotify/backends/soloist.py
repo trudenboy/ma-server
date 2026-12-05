@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.pulse_capture import PulseCaptureServer
     from music_assistant.providers.spotify.provider import SpotifyProvider
@@ -111,12 +112,28 @@ _CACHE_SIZE_MB: Final[int] = 512
 #   destabilizes it — large bursts audibly worsened track starts.
 _PACE_RATE: Final[float] = 1.1
 _PACE_BURST_S: Final[float] = 1.0
+# While the buffers of the item and of the one before it hold this much beyond the
+# furthest their readers asked for, the capture is read at realtime: the surplus has
+# banked what a boundary needs, and more only takes the engine further ahead of the
+# speaker. The speaker must ask for an item before its audio has fully arrived, or the
+# item after it is not taken up from the run.
+_MAX_LEAD_S: Final[float] = 60.0
+# A lead past this comes from a reader that stalled or started over (a regroup, an
+# announcement): the capture is then read below realtime until the lead is back at
+# _MAX_LEAD_S. At the limit the lead overshoots it by up to ~10 s around a boundary.
+_EXCESS_LEAD_S: Final[float] = 90.0
+# How fast the capture is read meanwhile. Stopping the engine instead would end the
+# item: the streams core gives up on a source that sends no audio for 20 s.
+_CATCH_UP_RATE: Final[float] = 0.5
 
 _READ_CHUNK_SIZE: Final[int] = 32768
 # one wait slice on the FIFO read; state (process exit, errors) is checked between slices
 _READ_SLICE_S: Final[float] = 1.0
-# a suspended sink delivers nothing while soloist rebuffers; give recovery some room
+# soloist delivers nothing while it rebuffers; give recovery some room
 _STALL_TIMEOUT_S: Final[float] = 30.0
+# An engine that owed its item audio for this long when the item's stream let go of it
+# is not kept for the request that follows: it may never send any again.
+_STUCK_ENGINE_S: Final[float] = 5.0
 # waiting for the daemon's WS endpoint, events and the requested item to appear
 _STARTUP_TIMEOUT_S: Final[float] = 30.0
 # How long a jump on a live session is given to land. Generous against the
@@ -1250,8 +1267,7 @@ class _SingleTrackRun:
         assert reader is not None
         loop = asyncio.get_running_loop()
         pace_anchor: float | None = None
-        paced_bytes = 0
-        stalled_for = 0.0
+        paced_bytes, pace_rate = 0, _PACE_RATE
         while not self._stopped:
             if self._item_over:
                 # the engine moved on: everything after this point is the next
@@ -1280,7 +1296,6 @@ class _SingleTrackRun:
                 continue
             finally:
                 self._read_waiting = False
-            stalled_for = 0.0
             if not raw:
                 # writer end closed: the capture sink is gone (pulse restart)
                 self._fail("Spotify playback was interrupted")
@@ -1294,6 +1309,7 @@ class _SingleTrackRun:
                 return
             if self._moving:
                 # rendered before a seek or jump: nobody's audio
+                self._stalled_for = 0.0
                 continue
             if self._pace_reset:
                 self._pace_reset = False
@@ -1441,7 +1457,7 @@ class _SingleTrackRun:
                 # takes priority over resuming
                 if playing and not self._chunks.full():
                     await self._set_sink(running=True)
-                elif not playing and proc_running(self._proc):
+                elif not wanted and proc_running(self._proc):
                     await self._set_sink(running=False)
 
     def _observe_item(self, uri: str, duration_ms: int | None) -> None:
@@ -1601,6 +1617,32 @@ async def _cancel_and_join(tasks: list[asyncio.Task[None]]) -> None:
     for task in tasks:
         with suppress(asyncio.CancelledError, Exception):
             await task
+
+
+def _buffer_of(item: _Item | None) -> AudioBuffer | None:
+    """Return the buffer the stream that takes an item fills, if any."""
+    streamdetails = item.streamdetails if item is not None else None
+    buffer: AudioBuffer | None = streamdetails.buffer if streamdetails is not None else None
+    return buffer
+
+
+async def _keep_pace(anchor: float, paced_bytes: int, rate: float) -> float:
+    """
+    Wait until the capture read since the pacing clock started is due at the given rate.
+
+    :param anchor: Loop time the pacing clock started at.
+    :param paced_bytes: Capture bytes read since then.
+    :param rate: How fast to read the capture, relative to realtime.
+    :return: The start of the clock, moved up past any time that was lost.
+    """
+    loop = asyncio.get_running_loop()
+    paced_s = paced_bytes / (_BYTES_PER_SECOND * rate)
+    # time lost without a read timeout (a stalled loop, a full cushion) is
+    # not made up either: at most the burst is ever read unpaced
+    anchor = max(anchor, loop.time() - paced_s)
+    if (delay := anchor + paced_s - _PACE_BURST_S - loop.time()) > 0:
+        await asyncio.sleep(delay)
+    return anchor
 
 
 async def _open_fifo_reader(

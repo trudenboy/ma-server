@@ -458,7 +458,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         # player: refused before anything happens to the player
         entry = next((x for x in player.source_list if x.id == source), None)
         if entry is not None and not self.may_use_audio_source(entry):
-            msg = f"No access to the player that {entry.name} belongs to"
+            source_name = self.get_audio_source_name(entry, player.player_id)
+            msg = f"No access to the player that {source_name} belongs to"
             raise InsufficientPermissions(msg)
         is_queue = self.mass.player_queues.get(self.resolve_player_id(source)) is not None
         if not is_queue:
@@ -986,13 +987,15 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         session = self._start_audio_source_session(
             player.player_id, audio_source, provider.instance_id
         )
+        shown_owner = self.get_audio_source_shown_owner(audio_source, player.player_id)
         try:
             await self._handle_play_media(
                 player.player_id,
                 PlayerMedia(
                     uri=audio_source.uri or audio_source.item_id,
                     media_type=MediaType.AUDIO_SOURCE,
-                    title=self.get_audio_source_name(audio_source, player.player_id),
+                    title=audio_source.name,
+                    artist=shown_owner.name if shown_owner else None,
                     # the session's owner, which its stream url is keyed on
                     source_id=player.player_id,
                     queue_session_id=session.playback_session_id,

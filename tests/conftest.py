@@ -234,6 +234,7 @@ async def _minimal_mass_context(
     mass_instance.loop_thread_id = threading.get_ident()
     mass_instance.config = ConfigController(mass_instance)
     await mass_instance.config.setup()
+    mass_instance.provider_proxy = ProviderProxyController(mass_instance)
     mass_instance.discovery = DiscoveryController(mass_instance)
     mass_instance.cache = CacheController(mass_instance)
     mass_instance.translations = TranslationController(mass_instance)

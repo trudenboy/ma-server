@@ -54,7 +54,6 @@ from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import MultiPartPath, StreamMetadata
 
 from music_assistant.constants import (
-    CONF_CROSSFADE_DURATION,
     CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
@@ -95,8 +94,10 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
     ItemGain,
@@ -134,6 +135,7 @@ from music_assistant.helpers.ffmpeg import (
     add_input_fflag,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
+    mask_sources_in_ffmpeg_log,
     seeks_by_byte_offset,
 )
 from music_assistant.helpers.mp3 import (
@@ -280,17 +282,6 @@ async def _incoming_overlap_stream(
         overshoot.extend(next_chunk[remaining:])
         taken += len(part)
         yield part
-
-
-@dataclass(eq=False)
-class _ItemClaim:
-    """A stream's decision to play a queue item, from before it has read any of the item."""
-
-    # who claims, for log lines
-    name: str
-    # the playback session the stream is part of, the only one the claim holds the item for
-    session_id: str | None
-    queue_item: QueueItem | None = None
 
 
 class _FlowLog(list[PlayLogEntry]):
@@ -1010,7 +1001,7 @@ class StreamsAudio:
                     )
                 yield chunk
 
-    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:
+    async def resolve_radio_stream(self, url: str) -> tuple[str, StreamType]:  # noqa: PLR0915
         """
         Resolve a streaming radio URL.
 
@@ -1344,8 +1335,9 @@ class StreamsAudio:
         """
         Return audio stream for a concatenation of multiple files.
 
-        Arguments:
-        seek_position: The position to seek to in seconds
+        :param streamdetails: Stream details whose path is the list of parts to play.
+        :param seek_position: The position to seek to in seconds.
+        :raises InvalidDataError: When the path of the stream details is not a list of parts.
         """
         if not isinstance(streamdetails.path, list):
             raise InvalidDataError("Multi-file streamdetails requires a list of MultiPartPath")
@@ -2284,10 +2276,10 @@ class StreamsAudio:
         finally:
             if loudness_estimate is not None and not loudness_estimate[1].done():
                 loudness_estimate[1].cancel()
-            self._claim_item(claim, None)
+            self._item_claims.move_claim(claim, None)
             buffer_user.release()
 
-    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912
+    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0915
         self,
         player: PlayerProtocol,
         queue_item: QueueItem,
@@ -2555,12 +2547,11 @@ class StreamsAudio:
                     next_queue_item = await self.mass.player_queues.load_next_queue_item(
                         queue.queue_id, queue_item.queue_item_id
                     )
-                    # set index_in_buffer to prevent our next track is overwritten while
-                    # preloading
                     if next_queue_item.streamdetails is None:
                         raise InvalidDataError(
                             f"No streamdetails for next queue item {next_queue_item.queue_item_id}"
                         )
+                    # prevent our next track from being overwritten while preloading
                     self.mass.player_queues.fading_into(
                         queue.queue_id, next_queue_item.queue_item_id
                     )
@@ -2705,7 +2696,7 @@ class StreamsAudio:
             ),
         )
 
-    async def get_queue_flow_stream(  # noqa: C901, PLR0912
+    async def get_queue_flow_stream(  # noqa: C901, PLR0912, PLR0915
         self,
         queue: PlayerQueue,
         start_queue_item: QueueItem,
@@ -2716,7 +2707,7 @@ class StreamsAudio:
         """
         Get a flow stream of all tracks in the queue as raw PCM audio.
 
-        yields chunks of exactly 1 second of audio in the given pcm_format. Every item
+        Yields audio in the given pcm_format, in chunks of varying size. Every item
         plays in that format; the stream ends before a radio station or a live source.
 
         :param protocol_player: The protocol player actually consuming the flow stream.
@@ -2727,7 +2718,6 @@ class StreamsAudio:
             connected; once it reports False, the stream ends before its next item and
             does not report the queue completed.
         """
-        # ruff: noqa: PLR0915
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
@@ -2814,7 +2804,7 @@ class StreamsAudio:
         queue_exhausted = False
         incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
         # this stream's claim on the track it selected, which no other stream can take away
-        flow_claim = _ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
+        flow_claim = ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
         try:
             while True:
                 # bail out early if a newer producer has taken over this queue,
@@ -3411,7 +3401,7 @@ class StreamsAudio:
         segments = min(max(needed, HLS_RADIO_MIN_START_SEGMENTS), len(durations))
         return segments, sum(durations[-segments:])
 
-    async def _update_hls_radio_metadata(
+    async def _update_hls_radio_metadata(  # noqa: PLR0915
         self,
         streamdetails: StreamDetails,
         elapsed_time: int,
@@ -3438,7 +3428,7 @@ class StreamsAudio:
                     media_playlist_url = substream.path
                     streamdetails.data["hls_media_playlist_url"] = media_playlist_url
                 except Exception as err:  # noqa: BLE001 - metadata polling must never break playback
-                    self.logger.warning(
+                    self.logger.debug(
                         "Failed to resolve HLS substream for metadata monitoring: %s", err
                     )
                     return

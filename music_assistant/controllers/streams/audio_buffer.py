@@ -245,6 +245,12 @@ class AudioBuffer:
         return self._discarded_chunks
 
     @property
+    def seconds_ahead(self) -> int:
+        """Return the seconds of audio the buffer holds beyond the furthest a reader asked for."""
+        total_chunks = self._discarded_chunks + len(self._chunks)
+        return total_chunks - max(self._read_position, self._discarded_chunks)
+
+    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name
@@ -253,6 +259,11 @@ class AudioBuffer:
     def users(self) -> tuple[str, ...]:
         """Return the names of the parties that wait for this buffer's audio or read it."""
         return tuple(user.name for user in self._users)
+
+    @property
+    def has_readers(self) -> bool:
+        """Return whether a party reads this buffer's audio, or is set to read it."""
+        return any(user.reads for user in self._users)
 
     # -- Public methods --
 
@@ -1106,7 +1117,6 @@ def _new_buffer(
     # align chunk numbering with the actual stream start position so that
     # get_raw_stream(seek_position_ms) requests the correct chunk number
     audio_buffer._discarded_chunks = buffer_seek_seconds
-    # nothing has been read yet, so the source is not ahead of playback here
     # set the chunk number at which the buffer should signal ready,
     # accounting for seek position so we have enough data past the seek point
     seek_chunk = seek_position_ms // 1000

@@ -6,11 +6,15 @@ import time
 from collections.abc import Coroutine
 from contextlib import AbstractContextManager
 from ipaddress import ip_address
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState
+from music_assistant_models.event import MassEvent
+from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.timeline_clock import TimelineClock

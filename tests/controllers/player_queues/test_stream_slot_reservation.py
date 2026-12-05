@@ -26,15 +26,13 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails
 
-import music_assistant.controllers.streams.audio as audio_mod
 import music_assistant.models.music_provider as music_provider_mod
+from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
-from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
-from tests.common import virtual_loop_clock
 from tests.controllers.streams.stream_slot_rig import (
     INSTANCE,
     OTHER_QUEUE_ID,
@@ -66,23 +64,10 @@ THIRD_QUEUE_ID = "queue_c"
 
 
 @pytest.fixture
-async def rig(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> AsyncGenerator[SlotRig]:
-    """
-    Build the rig with every music source open to the queue's playback.
-
-    The test runs on a clock that moves only while the event loop has nothing to do, so a wait
-    ends only once the test itself waits, however busy the machine is.
-    """
-    monkeypatch.setattr(
-        audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
-    )
-    with virtual_loop_clock():
-        rig = SlotRig(getattr(request, "param", SingleStreamProvider))
-        rig.mass.providers = [rig.provider]
-        yield rig
-        await rig.close()
+def rig(rig: SlotRig) -> SlotRig:
+    """Return the shared rig with its provider listed among the server's providers."""
+    rig.mass.providers = [rig.provider]
+    return rig
 
 
 async def _turns() -> None:
@@ -858,8 +843,8 @@ async def test_a_track_a_stream_decided_to_play_keeps_the_stream(rig: SlotRig) -
     """A track off the queue that a stream of the playback still claims is one to go on with."""
     ended = await _play_through(rig, "track 0")
     claimed = rig.track("track 4")
-    claim = audio_mod._ItemClaim("flow stream of Queue A", SESSION_ID)
-    rig.audio._claim_item(claim, claimed)
+    claim = ItemClaim("flow stream of Queue A", SESSION_ID)
+    rig.audio._item_claims.move_claim(claim, claimed)
     preview = asyncio.create_task(_preview(rig, BRIEF_WAIT))
     await _turns()
 
@@ -867,7 +852,7 @@ async def test_a_track_a_stream_decided_to_play_keeps_the_stream(rig: SlotRig) -
 
     with pytest.raises(ProviderStreamLimitError):
         await preview
-    rig.audio._claim_item(claim, None)
+    rig.audio._item_claims.move_claim(claim, None)
 
 
 async def test_a_queue_that_has_all_the_audio_it_plays_keeps_no_stream(rig: SlotRig) -> None:

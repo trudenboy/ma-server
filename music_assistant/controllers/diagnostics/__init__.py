@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 # maximum time one section contributor may take before it is dropped from the report
 SECTION_TIMEOUT = 2.0
 
@@ -56,6 +56,7 @@ CORE_CONTROLLER_ATTRS = (
     "music",
     "player_queues",
     "players",
+    "provider_proxy",
     "storage",
     "streams",
     "tasks",
