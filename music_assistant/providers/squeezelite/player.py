@@ -39,6 +39,7 @@ from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 from .constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_MUTED,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     LOGITECH_FIRMWARE_DEVICE_TYPES,
@@ -92,6 +93,9 @@ class SqueezelitePlayer(PlayerProtocol):
     sendspin_bridge: SendspinSqueezeliteBridge | None = None
     # set once the player is set up: a state reported before that is not saved
     _power_tracking: bool = False
+    # set once the saved mute has been restored: the mute a player starts with is not a choice made
+    # by the user, so it is not saved
+    _mute_tracking: bool = False
 
     def __init__(
         self,
@@ -108,6 +112,7 @@ class SqueezelitePlayer(PlayerProtocol):
             PlayerFeature.PLAY_MEDIA,
             PlayerFeature.MULTI_DEVICE_DSP,
             PlayerFeature.VOLUME_SET,
+            PlayerFeature.VOLUME_MUTE,
             PlayerFeature.PAUSE,
             PlayerFeature.ENQUEUE,
             PlayerFeature.GAPLESS_PLAYBACK,
@@ -201,15 +206,23 @@ class SqueezelitePlayer(PlayerProtocol):
     async def setup(self) -> None:
         """Set up the player and register it."""
         protocol_id = self.client.player_id
+        self._mute_tracking = False
         self.logger.info("Player %s connected", self.client.name or protocol_id)
         # update all dynamic attributes
         self.update_attributes()
         # its volume was restored on connect, by the provider's _get_initial_volume
         await self.client.stop()
+        # its mute is restored here (the library has no hook for it): a muted player stays muted
+        # after a restart or a power loss, until it is unmuted
+        if self.mass.config.get_protocol_value(protocol_id, CONF_STORED_MUTED, False) is True:
+            await self.client.mute(True)
+            self.update_attributes()
         await self.mass.players.register(self)
         # carries a volume from the legacy cache over before that entry expires; only after the
         # attach, which creates the record of a new protocol
         self._store_volume()
+        # from here on a change of the mute is kept for the next connect
+        self._mute_tracking = True
         # its power state was restored on connect, by the provider's _get_initial_power; from
         # here on a change is kept for the next connect
         self._power_tracking = PlayerFeature.POWER in self.supported_features
@@ -352,6 +365,8 @@ class SqueezelitePlayer(PlayerProtocol):
         self.update_attributes()
         self.update_state()
         self._store_volume()
+        if self._mute_tracking:
+            self._store_muted()
         self._report_delivered_format()
 
     def update_attributes(self) -> None:
@@ -488,7 +503,9 @@ class SqueezelitePlayer(PlayerProtocol):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
-        if not (queue := self._active_queue()):
+        if not (player_id := self._transport_command_player_id()) or not (
+            queue := self.mass.player_queues.get_active_queue(player_id)
+        ):
             return
         if event_data.startswith("button preset_") and event_data.endswith(".single"):
             preset_id = event_data.split("preset_")[1].split(".")[0]
@@ -524,9 +541,9 @@ class SqueezelitePlayer(PlayerProtocol):
             self.client.extra_data["playlist shuffle"] = int(shuffle_enabled)
             self.client.signal_update()
         elif event_data in ("button jump_fwd", "button fwd"):
-            await self.mass.player_queues.next(queue.queue_id)
+            await self.mass.players.cmd_next_track(player_id)
         elif event_data in ("button jump_rew", "button rew"):
-            await self.mass.player_queues.previous(queue.queue_id)
+            await self.mass.players.cmd_previous_track(player_id)
         elif event_data.startswith("time "):
             # seek request
             _, param = event_data.split(" ", 1)
@@ -557,10 +574,8 @@ class SqueezelitePlayer(PlayerProtocol):
                 command = self.mass.players.cmd_play_pause
             case _:
                 return
-        if self.player is None:
+        if not (player_id := self._transport_command_player_id()):
             return
-        bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
         try:
             await command(player_id)
         except MusicAssistantError as err:
@@ -570,13 +585,18 @@ class SqueezelitePlayer(PlayerProtocol):
 
     def _active_queue(self) -> PlayerQueue | None:
         """Return the queue the player plays and its buttons act on."""
+        if not (player_id := self._transport_command_player_id()):
+            return None
+        return self.mass.player_queues.get_active_queue(player_id)
+
+    def _transport_command_player_id(self) -> str | None:
+        """Return the id of the player the buttons of the device act on."""
         if self.player is None:
             return None
-        # while the player plays for its Sendspin bridge, that is the queue of the player
-        # that leads its Sendspin group
+        # while the player plays for its Sendspin bridge, that is the player that leads
+        # its Sendspin group
         bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
-        return self.mass.player_queues.get_active_queue(player_id)
+        return (bridge.transport_command_target() if bridge else None) or self.player.player_id
 
     def _report_repeat_shuffle(self, queue: PlayerQueue) -> None:
         """Report repeat and shuffle of a queue in the status the client polls or is pushed."""
@@ -676,6 +696,13 @@ class SqueezelitePlayer(PlayerProtocol):
         volume = self.client.volume_level
         if volume != self.mass.config.get_protocol_value(self.protocol_id, CONF_STORED_VOLUME):
             self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
+
+    def _store_muted(self) -> None:
+        """Keep the mute in the protocol config so it survives a reconnect."""
+        muted = self.client.muted
+        stored = self.mass.config.get_protocol_value(self.protocol_id, CONF_STORED_MUTED, False)
+        if muted != (stored is True):
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_MUTED, muted)
 
     def _report_delivered_format(self) -> None:
         """Add the format Music Assistant streams to the player to the metadata of its stream."""
