@@ -90,10 +90,10 @@ async def test_icy_stream_reconnects_after_disconnect(monkeypatch: pytest.Monkey
         connect_calls += 1
         return ctx
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
 
     chunks: list[bytes] = []
-    async for chunk in audio.get_icy_radio_stream(
+    async for chunk in audio._radio.get_icy_radio_stream(
         "http://example.test/radio.mp3", _radio_streamdetails()
     ):
         chunks.append(chunk)
@@ -121,11 +121,11 @@ async def test_icy_stream_reconnects_after_silent_socket(monkeypatch: pytest.Mon
         timeouts.append(kwargs["timeout"])
         return connections[len(timeouts) - 1]
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     chunks: list[bytes] = []
-    async for chunk in audio.get_icy_radio_stream(
+    async for chunk in audio._radio.get_icy_radio_stream(
         "http://example.test/radio.mp3", _radio_streamdetails()
     ):
         chunks.append(chunk)
@@ -182,7 +182,7 @@ async def test_radio_stream_reconnects_after_silent_socket(
         timeouts.append(kwargs["timeout"])
         return connections[len(timeouts) - 1]
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     chunks: list[bytes] = []
@@ -206,7 +206,7 @@ async def test_radio_stream_reconnects_indefinitely_while_audio_flows(
     def _fake_connect(*_args: Any, **_kwargs: Any) -> _FakeRadioConnCtx:
         return _FakeRadioConnCtx([b"AAAA", aiohttp.SocketTimeoutError("Timeout on reading data")])
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     received = 0
@@ -224,11 +224,11 @@ async def test_icy_stream_raises_on_http_404(monkeypatch: pytest.MonkeyPatch) ->
     audio = StreamsAudio(MagicMock())
 
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
+        audio._radio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], status=404)
     )
 
     with pytest.raises(MediaNotFoundError):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
@@ -246,12 +246,12 @@ async def test_icy_stream_gives_up_when_no_data(monkeypatch: pytest.MonkeyPatch)
         # empty frames -> readexactly immediately raises IncompleteReadError (no data)
         return _FakeConnCtx([])
 
-    monkeypatch.setattr(audio, "_connect_radio_stream", _fake_connect)
+    monkeypatch.setattr(audio._radio, "_connect_radio_stream", _fake_connect)
     # don't actually wait out the backoff between reconnect attempts
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     with pytest.raises(RetriesExhausted):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass
@@ -265,11 +265,13 @@ async def test_icy_stream_invalid_metaint_is_terminal(monkeypatch: pytest.Monkey
     """A malformed icy-metaint header raises a controlled InvalidDataError, not a raw ValueError."""
     audio = StreamsAudio(MagicMock())
     monkeypatch.setattr(
-        audio, "_connect_radio_stream", lambda *_a, **_k: _FakeConnCtx([], meta_int="not-a-number")
+        audio._radio,
+        "_connect_radio_stream",
+        lambda *_a, **_k: _FakeConnCtx([], meta_int="not-a-number"),
     )
 
     with pytest.raises(InvalidDataError):
-        async for _chunk in audio.get_icy_radio_stream(
+        async for _chunk in audio._radio.get_icy_radio_stream(
             "http://example.test/radio.mp3", _radio_streamdetails()
         ):
             pass

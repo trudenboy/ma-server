@@ -9,14 +9,12 @@ that do not need controller interaction live in helpers/audio.py.
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
 import os
-import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
-from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
+from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -45,13 +43,11 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     ProviderUnavailableError,
     QueueEmpty,
-    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
 from music_assistant_models.media_items import Album, AudioFormat, Playlist, Track
 from music_assistant_models.player_queue import PlayLogEntry
-from music_assistant_models.streamdetails import MultiPartPath, StreamMetadata
 
 from music_assistant.constants import (
     CONF_CROSSOVER_FREQUENCY,
@@ -67,7 +63,6 @@ from music_assistant.constants import (
     INTERNAL_PCM_FORMAT,
     LOUDNESS_MEASUREMENT_MIN_LUFS,
     MASS_LOGGER_NAME,
-    RADIO_STREAM_READ_TIMEOUT,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -78,9 +73,6 @@ from music_assistant.controllers.streams.audio_processing import (
     get_normalization_details,
 )
 from music_assistant.controllers.streams.constants import (
-    CACHE_CATEGORY_NO_TRACK_MATCH,
-    CACHE_CATEGORY_RESOLVED_RADIO_URL,
-    CACHE_PROVIDER,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     ICY_PLACEHOLDER_IMAGE_URLS,
@@ -89,8 +81,7 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
-    STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
-    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
@@ -105,13 +96,12 @@ from music_assistant.controllers.streams.item_gain import (
     corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
+from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SMART_CROSSFADE_DURATION
 from music_assistant.helpers import ssl as ssl_util
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.audio import (
-    HTTP_HEADERS,
-    HTTP_HEADERS_ICY,
     arriving_audio_format,
     audio_source_silence_keepalive,
     build_concat_filelist,
@@ -135,7 +125,7 @@ from music_assistant.helpers.ffmpeg import (
     add_input_fflag,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
-    mask_sources_in_ffmpeg_log,
+    mask_ffmpeg_log,
     seeks_by_byte_offset,
 )
 from music_assistant.helpers.mp3 import (
@@ -154,19 +144,19 @@ from music_assistant.providers.sync_group.constants import SGP_PREFIX
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import (
-        MediaItemType,
         PlayableMediaItemType,
         ProviderMapping,
     )
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
-    from music_assistant_models.streamdetails import StreamDetails
+    from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
     from music_assistant.controllers.streams.audio_analysis import (
         AudioAnalysisController,
         RelatedLoudness,
     )
+    from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
     from music_assistant.providers.sync_group import SyncGroupPlayer
@@ -500,21 +490,6 @@ class _IncomingFadePrefetcher:
                 yield chunks.popleft()
             async for chunk in stream:
                 yield chunk
-
-
-def _segments_for_seconds(durations: list[float], seconds: float) -> int:
-    """
-    Return how many segments from the end of a playlist cover the given seconds.
-
-    :param durations: The durations of the segments of the playlist, oldest first.
-    :param seconds: The seconds to cover, all segments are returned when they cover less.
-    """
-    covered = 0.0
-    for count, duration in enumerate(reversed(durations), start=1):
-        covered += duration
-        if covered >= seconds:
-            return count
-    return len(durations)
 
 
 class _SourceAnalysisTap:
@@ -1178,44 +1153,7 @@ class StreamsAudio:
 
     async def get_hls_substream(self, url: str) -> PlaylistItem:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
-        mass = self.mass
-        timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
-        # fetch master playlist and select (best) child playlist
-        # https://datatracker.ietf.org/doc/html/draft-pantos-http-live-streaming-19#section-10
-        async with mass.http_session_no_ssl.get(
-            encoded_request_url(url), allow_redirects=True, headers=HTTP_HEADERS, timeout=timeout
-        ) as resp:
-            resp.raise_for_status()
-            raw_data = await resp.read()
-            encoding = await detect_charset(raw_data, preferred=resp.charset)
-            master_m3u_data = raw_data.decode(encoding, errors="replace")
-            # replaces the current selected url with the actual url if there was a 302 forward
-            if url != str(resp.real_url):
-                url = str(resp.real_url)
-        substreams = parse_m3u(master_m3u_data)
-        # There is a chance that we did not get a master playlist with subplaylists
-        # but just a single master/sub playlist with the actual audio stream(s)
-        # so we need to detect if the playlist child's contain audio streams or
-        # sub-playlists.
-        if any(
-            x
-            for x in substreams
-            if (x.length or x.path.endswith((".mp4", ".aac")))
-            and not x.path.endswith((".m3u", ".m3u8"))
-        ):
-            return PlaylistItem(path=url, key=substreams[0].key)
-        # sort substreams on best quality (highest bandwidth) when available
-        if any(x for x in substreams if x.stream_info):
-            substreams.sort(
-                key=lambda x: int(
-                    x.stream_info.get("BANDWIDTH", "0") if x.stream_info is not None else 0
-                ),
-                reverse=True,
-            )
-        substream = substreams[0]
-        if not urlparse(substream.path).scheme:
-            substream.path = urljoin(url, substream.path)
-        return substream
+        return await self._radio.get_hls_substream(url)
 
     async def get_http_stream(
         self,
@@ -2159,7 +2097,6 @@ class StreamsAudio:
             finished = False
             start_reported = False
             next_buffer_triggered = False
-            hinted_item_id: str | None = None
             stream_started_at = asyncio.get_event_loop().time()
             try:
                 async for chunk in media_stream_gen:
@@ -2201,27 +2138,6 @@ class StreamsAudio:
                     ):
                         next_buffer_triggered = True
                         self.mass.player_queues.prepare_next_audio_buffer(
-                            queue_item.queue_id, queue_item.queue_item_id
-                        )
-                    # a realtime source can only line up the next item while it still delivers
-                    # this one, and it can be well ahead of what the player read: hint by how
-                    # far the source is, and again when another item comes to follow this one
-                    if (
-                        audio_buffer.is_realtime
-                        and not audio_buffer.eof
-                        and streamdetails.duration
-                        and audio_buffer.first_buffered_chunk + audio_buffer.seconds_available
-                        >= streamdetails.duration - NEXT_ITEM_LEAD_SECONDS
-                        and (
-                            next_item := self.mass.player_queues.get_next_item(
-                                queue_item.queue_id, queue_item.queue_item_id
-                            )
-                        )
-                        and next_item.queue_item_id
-                        not in (queue_item.queue_item_id, hinted_item_id)
-                    ):
-                        hinted_item_id = next_item.queue_item_id
-                        self.mass.player_queues.hint_next_item(
                             queue_item.queue_id, queue_item.queue_item_id
                         )
                     yield chunk
@@ -2390,33 +2306,14 @@ class StreamsAudio:
         crossfade_buffer_duration: float
         if crossfade_mode == CrossfadeMode.DISABLED:
             crossfade_buffer_duration = 0
-        elif tail_overlap is not None:
-            # a declared overlap is held back exactly
-            crossfade_buffer_duration = tail_overlap.duration
-            if crossfade_buffer_duration < MIN_VOICE_OVER_DURATION:
-                crossfade_buffer_duration = 0
         else:
-            crossfade_buffer_duration = (
-                SMART_CROSSFADE_DURATION
-                if crossfade_mode == CrossfadeMode.SMART_CROSSFADE
-                else standard_crossfade_duration
+            crossfade_buffer_duration = held_tail_seconds(
+                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
             )
-            crossfade_buffer_duration = min(
-                crossfade_buffer_duration,
-                int(streamdetails.duration / 2)
-                if streamdetails.duration
-                else crossfade_buffer_duration,
-            )
-            # skip crossfade if buffer would be too small to be meaningful
-            if crossfade_buffer_duration < MIN_CROSSFADE_DURATION:
-                crossfade_buffer_duration = 0
-        # Ensure crossfade buffer size is aligned to frame boundaries
         # Frame size = bytes_per_sample * channels
         bytes_per_sample = pcm_format.bit_depth // 8
         frame_size = bytes_per_sample * pcm_format.channels
-        crossfade_buffer_size = int(pcm_format.pcm_sample_size * crossfade_buffer_duration)
-        # Round down to nearest frame boundary
-        crossfade_buffer_size = (crossfade_buffer_size // frame_size) * frame_size
+        crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
         fade_out_data: bytes | None = None
         uncredited_tail_bytes = 0
         # a declared overlap names the item it plays into, so its handoff is claimed
@@ -2515,12 +2412,12 @@ class StreamsAudio:
                 # short of a whole second, so credit what is actually yielded - a
                 # nominal full-second credit inflates the play log and the reported
                 # duration
-                excess = (len(tail_window) - hold_target) // frame_size * frame_size
-                while excess > 0:
-                    pcm_slice = bytes(tail_window[: min(excess, pcm_format.pcm_sample_size)])
+                for slice_size in tail_release_sizes(
+                    len(tail_window), hold_target, frame_size, pcm_format.pcm_sample_size
+                ):
+                    pcm_slice = bytes(tail_window[:slice_size])
                     yield pcm_slice
                     bytes_written += len(pcm_slice)
-                    excess -= len(pcm_slice)
                     del tail_window[: len(pcm_slice)]
                     await asyncio.sleep(0)
 
@@ -2592,7 +2489,7 @@ class StreamsAudio:
             )
         try:
             if (
-                len(tail_window) >= min_fade_out_size
+                len(tail_window) >= min_fade_out_bytes
                 and next_queue_item
                 and next_queue_item.streamdetails
             ):

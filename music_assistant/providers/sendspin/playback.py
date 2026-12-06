@@ -86,6 +86,14 @@ _PRODUCER_SLICE_US = 100_000
 _PRODUCER_BACKLOG_SIZE = 64
 # Backpressure threshold: push stream sleeps when buffered audio exceeds this.
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
+# A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
+# little faster than it plays, and on a queue that crossfades the streams controller holds the
+# end of its track back out of what it delivered beyond what the session read. So on such a
+# queue the session reads ahead of such a source at this lead for the hold, which then grows
+# evenly to the limit above over the ramp.
+_REALTIME_START_LEAD_US = 5_000_000
+_REALTIME_LEAD_HOLD_US = 300_000_000
+_REALTIME_LEAD_RAMP_US = 600_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
@@ -1022,7 +1030,7 @@ class SendspinPlaybackSession:
 
     # -- Playback pipeline -----------------------------------------------------
 
-    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0915
+    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0912, PLR0915
         """
         Run the playback pipeline for a single media session.
 
@@ -1055,6 +1063,8 @@ class SendspinPlaybackSession:
                 "Sendspin session PCM format: %d Hz / F32",
                 self._pcm_format.sample_rate,
             )
+            # the group this playback streams to, which stays behind when its leader leaves it
+            group = self.player.api.group
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -1230,6 +1240,9 @@ class SendspinPlaybackSession:
             completed = False
             try:
                 await self._load_item_streamdetails(item_media)
+                realtime_since_us = (
+                    push_stream.now_us() if self._leaves_source_room_for_fade(item_media) else None
+                )
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
                 audio_source = (
@@ -1257,6 +1270,13 @@ class SendspinPlaybackSession:
                         )
                         starts_item = self._opening_item = None
                         await _queue_chunk(pending)
+                    if realtime_since_us is not None:
+                        await _play_out(
+                            max(
+                                _realtime_send_ahead_us(push_stream.now_us() - realtime_since_us),
+                                self._announcement_lead_us(),
+                            )
+                        )
                 completed = True
             except MusicAssistantError as err:
                 # an item that fails after another one keeps that one's audio playing
@@ -1752,10 +1772,9 @@ class SendspinPlaybackSession:
             self._wake_commit_loop = None
             await self._stop_dsp_refeed()
             with suppress(Exception):
-                # Same condition as the group.stop() below, so we snapshot on exactly the
-                # paths where a group STOP is already emitted. That stop resets the reported
-                # position to 0 (spec: stop rewinds), so the snapshot only carries the
-                # position if the stop below raises.
+                # Same condition as the group.stop() at a natural end below. That stop resets
+                # the reported position to 0 (spec: stop rewinds), so the snapshot only
+                # carries the position if the stop below raises.
                 self._stop_push_stream(
                     snapshot_progress=producer_stopped_cleanly and not self._cancel_requested,
                 )
@@ -1763,12 +1782,18 @@ class SendspinPlaybackSession:
             await self._clear_member_pipelines()
             await self._reset_session_state()
             self.player.on_upcoming_item_changed()
-            # Only emit a group STOP when MA stream playback reached natural EOF.
-            # Skip this on cancellation/error paths to avoid stop-event races with transitions.
             if producer_stopped_cleanly and not self._cancel_requested:
                 with suppress(Exception):
                     # the clip of an announcement ends where the held track stands still
-                    await self.player.api.group.stop(keep_progress=self.player.announcement_held())
+                    await group.stop(keep_progress=self.player.announcement_held())
+            elif not group.has_active_stream and (
+                not self._cancel_requested or group is not self.player.api.group
+            ):
+                # Nothing takes over from a playback that failed, or whose leader left the
+                # group, so its players would keep reporting playing without a stream. A cancel
+                # for new media, a seek or a stop leaves the group to its caller.
+                with suppress(Exception):
+                    await group.stop(keep_progress=True)
 
     # -- Join injection --------------------------------------------------------
 

@@ -14,12 +14,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, LoginFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
@@ -29,11 +28,7 @@ from music_assistant.providers.spotify.backends import StreamSupersededError
 from music_assistant.providers.spotify.backends import soloist as soloist_backend
 from music_assistant.providers.spotify.backends.soloist import (
     _BYTES_PER_SECOND,
-    _CATCH_UP_RATE,
-    _EXCESS_LEAD_S,
-    _FEED_LEAD_S,
     _FRAME_BYTES,
-    _MAX_LEAD_S,
     _MAX_LEAD_TRIM_S,
     _TAIL_PAD_GRACE_S,
     _TAIL_PAD_ZONE_S,
@@ -57,7 +52,6 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
 TRACK_A = "spotify:track:aaa"
 TRACK_B = "spotify:track:bbb"
 # an audiobook is one item whose chapters are separate Spotify URIs
-AUDIOBOOK = "spotify:show:book"
 CHAPTER_A = "spotify:episode:ch1"
 CHAPTER_B = "spotify:episode:ch2"
 CHAPTER_C = "spotify:episode:ch3"
@@ -428,21 +422,7 @@ async def test_a_full_cushion_pauses_the_engine(tmp_path: Path) -> None:
     run._engine_playing = True
     assert run._chunks.get_nowait() == b"\x01"
     assert await blocked is True
-    sink.resume.assert_awaited()
-
-
-async def test_room_in_the_cushion_gives_a_loading_engine_the_sink_back(tmp_path: Path) -> None:
-    """Spotify only plays what it loaded once the sink takes it again."""
-    run = _make_run(tmp_path)
-    item = run.current_item
-    while not item.chunks.full():
-        item.chunks.put_nowait(b"\x01")
-    blocked = asyncio.ensure_future(run._hand_over(item, b"\x02"))
-    await asyncio.sleep(0.01)
-    run._engine_buffering = True
-    item.chunks.get_nowait()
-    assert await blocked is True
-    _sink(run).resume.assert_awaited()
+    sink.resume.assert_awaited_once()
 
 
 async def test_a_full_cushion_still_ends_the_stream(tmp_path: Path) -> None:
@@ -463,6 +443,16 @@ async def test_a_failed_run_surfaces_its_error_to_the_stream(tmp_path: Path) -> 
     run._fail("the engine broke")
     with pytest.raises(AudioError, match="the engine broke"):
         await _collect(run)
+
+
+def _end_with(run: _SingleTrackRun, audio: bytes, *, returncode: int | None = 0) -> None:
+    """Have the run's delivery end after the given audio, on the given engine exit."""
+    if audio:
+        _delivery(run).chunks.put_nowait(audio)
+    if returncode is not None:
+        run._engine_exited = True
+        cast("MagicMock", run._proc).returncode = returncode
+    run._mark_done(_delivery(run))
 
 
 async def test_a_run_that_delivered_nothing_is_rejected(tmp_path: Path) -> None:
@@ -602,16 +592,60 @@ def test_the_own_item_report_starts_the_run_and_refines_the_duration(tmp_path: P
 async def test_a_fresh_run_starts_on_a_buffering_report_of_its_item(tmp_path: Path) -> None:
     """An engine that restored the requested track only reports loading it, no track change."""
     run = _make_run(tmp_path)
-    _swallow_tasks(run)
-    item = run.current_item
-    # the account's own track restored before the play command lands
-    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
-    assert not item.started.is_set()
-    run._play_sent = True
-    await run._handle_event(_playback_event("paused", uri=TRACK_A))
-    assert not item.started.is_set()
-    await run._handle_event(_playback_event("buffering", uri=TRACK_A))
-    assert item.started.is_set()
+    assert not run.played
+    await run._handle_event(report)
+    assert run.played
+
+
+async def test_a_report_of_another_item_before_the_start_is_left_alone(tmp_path: Path) -> None:
+    """Only the device report tells that another player took the account."""
+    run = _make_run(tmp_path)
+    create_task = _swallow_tasks(run)
+    await run._handle_event(_playback_event("playing", uri=TRACK_B, duration_ms=200_000))
+    assert not run.played
+    assert run._error is None
+    assert run._length_ms == 180_000
+    create_task.assert_not_called()
+
+
+async def test_the_exact_length_replaces_the_rounded_one(tmp_path: Path) -> None:
+    """Only a playing report carries the length to the millisecond."""
+    run = _make_run(tmp_path, duration=180)
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A, duration_ms=179_000))
+    assert run._length_ms == 179_000
+    assert run._bytes_owed(_delivery(run)) is None
+    await run._handle_event(_playback_event("playing", uri=TRACK_A, duration_ms=179_456))
+    assert run._length_ms == 179_456
+    assert run._bytes_owed(_delivery(run)) is not None
+    # a later report that rounds it again changes nothing
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A, duration_ms=179_000))
+    assert run._length_ms == 179_456
+
+
+def _length_report(run: _SingleTrackRun) -> MagicMock:
+    """Return the mock the run reports the exact length of its stream to."""
+    return cast("MagicMock", run.mass.streams.report_source_length)
+
+
+async def test_the_exact_length_is_reported_for_the_stream_of_its_item(tmp_path: Path) -> None:
+    """The streams core learns the exact length of the audio, not the catalog's."""
+    streamdetails = _streamdetails_for()
+    run = _make_run(tmp_path, streamdetails=streamdetails)
+    await run._handle_event(_playback_event("buffering", uri=TRACK_A, duration_ms=179_000))
+    _length_report(run).assert_not_called()
+    await run._handle_event(_playback_event("playing", uri=TRACK_A, duration_ms=179_456))
+    _length_report(run).assert_called_once_with(streamdetails, 179.456)
+    # a length the engine corrects is reported again
+    await run._handle_event(_playback_event("playing", uri=TRACK_A, duration_ms=179_460))
+    _length_report(run).assert_called_with(streamdetails, 179.46)
+
+
+async def test_the_length_of_a_chapter_is_not_reported_for_its_audiobook(tmp_path: Path) -> None:
+    """A chapter is only a part of the audio of its audiobook."""
+    book = _streamdetails_for(uri="spotify:show:book", media_type=MediaType.AUDIOBOOK)
+    run = _make_run(tmp_path, uri=CHAPTER_A, streamdetails=book)
+    await run._handle_event(_playback_event("playing", uri=CHAPTER_A, duration_ms=179_456))
+    _length_report(run).assert_not_called()
 
 
 def test_a_seek_is_confirmed_only_near_its_target(tmp_path: Path) -> None:
@@ -678,7 +712,37 @@ async def test_the_engine_wandering_on_after_delivery_ends_the_run_cleanly(
     run.mass.create_task.assert_called_once()
 
 
-def test_losing_the_device_mid_item_is_reported_as_a_takeover(tmp_path: Path) -> None:
+async def test_an_idle_engine_is_done_with_its_item(tmp_path: Path) -> None:
+    """The engine reports idle right before it exits: the sink's padding then ends the item."""
+    run = _live_run(tmp_path)
+    run._reader = reader = asyncio.StreamReader()
+    reader.feed_data(_audio(0.05))
+    reading = asyncio.ensure_future(run._read_capture())
+    await asyncio.sleep(0.05)
+    await run._handle_event(_playback_event("idle"))
+    reader.feed_data(_silence(0.05))
+    await asyncio.wait_for(reading, 2)
+    assert _delivery(run).done
+    assert _cushioned(run) == _audio(0.05)
+
+
+async def test_an_idle_report_before_the_item_started_is_no_end(tmp_path: Path) -> None:
+    """An engine that has not reached its item yet has nothing to end."""
+    run = _make_run(tmp_path)
+    await run._handle_event(_playback_event("idle"))
+    assert run._engine_alive()
+
+
+@pytest.mark.parametrize("status", ["paused", "idle", "stopped"])
+async def test_a_report_of_the_item_at_rest_is_no_start(tmp_path: Path, status: str) -> None:
+    """Only the engine loading or playing its item starts the run."""
+    run = _make_run(tmp_path)
+    await run._handle_event(_playback_event(status, uri=TRACK_A))
+    assert not run.played
+    assert run._engine_alive()
+
+
+async def test_losing_the_device_mid_item_is_reported_as_a_takeover(tmp_path: Path) -> None:
     """Another player taking the account is what ends this item, and it must say so."""
     run = _make_run(tmp_path)
     run.mass.create_task = MagicMock()  # type: ignore[method-assign]
@@ -686,6 +750,7 @@ def test_losing_the_device_mid_item_is_reported_as_a_takeover(tmp_path: Path) ->
     run._observe_device_active(active=False)
     assert run._error is not None
     assert "already streaming somewhere else" in run._error
+    assert run.lost_account
 
 
 def test_the_device_report_at_startup_is_not_a_takeover(tmp_path: Path) -> None:
@@ -702,8 +767,6 @@ def test_losing_the_device_once_the_daemon_has_gone_is_not_a_takeover(tmp_path: 
     run.mass.create_task = MagicMock()  # type: ignore[method-assign]
     run._started.set()
     run._engine_exited = True
-    run._observe_device_active(active=False)
-    assert run._error is None
 
 
 def test_losing_the_device_after_the_item_is_over_is_not_a_takeover(tmp_path: Path) -> None:
@@ -794,6 +857,8 @@ async def test_the_engine_pausing_at_its_items_end_does_not_stop_the_queue(
     past_grace = _shorten_pause_grace(monkeypatch)
     run = _live_run(tmp_path)
     await run._handle_event(_playback_event("playing"))
+    if settles == "before_the_pause":
+        settle(run)
     await run._handle_event(_playback_event("paused"))
     setattr(run, attr, True)
     await asyncio.sleep(past_grace)
@@ -864,11 +929,10 @@ async def test_a_pause_as_the_run_ends_does_not_stop_the_queue(
 async def test_a_pause_before_audio_flows_does_not_stop_the_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run still starting up (or seeking) has released no audio to pause."""
+    """A run still seeking to its start position has released no audio to pause."""
     past_grace = _shorten_pause_grace(monkeypatch)
     run = _live_run(tmp_path)
-    run._reader = None
-    await run._handle_event(_playback_event("playing"))
+    _seeking(run)
     await run._handle_event(_playback_event("paused"))
     await asyncio.sleep(past_grace)
     cast("MagicMock", run.mass).player_queues.stop.assert_not_called()

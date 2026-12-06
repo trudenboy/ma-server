@@ -9,10 +9,11 @@ same holds for the direct-PCM consumers, which never reach the route at all.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiohttp import web
@@ -111,6 +112,30 @@ def _request(*, session_id: str, source_player_id: str = OWNER_ID) -> Any:
         version=SimpleNamespace(major=1, minor=1),
         headers={},
     )
+
+
+def _assert_selected_and_released_per_request(
+    provider: MagicMock, session: AudioSourceSession, player_id: str, requests: int
+) -> None:
+    """
+    Assert that each request selected the source with a fresh token and released it with it.
+
+    :param provider: The plugin of the source.
+    :param session: The session of the source, playing on its owner.
+    :param player_id: The player id each selection tells the plugin.
+    :param requests: How many requests ran, one after the other.
+    """
+    tokens = [selected.args[3] for selected in provider.on_source_selected.await_args_list]
+    assert len(tokens) == len(set(tokens)) == requests
+    assert all(re.fullmatch("[0-9a-f]{32}", token) for token in tokens)
+    assert provider.on_source_selected.await_args_list == [
+        call(session.source_id, player_id, OWNER_ID, token) for token in tokens
+    ]
+    # the release names the owner and the token of its own selection, so the plugin can
+    # tell it from the release of a request that has superseded it
+    assert provider.on_source_unselected.await_args_list == [
+        call(session.source_id, OWNER_ID, token) for token in tokens
+    ]
 
 
 def test_the_url_resolves_to_the_session_it_names() -> None:
@@ -461,6 +486,7 @@ async def test_a_plugin_refusing_a_pcm_consumer_is_logged_once_as_a_refusal() ->
     [("pcm", AudioSourceRefusedError), ("http", web.HTTPNotFound)],
     ids=["pcm", "http"],
 )
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_refusal_reaches_the_consumer_before_the_source_is_released(
     consumer: str, refusal: type[Exception]
 ) -> None:

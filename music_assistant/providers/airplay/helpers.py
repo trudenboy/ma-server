@@ -386,6 +386,31 @@ def supports_mrp_service(discovery_info: AsyncServiceInfo | None) -> bool:
     return match is None or int(match.group(1)) < 19
 
 
+def convert_hap_credentials(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> str | None:
+    """
+    Return the credentials of a cliairplay streaming pairing in pyatv's HAP format.
+
+    :param airplay_credentials: The credentials cliairplay's pair-setup produced: 192 hex
+        characters holding the controller's Ed25519 key (seed, then public key) followed
+        by the accessory's long-term public key.
+    :param controller_id: The identifier the controller paired with (the DACP id).
+    :param accessory_id: The HAP pairing identifier of the accessory.
+    :return: The ``ltpk:ltsk:atv_id:client_id`` string pyatv connects with, None for
+        malformed input.
+    """
+    try:
+        raw = bytes.fromhex(airplay_credentials)
+    except ValueError:
+        return None
+    if len(raw) != 96 or not controller_id or not accessory_id:
+        return None
+    return ":".join(
+        part.hex() for part in (raw[64:], raw[:32], accessory_id.encode(), controller_id.encode())
+    )
+
+
 @dataclass(frozen=True)
 class ReceiverInfo:
     """What an AirPlay receiver says about itself in its /info response."""

@@ -101,8 +101,8 @@ from music_assistant.helpers.util import (
     get_package_version,
     is_hass_supervisor,
     load_provider_module,
+    log_cpu_deprecation_warning,
     set_provider_tier,
-    warn_if_missing_x86_64_v2,
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -287,6 +287,7 @@ class MusicAssistant:
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
         self.running_as_hass_addon: bool = False
+        self.unsupported_cpu: bool = False
         self.version: str = "0.0.0"
         self.build_info: dict[str, str] | None = None
         self.logger = LOGGER
@@ -334,7 +335,9 @@ class MusicAssistant:
                 "(see https://music-assistant.io/installation/). Some features may not work as "
                 "expected, and issues reported from it may be closed without support."
             )
-        await warn_if_missing_x86_64_v2(LOGGER)
+        self.unsupported_cpu = await cpu_lacks_x86_64_v2()
+        if self.unsupported_cpu:
+            log_cpu_deprecation_warning(LOGGER)
         # setup other core controllers
         self.diagnostics = DiagnosticsController(self)
         self.cache = CacheController(self)
@@ -523,6 +526,7 @@ class MusicAssistant:
             external_url=self.webserver.external_url,
             has_remote_access=self.webserver.remote_access.is_enabled,
             unsupported_install=self.unsupported_install,
+            unsupported_cpu=self.unsupported_cpu,
             homeassistant_addon=self.running_as_hass_addon,
             onboard_done=self.config.onboard_done,
             status=self._state,

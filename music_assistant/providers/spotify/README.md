@@ -6,8 +6,8 @@ flow, stored per instance):
 
 - **`backends/librespot.py`** — the bundled community librespot fork. One
   `librespot --single-track` process per item, yielding the original Ogg Vorbis stream
-  (passthrough). Simple, but relies on reverse-engineered internals: accounts created
-  since December 2024 cannot use it.
+  (passthrough). Simple, but relies on reverse-engineered internals that Spotify is
+  phasing out: only accounts that used such an engine in the past year can still play on it.
 - **`backends/soloist.py`** — Spotify Soloist, Spotify's official headless client. One
   `soloist --single-track` run per item, playing into a private PulseAudio capture
   sink (`music_assistant/helpers/pulse_capture.py`) whose FIFO is read back slightly above realtime pace
@@ -81,6 +81,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   is the capture sink's PCM, declared as `decoded_audio_format`; that is the format the
   streams core hands ffmpeg, while `audio_format` is for display. Note MA classifies
   24-bit/44.1kHz as hi-res rather than lossless.
+- **Catalogue format.** Tracks and albums are listed (`catalog_audio_format`, on their
+  provider mappings) as FLAC 16-bit/44.1kHz only on soloist at the lossless tier, and as
+  Ogg 320 otherwise; audiobooks and episodes keep their Ogg format. It is CD quality
+  rather than the stream's 24-bit claim because the real bit depth is never reported, and
+  source selection would otherwise rank every Spotify track above a local lossless copy.
+  A one-time library migration stores it on the mappings of existing library items.
 - **One daemon per data directory**: the engine refuses to start while another
   run still holds it, so `_run_lock` covers the teardown as well as the
   bookkeeping — a replacement run is never spawned before the previous daemon
@@ -92,7 +98,7 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   item's `AudioBuffer` consumes the run's PCM like any other provider's stream, and no
   track is ever stitched to another provider-side.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
-  is it. A request for another item while a run is live is reported as
+  is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. The slot frees the moment an item's audio has *fully arrived* — the
@@ -119,19 +125,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   the engine plays, because the pipe sink applies no rate limit of its own (read
   unpaced, PulseAudio renders silence rather than pushing back, and the run runs
   off the end of its content). It is read at **1.1x** with a small (1s) initial burst,
-  both ear-tested: the surplus is the lead a boundary's crossfade is built from, while
-  a large burst window is unpaced and audibly destabilizes track starts. Do not add
-  ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
-  of making it up, since catching up would mean exactly that unpaced burst. While the
-  buffers of the item and of the one before it hold 60 s (`_MAX_LEAD_S`) or more beyond
-  the furthest their readers asked for, the capture is read at realtime. A lead past
-  90 s (`_EXCESS_LEAD_S`) comes from a reader that stalled or started over (a regroup,
-  an announcement): the capture is then read at 0.5x until the lead is back at 60 s.
-  It is not stopped for that, unlike for a full cushion: the streams core gives up on a
-  source that sends no audio for 20 s. The item before only counts while a stream still
-  reads it, since a skip leaves the rest of it unread for good. Without these limits an
-  item's audio can fully arrive before the speaker asks for it, nothing takes up the
-  item after it from the running engine, and that item starts on a fresh run.
+  both ear-tested: the surplus is the lead a boundary's crossfade is built from and what
+  covers the start of the next run, while a large burst window is unpaced and audibly
+  destabilizes track starts. Do not add ffmpeg-side pacing on top of this. The pacing
+  clock restarts after any gap instead of making it up, since catching up would mean
+  exactly that unpaced burst. What is read and dropped (see below) is paced too, without
+  the burst, which is left to the audio after it.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

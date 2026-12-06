@@ -890,8 +890,6 @@ class StreamsController(CoreController):
         set_request_priority(RequestPriority.HIGH)
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
-        if not (queue := self.mass.player_queues.get(queue_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Queue: {queue_id}")
         session_id = request.match_info["session_id"]
         pq_data = self.mass.player_queues.queue_data(queue.queue_id)
         if pq_data.session_id is None or session_id != pq_data.session_id:
@@ -1075,7 +1073,7 @@ class StreamsController(CoreController):
         return resp
 
     @_log_not_found
-    async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
+    async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream a live AudioSource playing on a player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1095,36 +1093,29 @@ class StreamsController(CoreController):
             return await self._serve_audio_source_head(request, session, player)
 
         stream_session_id = uuid4().hex
-        # wire the provider in before awaiting the hook: a plugin that claims the
-        # source and then raises must still get its release
-        claimed = False
+        # select inside the try: a plugin that claims the source and then raises must
+        # still get its release
         serving = False
         try:
             try:
-                claimed = True
-                await prov.on_source_selected(
-                    # deliberately the owner for both: providers store this id to stop
-                    # or re-target the player later, and the url's player can be an
-                    # ephemeral protocol bridge whose id is invalid by then
-                    session.source_id,
-                    source_player_id,
-                    source_player_id,
+                await self._select_audio_source(
+                    session,
+                    prov,
                     stream_session_id,
+                    # deliberately the owner, not the url's player: providers store this id
+                    # to stop or re-target the player later, and the url's player can be an
+                    # ephemeral protocol bridge whose id is invalid by then
+                    player_id=source_player_id,
+                    consumer_id=player.protocol_id,
                 )
                 if not self.mass.players.claim_audio_source_session(
                     session, playback_session_id, stream_session_id
                 ):
                     raise web.HTTPNotFound(reason="AudioSource session was superseded")
-            except RuntimeError as err:
+            except AudioSourceRefusedError as err:
                 # the plugin refuses this player (e.g. it just redirected playback
                 # elsewhere); a 404 makes the renderer drop the connection instead of
                 # retrying a 500 as transient
-                self.logger.info(
-                    "AudioSource %s aborted stream for player %s: %s",
-                    session.source_id,
-                    player.protocol_id,
-                    err,
-                )
                 raise web.HTTPNotFound(reason=str(err)) from err
 
             if (streamdetails := session.streamdetails) is None:
@@ -1173,24 +1164,9 @@ class StreamsController(CoreController):
                 self._active_output_streams -= 1
             return resp
         finally:
-            if claimed:
-                try:
-                    await prov.on_source_unselected(
-                        session.source_id, source_player_id, stream_session_id
-                    )
-                except Exception:
-                    self.logger.warning(
-                        "on_source_unselected raised for provider %s source %s player %s",
-                        prov.instance_id,
-                        session.source_id,
-                        source_player_id,
-                        exc_info=True,
-                    )
-            if not serving:
-                self.mass.create_task(
-                    self._release_unstarted_audio_source(session, playback_session_id),
-                    task_name=f"release_unstarted_audio_source_{source_player_id}",
-                )
+            await self._close_audio_source(
+                session, prov, playback_session_id, stream_session_id, served=serving
+            )
 
     @_log_not_found
     async def serve_queue_flow_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
@@ -1200,14 +1176,10 @@ class StreamsController(CoreController):
         set_request_priority(RequestPriority.HIGH)
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
-        if not (queue := self.mass.player_queues.get(queue_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Queue: {queue_id}")
         session_id = request.match_info["session_id"]
-        queue_data = self.mass.player_queues.queue_data(queue_id)
-        if queue_data.session_id is None or session_id != queue_data.session_id:
-            raise web.HTTPNotFound(reason=f"Unknown (or invalid) session: {session_id}")
-        if not (player := self.mass.players.get_output_protocol(player_id)):
-            raise web.HTTPNotFound(reason=f"Unknown Player: {player_id}")
+        queue, queue_data, player = _resolve_queue_request(
+            self.mass, queue_id, session_id, player_id
+        )
         hls_part = request.match_info.get("hls_part")
         if (
             hls_part is not None
@@ -2349,7 +2321,6 @@ class StreamsController(CoreController):
                 crossfade_mode,
                 fade_in_pending,
                 mix_overlay,
-                standard_crossfade_duration,
             )
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
@@ -2361,9 +2332,7 @@ class StreamsController(CoreController):
                 player,
                 pcm_format,
                 output_format,
-                crossfade_mode
-                if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending
-                else None,
+                _item_mix_mode(crossfade_mode, fade_in_pending),
                 standard_crossfade_duration,
             )
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
@@ -2513,7 +2482,6 @@ class StreamsController(CoreController):
         crossfade_mode: CrossfadeMode,
         fade_in_pending: bool,
         mix_overlay: bool,
-        standard_crossfade_duration: int,
     ) -> web.StreamResponse:
         """
         Answer a request for a part of the live HLS stream of a queue item.
@@ -2531,7 +2499,6 @@ class StreamsController(CoreController):
         :param crossfade_mode: How a new stream mixes its end into the next item.
         :param fade_in_pending: Whether the item before mixed a fade into this one.
         :param mix_overlay: Whether an overlay is mixed into a new stream.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
         """
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
@@ -2568,7 +2535,6 @@ class StreamsController(CoreController):
                 crossfade_mode,
                 fade_in_pending,
                 mix_overlay,
-                standard_crossfade_duration,
                 session_id,
                 url_player_id,
                 live.wanted,
@@ -2664,7 +2630,7 @@ class StreamsController(CoreController):
         :param player: The player that fetches the stream.
         """
         url_player_id = request.match_info["player_id"]
-        key = FileKey(session.playback_session_id, session.player_id, session.source_id, 0)
+        key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
         live = self._live_source_streams.get(url_player_id, key)
         if (
             (live is None or live.played_out)
@@ -2962,38 +2928,36 @@ class StreamsController(CoreController):
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
         )
 
-    def _item_audio_input(  # noqa: PLR0913
+    def _item_audio_input(
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
-        player: PlayerProtocol,
+        player: PlayerProtocol | None,
         pcm_format: AudioFormat,
         crossfade_mode: CrossfadeMode,
         fade_in_pending: bool,
         mix_overlay: bool,
-        standard_crossfade_duration: int,
-        session_id: str,
-        player_id: str,
-        consumer_connected: Callable[[], bool],
+        session_id: str | None,
+        player_id: str | None,
+        consumer_connected: Callable[[], bool] | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
 
         :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
-        :param player: The protocol that renders the stream for the player that fetches it.
+        :param player: The protocol that renders the stream for the player that fetches it,
+            or None for a stream without one, which is mixed with no neighbour.
         :param pcm_format: PCM format to read the audio in.
         :param crossfade_mode: How the stream mixes its end into the next item.
         :param fade_in_pending: Whether the item before mixed a fade into this one.
         :param mix_overlay: Whether an overlay is mixed into the stream.
-        :param standard_crossfade_duration: Configured standard crossfade duration.
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
         """
-        assert queue_item.streamdetails is not None
         audio_input: AsyncGenerator[bytes]
-        if crossfade_mode != CrossfadeMode.DISABLED or fade_in_pending:
+        if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
             # crossfade is enabled (or a fade into this item waits), use special
             # crossfaded single item stream where the crossfade of the next track is
             # present in the stream of a single track. This only works if the player
@@ -3003,7 +2967,7 @@ class StreamsController(CoreController):
                 queue_item=queue_item,
                 pcm_format=pcm_format,
                 crossfade_mode=crossfade_mode,
-                standard_crossfade_duration=standard_crossfade_duration,
+                standard_crossfade_duration=get_standard_crossfade_duration(self.mass),
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
@@ -3013,7 +2977,9 @@ class StreamsController(CoreController):
             audio_input = self.audio.get_queue_item_stream(
                 queue_item=queue_item,
                 pcm_format=pcm_format,
-                seek_position=int(queue_item.streamdetails.seek_position),
+                seek_position=(
+                    int(queue_item.streamdetails.seek_position) if queue_item.streamdetails else 0
+                ),
                 playback_speed=cast(
                     "float", queue_item.extra_attributes.get("playback_speed", 1.0)
                 ),

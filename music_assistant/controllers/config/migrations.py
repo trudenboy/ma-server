@@ -131,6 +131,17 @@ LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
 # removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
 LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
 
+# removed global settings for what clicking an item does, only referenced by their migration
+LEGACY_CLICK_ACTION_KEYS = (
+    "default_click_action_artist",
+    "default_click_action_album",
+    "default_click_action_playlist",
+    "default_click_action_genre",
+    "default_click_action_track",
+    "default_click_action_radio",
+    "default_click_action_podcast_episode",
+)
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 

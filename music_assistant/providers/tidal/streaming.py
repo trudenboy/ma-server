@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+import re
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+from xml.sax.saxutils import quoteattr
 
+import aiohttp
+import defusedxml.ElementTree as DefusedET
 from aiohttp import web
 from music_assistant_models.enums import ContentType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
@@ -17,10 +22,12 @@ from music_assistant_models.streamdetails import StreamDetails
 from .constants import CACHE_CATEGORY_ISRC_MAP, CONF_QUALITY
 
 if TYPE_CHECKING:
+    from music_assistant_models.media_items import Track
+
     from .provider import TidalProvider
 
 # Seconds of idle buffer after which a DASH manifest route is cleaned up.
-# Each time ffmpeg fetches the manifest, the cleanup timer resets — so
+# Each time ffmpeg fetches the manifest or a segment, the cleanup timer resets — so
 # this is only an idle timeout applied AFTER active playback (or seeks)
 # stops. Set to 300s so that seeks and queue transitions always land on
 # a live route, even when the old ffmpeg process has been dead for
@@ -71,54 +78,7 @@ class TidalStreamingManager:
         # 4. Parse stream URL
         manifest_type = stream_data.get("manifestMimeType", "")
         if manifest_type == _MANIFEST_DASH and "manifest" in stream_data:
-            # Tidal returns a DASH manifest (MPD) as a base64 data: URI.
-            # ffmpeg re-fetches the MPD during playback to read the
-            # segment timeline, but a data: URI can only be read
-            # once. Decode the manifest and serve it from a real HTTP
-            # endpoint on the stream server so re-fetches succeed.
-            manifest_bytes = base64.b64decode(stream_data["manifest"])
-            manifest_hash = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
-            route_path = f"/tidal-dash/{manifest_hash}"
-            cleanup_id = f"tidal-dash-cleanup-{manifest_hash}"
-
-            # Use track duration + buffer so the route lives through seeks.
-            # ffmpeg's manifest re-fetches extend the deadline further via
-            # _serve_manifest, but seek kills the old ffmpeg — the new one
-            # may not fetch for many seconds so the idle buffer covers that gap.
-            cleanup_ttl: float = _DASH_ROUTE_IDLE_BUFFER + (
-                track.duration or _DASH_ROUTE_IDLE_BUFFER
-            )
-
-            def _schedule_cleanup() -> None:
-                """Schedule (or reschedule) idle cleanup for this manifest route."""
-                self.mass.call_later(
-                    cleanup_ttl,
-                    self._remove_dash_route,
-                    route_path,
-                    task_id=cleanup_id,
-                )
-
-            async def _serve_manifest(_request: web.Request) -> web.Response:
-                # Extend the idle timeout — ffmpeg is still consuming this route.
-                _schedule_cleanup()
-                return web.Response(
-                    body=manifest_bytes,
-                    content_type=_MANIFEST_DASH,
-                    headers={"Cache-Control": "no-cache"},
-                )
-
-            # Register the ephemeral route. If the same manifest was already
-            # registered (another track with identical content), this raises
-            # RuntimeError — we reuse the existing route.
-            with suppress(RuntimeError):
-                self.mass.streams.register_dynamic_route(route_path, _serve_manifest, method="GET")
-
-            # Schedule initial cleanup (or extend the existing deadline).
-            # This MUST be outside the except block so the timer is always
-            # set, even when reusing a pre-registered route.
-            _schedule_cleanup()
-
-            url = f"{self.mass.streams.base_url}{route_path}"
+            url = self._register_dash_route(track, stream_data["manifest"])
             bts_codec = None
         else:
             url, bts_codec = self._get_direct_url(stream_data)
@@ -242,7 +202,7 @@ class TidalStreamingManager:
             )
 
     def _remove_dash_route(self, route_path: str) -> None:
-        """Remove a DASH manifest route from the stream server."""
+        """Remove a DASH route from the stream server."""
         with suppress(RuntimeError):
             self.mass.streams.unregister_dynamic_route(route_path, method="GET")
 
@@ -263,3 +223,32 @@ class TidalStreamingManager:
         if not urls:
             raise MediaNotFoundError("No stream URL found")
         return urls[0], codec
+
+
+def _rewrite_dash_manifest(manifest: bytes, route_url: str) -> tuple[bytes, str, str]:
+    """Point a DASH manifest's segments at the MA route, return it with the init and media URLs."""
+    template = DefusedET.fromstring(manifest).find(".//{*}SegmentTemplate")
+    assert template is not None  # Tidal's manifests always carry one
+    init_url = template.attrib["initialization"]
+    media_url = template.attrib["media"]
+    # replace only the two values in the text: writing the parsed tree out again would
+    # use whatever XML namespace prefixes other code in the process has registered
+    text = manifest.decode()
+    text = _replace_xml_attribute(text, "initialization", f"{route_url}/{_DASH_INIT_NAME}")
+    text = _replace_xml_attribute(text, "media", f"{route_url}/$Number${_DASH_SEGMENT_SUFFIX}")
+    return text.encode(), init_url, media_url
+
+
+def _replace_xml_attribute(text: str, name: str, value: str) -> str:
+    """Return XML text with the value of the first attribute of the given name replaced."""
+    return re.sub(
+        rf"\b{name}=(\"[^\"]*\"|'[^']*')", lambda _: f"{name}={quoteattr(value)}", text, count=1
+    )
+
+
+def _describe_fetch_error(err: Exception) -> str:
+    """Describe a segment fetch error without the CDN URL and its token."""
+    # aiohttp puts the request URL in several of its error messages, so never log those
+    if isinstance(err, aiohttp.ClientResponseError):
+        return f"HTTP {err.status}"
+    return type(err).__name__

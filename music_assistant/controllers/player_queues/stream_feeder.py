@@ -3,9 +3,8 @@ Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
 item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, hinting it to a realtime source that can play it on, and releasing the audio of a queue
-that stops or is cleared. Owns no per-queue state; it is mixed into the controller and
-reads/mutates the controller's `PlayerQueueData` records.
+playback, and releasing the audio of a queue that stops or is cleared. Owns no per-queue state; it
+is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations

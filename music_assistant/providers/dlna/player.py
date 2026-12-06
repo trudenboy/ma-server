@@ -292,18 +292,18 @@ class DLNAPlayer(PlayerProtocol):
         self._cancel_file_start_check()
         if self.device.can_stop:
             await self.device.async_stop()
-            return
-        # Some devices report stale/empty CurrentTransportActions while still
-        # accepting AVTransport Stop. Force-call Stop when action exists.
-        action = self.device._action("AVT", "Stop")
-        if action is not None:
-            await action.async_call(InstanceID=0)
+        else:
+            # Some devices report stale/empty CurrentTransportActions while still
+            # accepting AVTransport Stop. Force-call Stop when action exists.
+            await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play(self) -> None:
         """Send PLAY command to given player."""
         assert self.device is not None  # for type checking
         await self.device.async_play()
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
@@ -313,6 +313,8 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        # a state read back from before the renderer plays would show it idle while it starts
+        self._cancel_state_refresh()
         # a renderer keeps the next track it was handed, also after a stop, and would go on
         # into that one when this media ends
         await self._clear_next_media()
@@ -376,12 +378,11 @@ class DLNAPlayer(PlayerProtocol):
 
         if self.device.can_pause:
             await self.device.async_pause()
-            return
-
         # Some devices expose Pause but report stale CurrentTransportActions.
         # Force-call Pause when action exists; otherwise fallback to Stop.
-        if not await self._force_avt_action("Pause"):
+        elif not await self._force_avt_action("Pause"):
             await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def next_track(self) -> None:
