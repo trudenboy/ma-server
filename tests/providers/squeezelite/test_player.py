@@ -36,6 +36,7 @@ from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_MUTED,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     DEFAULT_PLAYER_VOLUME,
@@ -533,6 +534,83 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
         mass.config.set_protocol_value.assert_called_once()
 
 
+def test_the_player_offers_its_mute_to_music_assistant() -> None:
+    """The library mutes with zero gain, so the mute is safe to offer and shows in Music Assistant."""
+    player, _ = _connected_player()
+
+    assert PlayerFeature.VOLUME_MUTE in player.supported_features
+
+
+@pytest.mark.parametrize("muted", [True, False])
+async def test_the_mute_goes_to_the_client(muted: bool) -> None:
+    """The library mutes and unmutes the player; the level it returns to stays in its model."""
+    player, _ = _player_for_volume_restore({}, None)
+
+    await player.volume_mute(muted)
+
+    cast("MagicMock", player.client).mute.assert_awaited_once_with(muted)
+
+
+async def test_a_saved_mute_is_restored_when_the_player_connects() -> None:
+    """A player that was muted when it went away comes back muted, until it is unmuted."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20, CONF_STORED_MUTED: True}
+    player, mass = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"):
+        await player.setup()
+
+    cast("MagicMock", player.client).mute.assert_awaited_once_with(True)
+    mass.players.register.assert_awaited_once_with(player)
+
+
+@pytest.mark.parametrize("stored_muted", [None, False])
+async def test_a_player_that_was_not_muted_is_not_muted_when_it_connects(
+    stored_muted: bool | None,
+) -> None:
+    """Nothing saved, or a saved unmuted state, leaves the player as it connected."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20}
+    if stored_muted is not None:
+        stored[CONF_STORED_MUTED] = stored_muted
+    player, _ = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"):
+        await player.setup()
+
+    cast("MagicMock", player.client).mute.assert_not_awaited()
+
+
+async def test_the_unmuted_state_a_player_connects_with_is_not_saved_over_a_saved_mute() -> None:
+    """The client starts unmuted: an update before the saved mute is restored must not save that."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20, CONF_STORED_MUTED: True}
+    player, _ = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"), patch.object(player, "update_state"):
+        player.handle_slim_event(SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1"))
+
+    assert stored[CONF_STORED_MUTED] is True
+
+
+async def test_a_change_of_the_mute_after_connecting_is_saved_once() -> None:
+    """A mute or an unmute, from the device or from Music Assistant, is kept for the next connect."""
+    stored: dict[str, object] = {}
+    player, mass = _player_for_volume_restore(stored, None)
+    client = cast("MagicMock", player.client)
+    with patch.object(player, "update_attributes"), patch.object(player, "update_state"):
+        await player.setup()
+        mass.config.set_protocol_value.reset_mock()
+        event = SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1")
+
+        client.muted = True
+        player.handle_slim_event(event)
+        player.handle_slim_event(event)
+        assert stored[CONF_STORED_MUTED] is True
+        mass.config.set_protocol_value.assert_called_once()
+
+        client.muted = False
+        player.handle_slim_event(event)
+        assert stored[CONF_STORED_MUTED] is False
+
+
 def _connecting_player(
     features: set[PlayerFeature], saved_power: bool | None = None
 ) -> tuple[SqueezelitePlayer, MagicMock]:
@@ -947,25 +1025,40 @@ def test_a_stream_that_takes_the_player_over_ends_the_position_of_the_protocol()
 
 
 @pytest.mark.parametrize(
-    ("target", "queue_of"), [("living_room", "living_room"), (None, "kitchen")]
+    ("event_data", "command"),
+    [
+        ("button fwd", "cmd_next_track"),
+        ("button jump_fwd", "cmd_next_track"),
+        ("button rew", "cmd_previous_track"),
+        ("button jump_rew", "cmd_previous_track"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("target", "commanded"), [("living_room", "living_room"), (None, "kitchen")]
 )
 async def test_buttons_act_on_the_player_that_leads_the_sendspin_group(
-    target: str | None, queue_of: str
+    event_data: str, command: str, target: str | None, commanded: str
 ) -> None:
-    """While the player plays for its bridge, next on it skips for its Sendspin group."""
+    """Skip buttons control their player or active Sendspin leader through player commands."""
     player, bridge = _player_with_bridge()
     mass = cast("MagicMock", player.mass)
     player._player = MagicMock(player_id="kitchen")
     player.logger = MagicMock()
     bridge.transport_command_target.return_value = target
+    mass.players.cmd_next_track = AsyncMock()
+    mass.players.cmd_previous_track = AsyncMock()
     mass.player_queues.next = AsyncMock()
-    queue = mass.player_queues.get_active_queue.return_value
-    event = SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data="button fwd")
+    mass.player_queues.previous = AsyncMock()
+    event = SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data=event_data)
 
     await player._handle_player_cli_event(event)
 
-    mass.player_queues.get_active_queue.assert_called_once_with(queue_of)
-    mass.player_queues.next.assert_awaited_once_with(queue.queue_id)
+    mass.player_queues.get_active_queue.assert_called_once_with(commanded)
+    getattr(mass.players, command).assert_awaited_once_with(commanded)
+    other = "cmd_previous_track" if command == "cmd_next_track" else "cmd_next_track"
+    getattr(mass.players, other).assert_not_called()
+    mass.player_queues.next.assert_not_called()
+    mass.player_queues.previous.assert_not_called()
 
 
 @pytest.mark.parametrize(
