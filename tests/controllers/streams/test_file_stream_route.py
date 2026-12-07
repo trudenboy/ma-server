@@ -108,7 +108,27 @@ async def test_a_plain_request_gets_the_whole_file(rig: SingleItemRig) -> None:
     assert body[HEADER_SIZE:] == rig.pcm
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_counts_as_an_output_stream_while_it_is_encoded(rig: SingleItemRig) -> None:
+    """Audio analysis gives way to playback while the file is encoded, and no longer."""
+    await rig.decode()
+    counted: list[int] = []
+    read_source = rig.ctrl.audio.get_queue_item_stream.side_effect
+
+    async def _counted_source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        counted.append(rig.ctrl._active_output_streams)
+        async for chunk in read_source(**kwargs):
+            yield chunk
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _counted_source
+
+    await rig.fetch()
+
+    assert counted == [1]
+    assert rig.ctrl._active_output_streams == 0
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -689,11 +709,13 @@ async def test_a_file_fetched_to_its_end_was_served_to_its_end(rig: SingleItemRi
 
     # a player that pauses halfway hangs up
     await rig.fetch(wanted=HEADER_SIZE + 6 * BYTES_PER_SECOND)
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
     # the rest of it, as a player asks for it after a pause
     await rig.fetch(f"bytes={HEADER_SIZE + len(rig.pcm) - 5000}-")
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -704,7 +726,9 @@ async def test_a_file_whose_audio_ends_short_was_served_to_its_real_end(rig: Sin
 
     await rig.fetch()
 
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -720,7 +744,7 @@ async def test_a_file_whose_source_failed_was_not_served_to_its_end(rig: SingleI
 
     await rig.fetch()
 
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 @pytest.mark.usefixtures("unpaced_encoder")
@@ -731,7 +755,7 @@ async def test_a_look_for_a_tag_at_the_end_of_an_mp3_is_no_end_of_the_track() ->
 
     await rig.fetch(f"bytes={size - 128}-")
 
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_track_that_stops_before_its_end_keeps_its_declared_size(
@@ -791,6 +815,22 @@ async def test_a_file_of_an_item_that_starts_at_a_position() -> None:
     assert resp.content_length == HEADER_SIZE + len(rest)
     assert body[HEADER_SIZE:] == rest
     assert part == rest[4 * BYTES_PER_SECOND + 2 :]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_repeat_from_the_start_after_a_play_from_a_position_is_the_whole_track() -> None:
+    """A track that repeats in the same session gets a file of its own for each start position."""
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    await rig.fetch()
+    # the repeat loads the item again, from its start
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == HEADER_SIZE + len(rig.pcm)
+    assert body[HEADER_SIZE:] == rig.pcm
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -1709,7 +1749,7 @@ async def test_a_renderer_fetches_a_file_over_a_real_connection(
                 assert resp.content_length == len(whole_file)
             assert rig.encodes == 3
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
 
 
 JOIN_CASES = {
