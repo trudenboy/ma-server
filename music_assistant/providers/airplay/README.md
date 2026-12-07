@@ -339,7 +339,11 @@ Apple TV and Mac devices require pairing before they can be used for streaming.
 The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manages streaming to one or more synchronized players:
 
 1. **Initialization** (`start()` method)
-   - Connects every member before anchoring playback
+   - Connects every member before anchoring playback. A member synced to the group leader
+     that fails to spawn its CLI or to connect is left out and handled as a lost stream (see
+     [Lost Stream Recovery](#lost-stream-recovery)): it leaves the group and re-joins it later.
+     The start still fails as a whole when the leader, a speaker of a set (a stereo pair, the
+     HomePods of an Apple TV) or every member fails
    - Wires each member's ffmpeg into its persistent CLI stdin and starts feeding audio
    - Waits until every member's binary confirms the feed flowing (`[STATUS] audio`),
      then sends one shared audible start instant with an anchor lead
@@ -446,6 +450,34 @@ through the players controller, the same flush and shared start as a seek. Membe
 shifted alike stay in sync and are left alone. A late joiner counts from the group shift
 it was mapped onto. Restarts back off (`AIRPLAY_STALL_RESYNC_HOLDOFF`, doubling), so a
 source that keeps stalling cannot restart the group in a loop.
+
+### Live Source Re-sync
+
+A live source that counts audio as played when it is read (Spotify Connect) runs ahead of
+what is heard by the audio already queued for the receivers. After a seek, its plugin
+calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
+drops that queued audio: it flushes the members and restarts their ffmpeg as a warm
+`replace()` does (so the Apple TV of a set is waited for, started and added again the
+same way), but on the same source, which keeps feeding, and re-anchors them on a short
+lead at the source's position. The receivers are then sent their new position, and that
+position becomes the base a later joiner maps onto, as a `replace()` takes it from its
+new media. A start is not re-synced, since that would drop the first seconds of the
+track. A seek within the long lead of a cold start lands on that start, so it lags as
+much as the start did. A session without a live timeline (not started, parked, paused, or
+its source ended) is left alone, and so is media that started while the re-sync waited
+for the player: each of those plays a new stream from the source's position anyway.
+
+### Lost Stream Recovery
+
+When the binary of a playing player exits unexpectedly, a group member leaves its group and
+gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
+stream that never connected leaves its group the same way but lines up no re-join of its own,
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A
+solo player that played its own queue asks the queue to restart where it played
+(`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
+moved it on, or when it restarted too often already, and a restart that fails leaves the player
+idle. Neither happens for a stream that ended cleanly or was superseded, nor after another
+sender or source took the receiver over (`[STATUS] receiver_closed`, `device-prevent-playback`).
 
 ## DACP (Digital Audio Control Protocol)
 
@@ -778,7 +810,10 @@ The troubleshooter of a player that plays through AirPlay offers `sync_adjust` f
    on Apple receivers), so keeping it is an accepted trade-off. It is most
    noticeable on pause, where playback is expected to stop at once. On a
    receiver that needs a deep queue to render at all, the delay cannot be tuned
-   away without silencing it
+   away without silencing it. For a live source a seek is re-synced instead (see
+   [Live Source Re-sync](#live-source-re-sync)): the audio MA queued ahead is
+   dropped, and only the receiver's own short queue plays out before the seek is
+   heard
 
 ## Development Notes
 
@@ -867,7 +902,7 @@ Giving up on a stream — a start that raised, a protocol that never became read
 
 Leaving a shared group schedules a bounded re-join through the ordinary `SendspinGroup.add_client`, on the delays in `BRIDGE_REJOIN_ATTEMPT_DELAYS`, so a speaker that was only briefly away comes back on its own. A bridge that gives up again within `BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS` of being put back is left out for good — that is what keeps a device which cannot hold a connection from cycling in and out of the group, since re-joining re-runs the very start that just failed. The attempt is abandoned when the speaker has meanwhile been given a group or a stream of its own, is streaming outside the bridge, or the group it left no longer exists or no longer streams. A speaker missing from discovery is not re-joined but is looked for again on the next attempt, because a device that rebooted stays absent for a while after it starts answering. A solo bridge has nothing to re-join, since leaving is what stops it.
 
-The group re-join recovery in `stream.py` only covers native AirPlay grouping — a bridged player's group membership lives on its Sendspin player, not on the AirPlay one.
+The lost stream recovery in `stream.py` only covers native AirPlay sessions — a bridged player's playback and group membership live on its Sendspin player, not on the AirPlay one.
 
 ### Stalled Receiver Clocks
 

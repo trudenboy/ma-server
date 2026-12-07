@@ -84,13 +84,13 @@ from music_assistant.controllers.player_queues.constants import (
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
-    FLOW_PLAYED_OUT_MARGIN,
     FLOW_PLAYOUT_IDLE_TIMEOUT,
     LOST_FLOW_RESTART_LIMIT,
     LOST_FLOW_RESTART_WINDOW,
     NEXT_ITEM_REPLACE_MARGIN,
     PAUSE_TIMEOUT_RANGE,
     PLAYBACK_START_TIMEOUT,
+    PLAYED_OUT_MARGIN,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     SKIP_END_MARGIN,
@@ -873,7 +873,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param shuffle: Turn the queue's shuffle on or off along with this command, for any
             option; a dynamic source (an always-on smart mix) stays shuffled. Omit to follow the
             queue's own shuffle setting, which playing or replacing media with an order of its
-            own (album, podcast, episode, audiobook, audio source) switches off; the first item
+            own (album, podcast, episode, audiobook) switches off; the first item
             of a batch decides for the whole batch. A play next batch keeps its own order unless
             this is True.
         :param sort_field: Play an album or playlist in the order its tracks listing shows for
@@ -2393,7 +2393,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return True
         streamed = sum(entry.seconds_streamed or 0 for entry in queue_data.flow_mode_stream_log)
         played = protocol.corrected_elapsed_time or 0
-        return played >= streamed - FLOW_PLAYED_OUT_MARGIN
+        return played >= streamed - PLAYED_OUT_MARGIN
 
     def restart_lost_flow_stream(
         self,
@@ -3026,7 +3026,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         if (player := self.mass.players.get_player(queue_id)) is None:
             return queue_id, option
-        owner = self.mass.players._resolve_playback_owner(player)
+        owner = self.mass.players.get_playback_owner(player)
         if owner is player or self.get(owner.player_id) is None:
             return queue_id, option
         if option is None and radio_mode:
@@ -3177,7 +3177,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = queue_data.queue.queue_id
         player = self.mass.players.get_player(queue_id)
-        if player is None or self.mass.players._resolve_playback_owner(player) is player:
+        if player is None or self.mass.players.get_playback_owner(player) is player:
             await self.stop(queue_id)
             return
         # the player still plays the stream of its group or sync leader, which a stop
@@ -3212,7 +3212,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_data: The data of that queue.
         """
         self.mass.streams.audio.clear_crossfade_handover(queue_id)
-        self.mass.streams.release_file_streams(queue_id, None)
+        self.mass.streams.release_queue_streams(queue_id, None)
         for item in queue_data.items:
             if (streamdetails := item.streamdetails) and (buffer := streamdetails.buffer):
                 streamdetails.buffer = None

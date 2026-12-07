@@ -406,11 +406,9 @@ class YandexYnisonProvider(PluginProvider):
         """
         Return StreamDetails for streaming the Yandex Music Connect audio.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-player handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
         """
         if item_id != AUDIO_SOURCE_ID:
             raise MediaNotFoundError(f"Unknown AudioSource: {item_id}")
@@ -474,11 +472,9 @@ class YandexYnisonProvider(PluginProvider):
         # Snapshot the source-session owner at stream start. The player that consumes
         # the stream can be another one (a group member), while this id remains the
         # user-facing player.
-        # The lock may legitimately be empty here — MA's `_load_item` preload
-        # path drives the generator to fill an initial audio buffer BEFORE
-        # `on_source_selected` has been dispatched, so `_in_use_by_player` is
-        # still None on that call. `had_claim` records whether a lock was
-        # already in force at entry; only in that case do we enforce
+        # The streams controller fires `on_source_selected` before it opens this
+        # generator, so a lock is normally in force here. `had_claim` records
+        # whether one was at entry; only in that case do we enforce
         # cross-session invariants on the loop and the `finally` cleanup.
         player_id = self._in_use_by_player or ""
         had_claim = self._in_use_by_player is not None
@@ -498,7 +494,11 @@ class YandexYnisonProvider(PluginProvider):
         session_fmt: AudioFormat = make_pcm_format(session_params)
 
         try:
-            while not playback.stop_requested() and not playback.lost(token):
+            while not self._stream_stop_event.is_set() and (
+                # No claim was active at entry — drive the loop purely
+                # off Ynison state and the stop event.
+                not had_claim or not self._session_lost(player_id, captured_session_id)
+            ):
                 if not self._ynison or not self._ynison.state.current_track_id:
                     # Wait for a track to appear
                     playback.consume_restart()
@@ -612,9 +612,17 @@ class YandexYnisonProvider(PluginProvider):
                 playback.track_id = None
                 playback.index = -1
         finally:
-            playback.release_if_current(token)
-            playback.track_id = None
-            playback.index = -1
+            # Release ownership only if THIS generator owned the claim at
+            # entry AND no one else has superseded it since. The double-guard
+            # protects against a same-owner reconnect refreshing the session
+            # id without changing the owner id; clearing the lock on the old
+            # generator's teardown would otherwise clobber the new session's
+            # claim. `had_claim` keeps a generator opened without a claim from
+            # touching the lock at all (no claim ever existed to release).
+            if had_claim and not self._session_lost(player_id, captured_session_id):
+                self._in_use_by_player = None
+            self._current_streaming_track_id = None
+            self._current_streaming_index = -1
 
     async def on_source_selected(
         self,
@@ -683,9 +691,8 @@ class YandexYnisonProvider(PluginProvider):
                 )
 
         # Claim ownership for this player. The lock lives here (not in
-        # get_stream_details) so preload paths can fetch streamdetails without
-        # accidentally blocking a subsequent cross-player handoff at the actual
-        # stream request.
+        # get_stream_details) because this hook runs for every stream request,
+        # get_stream_details only once per session.
         self._in_use_by_player = owner_player_id
         # Record this request's session id so a later on_source_unselected can
         # tell whether it is the live teardown or a stale callback from a
@@ -1385,7 +1392,7 @@ class YandexYnisonProvider(PluginProvider):
         Release the active player on external pause.
 
         ``cmd_stop`` is the only mechanism that flips ``PlaybackState``
-        to IDLE for an AudioSource queue item; ``cmd_pause`` and
+        to IDLE for a selected AudioSource; ``cmd_pause`` and
         ``queue.pause`` both short-circuit back to ``on_source_control``
         and leave MA's state untouched. Pattern matches upstream
         ``AriaCastReceiver._handle_playback_state_update``. Resume
