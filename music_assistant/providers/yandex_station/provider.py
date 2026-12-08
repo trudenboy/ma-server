@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,7 +38,7 @@ from .constants import (
 )
 from .glagol import YandexGlagol
 from .player import YandexStationPlayer
-from .quasar import YandexQuasar
+from .quasar import YandexQuasar, select_preferred_ip
 from .session import YandexSession
 
 if TYPE_CHECKING:
@@ -167,7 +166,7 @@ class YandexStationProvider(PlayerProvider):
             # for callers that bypass the filter and want to enrich a
             # raw device entry on demand.
             quasar_ok = True
-        except Exception:
+        except Exception:  # noqa: BLE001 - fall back to Glagol local discovery
             self.logger.warning(
                 "Failed to load speakers from Quasar (cloud auth or API issue) — "
                 "falling back to Glagol device_list",
@@ -271,7 +270,7 @@ class YandexStationProvider(PlayerProvider):
 
             device_id = properties.get("deviceId", "")
             platform = properties.get("platform", "")
-            host = str(ipaddress.ip_address(info.addresses[0]))
+            host = select_preferred_ip(info.addresses)
             port = info.port or 0
 
             if not device_id or not port:
