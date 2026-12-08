@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_HTTP_PROFILE,
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -66,6 +67,10 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.filesystem_local.constants import (
+    CONF_REREAD_ALL_FILES_DUE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
+)
 from music_assistant.providers.smart_fades import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 
 if TYPE_CHECKING:
@@ -140,6 +145,24 @@ LEGACY_CLICK_ACTION_KEYS = (
     "default_click_action_track",
     "default_click_action_radio",
     "default_click_action_podcast_episode",
+)
+
+# removed setting of the Local files sources for a track without an album artist tag and the
+# values that built albums another way than the rule that took its place, only referenced by
+# its migration
+LEGACY_MISSING_ALBUM_ARTIST_KEY = "missing_album_artist_action"
+LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES = ("track_artist", "folder_name")
+
+# domains of the sources built on the Local files provider, including the SMB and NFS sources
+# that are converted into Local files sources after the migrations
+FILESYSTEM_PROVIDER_DOMAINS = (
+    "filesystem_local",
+    "filesystem_smb",
+    "filesystem_nfs",
+    "filesystem_google_drive",
+    "filesystem_onedrive",
+    "filesystem_yandex_disk",
+    "webdav",
 )
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore

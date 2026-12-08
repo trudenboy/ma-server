@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ProviderType
@@ -23,7 +24,9 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
 )
 
-from music_assistant.mass import PROVIDER_RETRY_JITTER, MusicAssistant
+from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.mass import PROVIDER_RETRY_JITTER, PROVIDERS_PATH, MusicAssistant
+from music_assistant.providers._demo_music_provider import MyDemoMusicprovider
 
 INSTANCE_ID = "spotify--test"
 

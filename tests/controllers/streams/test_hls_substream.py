@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from types import TracebackType
 from typing import Any, Self
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.controllers.metadata.radio import RadioArtworkMixin
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
+
+_LOGGER = logging.getLogger(__name__)
 
 MASTER_PLAYLIST = (
     "#EXTM3U\n"
@@ -47,13 +55,18 @@ class _FakeResponse:
         return self._raw_data
 
 
-def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
-    """Build a streams audio controller whose HTTP session serves the given playlist."""
+def _serving_mass(raw_data: bytes, charset: str | None, real_url: str) -> MagicMock:
+    """Return a server whose HTTP session serves the given playlist."""
     mass = MagicMock()
     mass.http_session_no_ssl.get = MagicMock(
         return_value=_FakeResponse(raw_data, charset, real_url)
     )
-    return StreamsAudio(mass)
+    return mass
+
+
+def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
+    """Build a streams audio controller whose HTTP session serves the given playlist."""
+    return StreamsAudio(_serving_mass(raw_data, charset, real_url))
 
 
 class TestGetHlsSubstream:

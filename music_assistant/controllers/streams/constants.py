@@ -156,13 +156,17 @@ def output_pacing_args(profile: PacingProfile = PacingProfile.REALTIME) -> list[
     return ["-readrate", readrate, "-readrate_initial_burst", burst]
 
 
+# Seconds of audio a stream of unknown size declares as its length to a player that requires
+# one: a length it never reaches, so the player keeps playing until the stream ends.
+DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
+
 # Longest time to keep a stream response open after its last audio byte: the flow stream
 # at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
 # moment the connection is closed, cutting off the end of the audio. Holding the (idle)
 # connection open until they played it out avoids that. What a player holds is about its
 # head start, as the stream goes out at playback speed after it.
-FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
+STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 
 # Configuration keys
@@ -242,8 +246,8 @@ BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
 # Total capacity budget when an actual playback start retries/reselects provider mappings.
 STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
 
-# Maximum time spent searching other streaming providers for an alternative mapping
-# when every known candidate is capacity-saturated.
+# Maximum time spent searching other streaming providers for a copy of a track: when every
+# known candidate is at its stream limit, and for a better copy (search_better_copy).
 STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 
 # Maximum time spent searching other streaming providers for a track its own sources list
@@ -293,10 +297,14 @@ LOSSY_SOURCE_CODECS: Final[frozenset[ContentType]] = frozenset(
 
 # StreamDetails.data key providers set to opt into the in-band title handoff.
 STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
-# StreamDetails.data key where the streams controller records the in-band (ICY)
-# stream title after an opted-in provider takes ownership of stream_metadata
-# (StreamDetails.stream_title is a derived view whose setter would overwrite it).
+# StreamDetails.data key with the in-band title (ICY or chained Ogg) the listener hears now,
+# for a provider that opted in to show what plays itself (StreamDetails.stream_title is a
+# derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records the cleaned title a radio
+# station sent last; the stream metadata shows a tidied form of it, which cannot tell a
+# repeated title from a new one.
+STREAMDETAILS_STATION_TITLE_KEY: Final[str] = "station_stream_title"
 # StreamDetails.data key where the streams controller records how many seconds behind the
 # live edge an HLS radio stream started (None when its playlist gave no segment durations),
 # so the title shown follows what the listener hears.

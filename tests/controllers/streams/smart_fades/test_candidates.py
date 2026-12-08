@@ -28,8 +28,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -173,11 +172,11 @@ class TestCandidateBuildGuards:
 
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.02, 1.0).astype(np.float32)
-        inc = _analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
+        inc = analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
         rms = np.full(1800, 0.2, dtype=np.float32)
         rms[t >= 35.0] = 1.0
         inc.rms_energy = rms.tolist()
-        out = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
 
         ctx = _ctx(out, inc)
         candidate = _first_fitting(ctx, CandidateFactory(ctx, LOGGER))

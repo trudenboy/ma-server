@@ -51,8 +51,8 @@ def _controller(values: dict[str, str]) -> StreamsController:
     controller = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
     controller._boundary_mix_owners = {}
-    controller._lossy_sources = {}
     controller.mass = mass = MagicMock()
+    controller._item_delivery = ItemDelivery(controller)
     mass.player_queues.get.return_value = SimpleNamespace(
         crossfade_enabled=False,
         overlay_enabled=False,
@@ -355,7 +355,7 @@ async def test_a_codec_that_is_not_known_yet_decides_nothing_for_the_session(
     _loaded(controller, ContentType.UNKNOWN, ContentType.UNKNOWN)
 
     before = await controller.resolve_stream_url("player-1", _media(media_type))
-    stored = dict(controller._lossy_sources["queue-1"][1])
+    stored = dict(controller._item_delivery._lossy_sources["queue-1"][1])
     _loaded(controller, ContentType.UNKNOWN, source_codec)
     after = await controller.resolve_stream_url("player-1", _media(media_type))
 

@@ -12,6 +12,7 @@ from music_assistant.providers.bose_soundtouch.client.schema.models import (
     Info,
     NowPlaying,
 )
+from music_assistant.providers.bose_soundtouch.helpers import extract_skip_error
 from music_assistant.providers.bose_soundtouch.player import BoseSoundTouchPlayer
 
 

@@ -5,18 +5,20 @@ import logging
 import time
 from collections.abc import Coroutine
 from contextlib import AbstractContextManager
+from functools import partial
 from ipaddress import ip_address
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import EventType, MediaType, PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.event import MassEvent
 from music_assistant_models.player import PlayerMedia, PlayerSource
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.players import PlayerController
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
@@ -58,6 +60,8 @@ def _make_provider() -> AirPlayProvider:
 def _remote_command_player(bridge_target: str | None) -> tuple[AirPlayProvider, MagicMock]:
     """Build a provider and a playing AirPlay protocol attached to a player."""
     prov = _make_provider()
+    players = cast("MagicMock", prov.mass).players
+    players.get_playback_owner.side_effect = partial(PlayerController.get_playback_owner, players)
     prov._bridge_manager = MagicMock()
     prov._bridge_manager.get_transport_command_target.return_value = bridge_target
     airplay_player = MagicMock()

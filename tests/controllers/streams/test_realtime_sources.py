@@ -5,9 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
-from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,14 +15,12 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlayerFeature,
     StreamType,
     VolumeNormalizationMode,
 )
 from music_assistant_models.errors import AudioError, QueueEmpty
 from music_assistant_models.media_items import (
     AudioFormat,
-    AudioSource,
     ProviderMapping,
     Radio,
     Track,
@@ -46,20 +43,29 @@ from music_assistant.controllers.streams.constants import (
     PacingProfile,
     output_pacing_args,
 )
-from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.errors import root_cause
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
-
-# Standard test PCM format: 44100Hz, 16-bit, stereo
-TEST_PCM_FORMAT = AudioFormat(
-    content_type=ContentType.PCM_S16LE,
-    sample_rate=44100,
-    bit_depth=16,
-    channels=2,
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+from tests.controllers.streams.route_rig import (
+    PCM_16,
+    FakeStreamResponse,
+    FfmpegArgsCaptured,
+    PcmFormatRequested,
+    flow_handler_stopping_at_encode,
+    make_buffer_stream_details,
+    single_item_handler_stopping_early,
+)
+from tests.controllers.streams.transition_rig import (
+    install_lossless_mixer,
+    reported_crossfade_modes,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
 # One second of silence in the test format
-ONE_SECOND_CHUNK = b"\x00" * TEST_PCM_FORMAT.pcm_sample_size
+ONE_SECOND_CHUNK = b"\x00" * PCM_16.pcm_sample_size
 
 
 def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
@@ -72,30 +78,6 @@ def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
     frame = struct.pack("<2h", 9000, -9000)
     size = int(pcm_format.pcm_sample_size * seconds)
     return (frame * (size // len(frame) + 1))[:size]
-
-
-def _make_stream_details(
-    media_type: MediaType,
-    *,
-    is_realtime: bool = False,
-    volume_normalization_mode: VolumeNormalizationMode | None = None,
-    queue_id: str | None = None,
-) -> StreamDetails:
-    """Build minimal stream details for AudioBuffer.get_buffer tests."""
-    return StreamDetails(
-        provider="builtin",
-        item_id="item-1",
-        audio_format=TEST_PCM_FORMAT,
-        media_type=media_type,
-        stream_type=StreamType.HTTP,
-        path="http://example.com/audio.mp3",
-        duration=180,
-        can_seek=True,
-        allow_seek=True,
-        queue_id=queue_id,
-        is_realtime=is_realtime,
-        volume_normalization_mode=volume_normalization_mode,
-    )
 
 
 async def _make_source(num_chunks: int) -> AsyncGenerator[bytes]:
@@ -267,7 +249,7 @@ async def test_ready_threshold_ladder(
     """The buffered-ready threshold follows the realtime ladder, leaving the old one intact."""
     queue = SimpleNamespace(crossfade_enabled=crossfade_enabled)
     mass, scheduled_tasks, _seek_positions = _make_mass_for_get_buffer(queue=queue)
-    streamdetails = _make_stream_details(
+    streamdetails = make_buffer_stream_details(
         media_type,
         is_realtime=is_realtime,
         volume_normalization_mode=normalization_mode,
@@ -276,7 +258,7 @@ async def test_ready_threshold_ladder(
 
     buffer = await AudioBuffer.get_buffer(mass, streamdetails, reason="test")
 
-    assert buffer._ready_threshold == expected_threshold
+    assert buffer._ready_at_chunk == expected_threshold
     await asyncio.gather(*scheduled_tasks)
     await buffer.clear()
 
@@ -294,7 +276,7 @@ async def test_a_source_that_delivers_nothing_fails_before_any_read() -> None:
         return _gen()
 
     mass.streams.audio.get_media_stream = _refused
-    streamdetails = _make_stream_details(MediaType.TRACK, queue_id="queue-1")
+    streamdetails = make_buffer_stream_details(MediaType.TRACK, queue_id="queue-1")
 
     with pytest.raises(AudioError, match="would not play"):
         await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
@@ -316,7 +298,7 @@ async def test_get_buffer_seek_position_reaches_the_source(
 ) -> None:
     """A realtime source always seeks at the source; a non-realtime one only for a large seek."""
     mass, scheduled_tasks, received_seek_positions = _make_mass_for_get_buffer()
-    streamdetails = _make_stream_details(MediaType.TRACK, is_realtime=is_realtime)
+    streamdetails = make_buffer_stream_details(MediaType.TRACK, is_realtime=is_realtime)
 
     buffer = await AudioBuffer.get_buffer(
         mass, streamdetails, seek_position_ms=seek_seconds * 1000, reason="test"
@@ -333,7 +315,7 @@ async def test_get_buffer_seek_position_reaches_the_source(
 
 async def test_eof_reflects_producer_completion() -> None:
     """The eof flag turns True only once the producer has delivered everything."""
-    buf = AudioBuffer(TEST_PCM_FORMAT)
+    buf = AudioBuffer(PCM_16)
     assert not buf.eof
     await buf._put(ONE_SECOND_CHUNK)
     assert not buf.eof
@@ -353,7 +335,7 @@ def test_nothing_is_held_back_until_the_source_has_delivered_it_all() -> None:
     source is finished, what is left in hand arrived after it and the player is not
     waiting on any of it.
     """
-    pcm_format = TEST_PCM_FORMAT
+    pcm_format = PCM_16
     frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
     window = 45 * pcm_format.pcm_sample_size
 
@@ -675,19 +657,7 @@ async def test_smartfade_realtime_current_item_fades_once_its_source_is_done(
     audio.setup()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=8.0,
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=0.0,
-            )
-        )
-    )
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _concat_mix)
+    build = install_lossless_mixer(monkeypatch, audio).build
 
     async def _item_stream(
         _queue_item: object,
@@ -883,15 +853,8 @@ async def test_the_live_post_handover_streams_into_the_next_request(
     audio.setup()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=8.0,
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=8.0,
-            )
-        )
+    install_lossless_mixer(
+        monkeypatch, audio, CrossfadeTimingInfo(crossfade_duration=8.0, post_crossfade_duration=8.0)
     )
     monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
 
@@ -1091,19 +1054,7 @@ async def test_smartfade_a_source_still_delivering_hands_over_gapless(
     audio.setup()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=8.0,
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=0.0,
-            )
-        )
-    )
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _concat_mix)
+    build = install_lossless_mixer(monkeypatch, audio).build
 
     async def _item_stream(
         _queue_item: object,
@@ -1133,17 +1084,20 @@ async def test_smartfade_a_source_still_delivering_hands_over_gapless(
 # -- Path level: get_queue_flow_stream --
 
 
-async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
+async def test_flow_fades_a_realtime_item_that_delivered_its_audio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A realtime item's flow audio is passed straight through and simply concatenated."""
+    """
+    A realtime item whose source delivered all of its audio fades like any other item.
+
+    The fade is credited to it only once it is rendered.
+    """
     pcm_format = AudioFormat(
         content_type=ContentType.PCM_S16LE,
         sample_rate=8000,
         bit_depth=16,
         channels=2,
     )
-    # the source is done delivering, so only the realtime flag can deny the holdback
     realtime_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
@@ -1169,7 +1123,7 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
     next_details = SimpleNamespace(
         tail_overlap=None,
         audio_format=pcm_format,
-        buffer=None,
+        buffer=_buffer(SMART_CROSSFADE_DURATION, ready=True),
         fade_in=False,
         stream_error=False,
         uri="test://next",
@@ -1177,6 +1131,7 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
         seconds_streamed=0,
         duration=20,
         is_realtime=False,
+        volume_normalization_mode=None,
     )
     next_item = SimpleNamespace(
         queue_id="queue-1",
@@ -1200,6 +1155,8 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
     mass.player_queues.queue_data.return_value = queue_data
     mass.player_queues.load_next_queue_item = AsyncMock(side_effect=[next_item, QueueEmpty])
     mass.player_queues.get.return_value = queue
+    # the check whether the item may fade looks the next item up in the queue
+    mass.player_queues.get_next_item.return_value = next_item
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
     mass.config.get_raw_core_config_value.return_value = 8
     mass.streams.audio_processing.update_item_context = MagicMock()
@@ -1210,8 +1167,7 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
     mass.players.get_output_protocol.return_value = protocol
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
-    build = AsyncMock()
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
+    mixer = install_lossless_mixer(monkeypatch, audio)
 
     realtime_chunks = [
         _audio(pcm_format, 8),
@@ -1227,18 +1183,22 @@ async def test_flow_realtime_item_yields_all_audio_as_plain_concatenation(
             yield chunk
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
-    select_crossfade = MagicMock(wraps=audio._select_buffered_crossfade)
-    monkeypatch.setattr(audio, "_select_buffered_crossfade", select_crossfade)
     stream = audio.get_queue_flow_stream(
         cast("Any", queue), cast("Any", realtime_item), pcm_format, session_id="session-1"
     )
 
     output = b"".join([chunk async for chunk in stream])
 
+    # the mixer stand-in loses no audio, so both items come out whole
     assert output == b"".join(realtime_chunks) + b"".join(next_chunks)
-    build.assert_not_awaited()
-    # no tail was held back, so the next item is never asked to fade into anything
-    select_crossfade.assert_not_called()
+    mixer.build.assert_awaited_once()
+    assert len(mixer.mixes) == 1
+    assert reported_crossfade_modes(mass) == [
+        ("item-1", CrossfadeMode.DISABLED),
+        ("item-2", CrossfadeMode.DISABLED),
+        ("item-2", CrossfadeMode.STANDARD_CROSSFADE),
+        ("item-1", CrossfadeMode.STANDARD_CROSSFADE),
+    ]
     mass.player_queues.queue_buffer_completed.assert_called_once()
 
 
@@ -1294,17 +1254,9 @@ async def test_smartfade_unaligned_chunks_still_crossfade(
     audio.setup()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                pre_crossfade_duration=2,
-                crossfade_duration=6,
-                fadein_trimmed_duration=0,
-            )
-        )
-    )
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _empty_mix)
+    build = install_lossless_mixer(
+        monkeypatch, audio, CrossfadeTimingInfo(pre_crossfade_duration=2, crossfade_duration=6)
+    ).build
 
     async def _current_stream(
         queue_item: object, *_args: object, **_kwargs: object
@@ -1329,6 +1281,12 @@ async def test_smartfade_unaligned_chunks_still_crossfade(
         pass
 
     build.assert_awaited_once()
+    assert build.await_args is not None
+    assert len(build.await_args.kwargs["fade_out_data"]) == pcm_format.pcm_sample_size * 8
+    # the fade went through: the rest of the mix waits for the next item's request
+    handover = audio._crossfade_handover.pop("queue-1")
+    await handover.close()
+    assert handover.queue_item_id == "next"
 
 
 async def test_smartfade_short_remainder_still_crossfades(
@@ -1383,17 +1341,10 @@ async def test_smartfade_short_remainder_still_crossfades(
     audio.setup()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)  # type: ignore[method-assign]
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                pre_crossfade_duration=2,
-                crossfade_duration=6,
-                fadein_trimmed_duration=0,
-            )
-        )
-    )
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _empty_mix)
+    # a fade sized on the 34 seconds it is handed
+    build = install_lossless_mixer(
+        monkeypatch, audio, CrossfadeTimingInfo(pre_crossfade_duration=28, crossfade_duration=6)
+    ).build
 
     async def _current_stream(
         queue_item: object, *_args: object, **_kwargs: object
@@ -1423,6 +1374,10 @@ async def test_smartfade_short_remainder_still_crossfades(
     assert build.await_args is not None
     fade_out_seconds = len(build.await_args.kwargs["fade_out_data"]) / pcm_format.pcm_sample_size
     assert fade_out_seconds == pytest.approx(34, abs=1)
+    # the fade went through: the rest of the mix waits for the next item's request
+    handover = audio._crossfade_handover.pop("queue-1")
+    await handover.close()
+    assert handover.queue_item_id == "next"
 
 
 async def test_smartfade_stub_remainder_does_not_crossfade(
@@ -1501,83 +1456,6 @@ async def test_smartfade_stub_remainder_does_not_crossfade(
 
     assert len(output) == pcm_format.pcm_sample_size * 2
     build.assert_not_awaited()
-
-
-async def test_flow_reports_no_fade_for_a_realtime_item_until_one_renders(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A realtime item is not credited with any fade up front.
-
-    A fade is only reported once one is really rendered at its boundary; the
-    source-delegation reporting is gone along with the delegation itself.
-    """
-    pcm_format = AudioFormat(
-        content_type=ContentType.PCM_S16LE,
-        sample_rate=8000,
-        bit_depth=16,
-        channels=2,
-    )
-    realtime_details = SimpleNamespace(
-        tail_overlap=None,
-        audio_format=pcm_format,
-        buffer=_delivered_buffer(),
-        fade_in=False,
-        stream_error=False,
-        uri="test://realtime",
-        seek_position=0,
-        seconds_streamed=0,
-        duration=20,
-        is_realtime=True,
-    )
-    realtime_item = SimpleNamespace(
-        queue_id="queue-1",
-        queue_item_id="item-1",
-        name="Realtime",
-        media_type=MediaType.TRACK,
-        media_item=None,
-        streamdetails=realtime_details,
-        duration=20,
-        extra_attributes={},
-    )
-    queue = SimpleNamespace(
-        queue_id="queue-1",
-        display_name="Queue",
-        flow_mode=False,
-        overlay_enabled=False,
-        overlay_source=None,
-    )
-    mass = MagicMock()
-    mass.player_queues.queue_data.return_value = SimpleNamespace(
-        session_id="session-1", flow_mode_stream_log=[]
-    )
-    mass.player_queues.load_next_queue_item = AsyncMock(side_effect=QueueEmpty)
-    mass.player_queues.get.return_value = queue
-    mass.streams.get_crossfade_mode.return_value = CrossfadeMode.SMART_CROSSFADE
-    mass.config.get_raw_core_config_value.return_value = 8
-    update_item_context = MagicMock()
-    mass.streams.audio_processing.update_item_context = update_item_context
-    protocol = MagicMock()
-    protocol.config.get_value.return_value = "fixed_48000"
-    protocol.get_supported_sample_rates.return_value = []
-    mass.players.get_output_protocol.return_value = protocol
-    audio = StreamsAudio(cast("Any", mass))
-    audio.setup()
-
-    async def _item_stream(*_args: object, **_kwargs: object) -> AsyncGenerator[bytes]:
-        yield _audio(pcm_format, 4)
-
-    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
-    stream = audio.get_queue_flow_stream(
-        cast("Any", queue), cast("Any", realtime_item), pcm_format, session_id="session-1"
-    )
-
-    async for _chunk in stream:
-        pass
-
-    update_item_context.assert_called()
-    reported = update_item_context.call_args.kwargs["queue_processing"]
-    assert reported.crossfade_mode == CrossfadeMode.DISABLED
 
 
 async def test_flow_standard_fade_only_holds_back_its_overlap(
@@ -1777,9 +1655,8 @@ def _flow_waiting_for_its_source(
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
-    build = AsyncMock(side_effect=_fade_sized_on_its_tail)
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _concat_mix)
+    build = install_lossless_mixer(monkeypatch, audio).build
+    build.side_effect = _fade_sized_on_its_tail
 
     async def _item_stream(
         queue_item: SimpleNamespace, *_args: object, **_kwargs: object
@@ -1987,9 +1864,9 @@ def _single_item_handler(
 
 async def test_single_item_handler_keeps_crossfade_for_a_realtime_item() -> None:
     """A realtime item whose source does not fade keeps the queue's crossfade."""
-    controller, request, seen = _single_item_handler(is_realtime=True)
+    controller, request, seen = single_item_handler_stopping_early(is_realtime=True)
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is True
@@ -1998,30 +1875,32 @@ async def test_single_item_handler_keeps_crossfade_for_a_realtime_item() -> None
 
 async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
     """The response registers for supersede-abort before any setup await, and unregisters."""
-    controller, request, _seen = _single_item_handler(is_realtime=False)
+    controller, request, _seen = single_item_handler_stopping_early(is_realtime=False)
     registered_during_setup: list[str] = []
     original_select = controller.audio.select_pcm_format
 
     async def _spy(**kwargs: Any) -> Any:
         registered_during_setup.extend(
-            session_id for session_id, _ in controller._open_item_streams.get("queue-1") or []
+            session_id
+            for session_id, _ in controller._queue_stream_requests._open_streams.get("queue-1")
+            or []
         )
         return await original_select(**kwargs)
 
     controller.audio.select_pcm_format = _spy
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert registered_during_setup == ["session-1"]
-    assert controller._open_item_streams == {}
+    assert controller._queue_stream_requests._open_streams == {}
 
 
 async def test_single_item_handler_keeps_crossfade_for_a_buffered_item() -> None:
     """A buffered item still gets the queue's configured crossfade."""
-    controller, request, seen = _single_item_handler(is_realtime=False)
+    controller, request, seen = single_item_handler_stopping_early(is_realtime=False)
 
-    with pytest.raises(_PcmFormatRequested):
+    with pytest.raises(PcmFormatRequested):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is True
@@ -2056,7 +1935,7 @@ async def test_single_item_handler_paces_by_player_and_source(
         player_needs_gapless_burst=needs_gapless_burst,
     )
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     assert seen["extra_input_args"] == output_pacing_args(profile)
@@ -2152,9 +2031,11 @@ async def test_flow_is_always_paced_close_to_playback(
     nothing, and a just-in-time source later in the queue would lose the head start
     its crossfade needs.
     """
-    controller, request, seen = _flow_handler(monkeypatch, is_realtime=is_realtime)
+    controller, request, seen = flow_handler_stopping_at_encode(
+        monkeypatch, is_realtime=is_realtime
+    )
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     assert seen["extra_input_args"] == output_pacing_args()
@@ -2164,16 +2045,16 @@ async def test_flow_passes_on_encoded_audio_without_waiting_for_a_full_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A flow without ICY framing reads whatever the encoder produced (support#6831)."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     seen: dict[str, Any] = {}
 
     def _capture_chunk_size(**kwargs: Any) -> None:
         seen["chunk_size"] = kwargs.get("chunk_size")
-        raise _FfmpegArgsCaptured
+        raise FfmpegArgsCaptured
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_chunk_size)
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     assert seen["chunk_size"] is None
@@ -2181,9 +2062,9 @@ async def test_flow_passes_on_encoded_audio_without_waiting_for_a_full_chunk(
 
 async def test_flow_producer_learns_when_its_player_left(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flow producer sees its player as gone once the connection closed, without a write."""
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_flow_stream(request)
 
     flow_kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
@@ -2197,14 +2078,16 @@ def test_the_reported_cause_skips_an_empty_link_in_the_chain() -> None:
     """A bare TimeoutError ends plenty of chains; reporting it would say nothing."""
     err = AudioError("Timeout connecting to Shoutcast stream")
     err.__cause__ = TimeoutError()
-    assert str(controller_mod._root_cause(err)) == "Timeout connecting to Shoutcast stream"
+    assert str(root_cause(err)) == "Timeout connecting to Shoutcast stream"
 
 
 async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The response is already sent, so a failed item ends it instead of raising."""
-    controller, request, _ = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, _ = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     controller._active_output_streams = 0
 
     async def _failing_stream(**_kwargs: Any) -> AsyncGenerator[bytes]:
@@ -2238,14 +2121,13 @@ async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
     ("media_item_cls", "media_type", "expected_is_realtime"),
     [
         pytest.param(Radio, MediaType.RADIO, True, id="radio"),
-        pytest.param(AudioSource, MediaType.AUDIO_SOURCE, True, id="audio_source"),
         pytest.param(Track, MediaType.TRACK, False, id="track"),
     ],
 )
 async def test_get_stream_details_sets_is_realtime_by_media_type(
     media_item_cls: type, media_type: MediaType, expected_is_realtime: bool
 ) -> None:
-    """RADIO and AUDIO_SOURCE streams are marked realtime; a TRACK's flag is left alone."""
+    """RADIO streams are marked realtime; a TRACK's flag is left alone."""
     provider_streamdetails = StreamDetails(
         provider="test--1",
         item_id="item-1",

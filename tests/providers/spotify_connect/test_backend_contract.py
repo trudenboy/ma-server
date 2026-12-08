@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import (
@@ -169,7 +169,7 @@ class QueueControlFakeBackend(FakeBackend):
         self.calls.append(("request_queue", limit))
 
 
-def _create_task(coro_or_result: Any, *, eager_start: bool = True) -> Any:
+def _create_task(coro_or_result: Any, *, eager_start: bool = True, **_kwargs: Any) -> Any:
     """Run coroutines as real tasks, started eagerly like mass.create_task; mock the rest."""
     if asyncio.iscoroutine(coro_or_result):
         return asyncio.Task(
@@ -195,6 +195,10 @@ def _make_provider(
     mass.create_task.side_effect = _create_task
     # awaited inline by the deferred play_media trigger
     mass.player_queues.play_media = AsyncMock()
+    # a player that keeps no lead to re-sync, unless a test says otherwise
+    output = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    output.resync_live_source = AsyncMock(return_value=None)
+    output.resolve_output_protocol.return_value = output
     # no live source session yet: every stream request starts a fresh selection
     mass.players.get_audio_source_session.return_value = None
     provider = object.__new__(SpotifyConnectProvider)
@@ -690,6 +694,15 @@ async def test_stop_daemon_cancels_pending_release() -> None:
     assert pending is not None
     assert pending.cancelled()
     assert backend.calls == [("stop", None)]
+
+
+async def test_stop_daemon_cancels_a_pending_resync() -> None:
+    """A stopped daemon leaves no re-sync behind to reach its player."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+
+    await provider._stop_daemon(daemon)
+
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
 
 
 async def test_stream_teardown_after_spotify_pause_does_not_pause_again() -> None:

@@ -30,8 +30,9 @@ def _media(elapsed: int | None, *, updated_ago: float | None = None) -> PlayerMe
 
 def test_steady_playback_extrapolates_from_an_old_anchor() -> None:
     """A push 90 s into steady playback reports the live position, not the anchor."""
-    result = _compute(_media(0, updated_ago=90.0), is_playing=True)
-    assert 90_000 <= result <= 91_500
+    with patch("time.time", return_value=1_000.0):
+        result = _compute(_media(0, updated_ago=90.0), is_playing=True)
+    assert result == 90_000
 
 
 def test_not_playing_keeps_the_fixed_position() -> None:

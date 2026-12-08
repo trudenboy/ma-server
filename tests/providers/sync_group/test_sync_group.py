@@ -799,6 +799,12 @@ class TestDynamicLeaderSwitch:
         _protocol(member, domain).set_members = AsyncMock()  # type: ignore[method-assign]
         return sgp, leader, calls
 
+    @staticmethod
+    async def _switch(sgp: SyncGroupPlayer, old_leader_id: str) -> None:
+        """Switch the leader and let the members it released join, as set_members does."""
+        if released := await sgp._dynamic_leader_switch(old_leader_id):
+            await sgp._join_released_members(*released)
+
     @pytest.mark.parametrize("domain", HANDOVER_DOMAINS)
     async def test_dynamic_leader_switch_releases_native_followers_first(self, domain: str) -> None:
         """The members the leader holds outside the session leave it before its stream ends."""
@@ -807,8 +813,11 @@ class TestDynamicLeaderSwitch:
         _make_member(mass, "f1")
         _make_member(mass, "f2", audio=[domain], offline=[domain])
 
-        with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+        with (
+            patch.object(sgp, "update_state"),
+            patch("music_assistant.providers.sync_group.player.RELEASED_MEMBER_RETURN_TIMEOUT", 0),
+        ):
+            await self._switch(sgp, "leader")
 
         mass.players._handle_set_members.assert_awaited_once_with(
             leader, player_ids_to_remove=["f1", "f2"]
@@ -828,7 +837,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["release under leader", "step out under member"]
         mass.players._activate_output_protocol.assert_awaited_with(follower, f"{domain}_f1")
@@ -859,7 +868,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         _member_changes(_protocol(member, "airplay")).assert_not_awaited()
         assert sgp._attr_group_members == ["member", "f1"]
@@ -875,7 +884,7 @@ class TestDynamicLeaderSwitch:
         _member_changes(_protocol(member, "airplay")).side_effect = PlayerCommandFailed("no")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert "Could not add f1 to group" in caplog.text
         assert sgp.sync_leader is member
@@ -891,7 +900,7 @@ class TestDynamicLeaderSwitch:
         mass.players._handle_set_members.side_effect = TimeoutError
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["step out under member"]
         assert "Could not release" in caplog.text
@@ -905,7 +914,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["step out under member"]
         _member_changes(_protocol(member, "airplay")).assert_awaited_once_with(

@@ -1250,7 +1250,7 @@ class SonosPlayer(Player):
         # at a change of track the speaker reports the position in the next item before it
         # names that item: until it does, the position of the item it names runs on
         if not (group_parent or self)._reports_position_ahead_of_item(active_group):
-            self._attr_elapsed_time = active_group.position
+            self._attr_elapsed_time = (group_parent or self)._position_counted_on(active_group)
             self._attr_elapsed_time_last_updated = time.time()
         # parse current media
         current_media = None
@@ -1846,6 +1846,32 @@ class SonosPlayer(Player):
         # in the new load is not read as one in it
         return self.from_current_load(named_item_id)
 
+    def _position_counted_on(self, group: SonosGroup) -> float:
+        """
+        Return the position a group reports, run on where the speaker starts its count anew.
+
+        In a radio station or live source from its stream url, the speaker starts its count at 0
+        again at every new title in the stream: what it played before is added. Any other
+        position is returned as reported.
+
+        :param group: The group this player coordinates, as a connection reports it.
+        """
+        position = group.position
+        if self._stream_url_offset is None:
+            return position
+        if group.playback_state != SonosPlayBackState.PLAYBACK_STATE_PLAYING:
+            # only a jump back while the speaker plays on is a restart: a load, a pause and a
+            # stall pass through another state
+            self._stream_url_last_position = None
+            return position + self._stream_url_offset
+        now = time.time()
+        if (last := self._stream_url_last_position) is not None:
+            counted_to = last[0] + now - last[1]
+            if position < counted_to - STREAM_COUNT_RESTART_JUMP:
+                self._stream_url_offset += counted_to - position
+        self._stream_url_last_position = (position, now)
+        return position + self._stream_url_offset
+
     def _paused_in_place(self, group: SonosGroup) -> bool:
         """
         Return whether a group that reports PAUSED was paused in what it resumes by itself.
@@ -1972,6 +1998,7 @@ class SonosPlayer(Player):
         self.group_queue_id = None
         self._flow_queue_id = None
         self._taken_over_item_id = None
+        self._stream_url_offset = None
 
     def _moved_queue_id(self) -> str | None:
         """Return the queue this player serves, or released on an eviction just before."""
@@ -2473,12 +2500,14 @@ class SonosPlayer(Player):
             raise
         if flow_queue_id and not self._bind_loaded_session(flow_queue_id):
             return
+        if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+            self._stream_url_offset, self._stream_url_last_position = 0.0, None
         self._bind_loaded_stream(media)
-        # same post-success sweep as the cloud-queue branch: a forced-flow queue
-        # (overlay) streams through here and its replaced session's response must
+        # same post-success sweep as the cloud-queue branch: a queue in flow mode
+        # streams through here and its replaced session's response must
         # die now that the speaker accepted the new stream
         if media.source_id and media.queue_session_id:
-            self.mass.streams.close_superseded_item_streams(media.source_id, media.queue_session_id)
+            self.mass.streams.close_superseded_streams(media.source_id, media.queue_session_id)
 
     async def _player_media_for_speaker(
         self, queue_item: QueueItem, queue_index: int

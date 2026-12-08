@@ -97,7 +97,7 @@ from music_assistant.constants import (
     HIDDEN_ANNOUNCE_VOLUME_CONFIG_ENTRIES,
 )
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
+from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import MEDIA_IDENTITY_KEYS, Player, PlayerMedia
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError

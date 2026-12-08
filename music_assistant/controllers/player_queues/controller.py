@@ -87,6 +87,7 @@ from music_assistant.controllers.player_queues.constants import (
     LOST_FLOW_RESTART_LIMIT,
     LOST_FLOW_RESTART_WINDOW,
     PLAYBACK_START_TIMEOUT,
+    PLAYED_OUT_MARGIN,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     SKIP_END_MARGIN,
@@ -842,7 +843,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param shuffle: Turn the queue's shuffle on or off along with this command, for any
             option; a dynamic source (an always-on smart mix) stays shuffled. Omit to follow the
             queue's own shuffle setting, which playing or replacing media with an order of its
-            own (album, podcast, episode, audiobook, audio source) switches off; the first item
+            own (album, podcast, episode, audiobook) switches off; the first item
             of a batch decides for the whole batch. A play next batch keeps its own order unless
             this is True.
         :param sort_field: Play an album or playlist in the order its tracks listing shows for

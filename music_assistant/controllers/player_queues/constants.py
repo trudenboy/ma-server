@@ -8,7 +8,7 @@ from music_assistant_models.enums import AlbumType, MediaType
 
 from music_assistant.controllers.streams.constants import (
     BUFFER_INACTIVITY_TIMEOUT,
-    FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
+    STREAM_MAX_LEAD_OUT_SECONDS,
 )
 
 from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
@@ -166,7 +166,7 @@ FLOW_PLAYED_OUT_MARGIN = 0.5
 # Longest wait, in seconds, for a player to go idle once its flow stream ran out of items. It
 # keeps playing the audio it buffered, which a held-open stream lets it do for up to the maximum
 # lead-out; the extra minute covers its idle report after the connection closes.
-FLOW_PLAYOUT_IDLE_TIMEOUT = FLOW_STREAM_MAX_LEAD_OUT_SECONDS + 60
+FLOW_PLAYOUT_IDLE_TIMEOUT = STREAM_MAX_LEAD_OUT_SECONDS + 60
 
 # A queue restarts a flow stream its player lost at most this many times within the window (in
 # seconds), so a player that keeps losing its stream does not restart playback over and over.

@@ -472,7 +472,7 @@ async def test_a_successful_load_releases_the_replaced_sessions_streams() -> Non
             )
         )
 
-    close_stale = cast("MagicMock", player.mass.streams.close_superseded_item_streams)
+    close_stale = cast("MagicMock", player.mass.streams.close_superseded_streams)
     close_stale.assert_called_once_with(QUEUE_ID, "session-2")
 
 
@@ -499,7 +499,7 @@ async def test_a_forced_flow_load_also_releases_the_replaced_sessions_streams() 
         )
 
     client.player.group.play_stream_url.assert_awaited_once()
-    close_stale = cast("MagicMock", player.mass.streams.close_superseded_item_streams)
+    close_stale = cast("MagicMock", player.mass.streams.close_superseded_streams)
     close_stale.assert_called_once_with(QUEUE_ID, "session-2")
 
 
@@ -526,7 +526,7 @@ async def test_a_failed_forced_flow_load_keeps_the_old_sessions_streams_alive() 
                 )
             )
 
-    cast("MagicMock", player.mass.streams.close_superseded_item_streams).assert_not_called()
+    cast("MagicMock", player.mass.streams.close_superseded_streams).assert_not_called()
 
 
 async def test_a_failed_load_keeps_the_old_sessions_streams_alive() -> None:
@@ -550,7 +550,7 @@ async def test_a_failed_load_keeps_the_old_sessions_streams_alive() -> None:
                 )
             )
 
-    cast("MagicMock", player.mass.streams.close_superseded_item_streams).assert_not_called()
+    cast("MagicMock", player.mass.streams.close_superseded_streams).assert_not_called()
 
 
 async def test_a_reload_of_the_same_item_gets_a_fresh_wire_id() -> None:

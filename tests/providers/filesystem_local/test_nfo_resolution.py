@@ -15,6 +15,7 @@ from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.providers.filesystem_local import _ONDEMAND_NFO_ITEMS, LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.helpers import FileSystemItem
+from music_assistant.providers.filesystem_local.missing_tags import AlbumTracks
 
 INSTANCE_ID = "filesystem_local--test"
 ALBUM_MBID = "11111111-1111-1111-1111-111111111111"
@@ -1948,7 +1949,7 @@ async def test_parse_album_relaxed_match_never_trusts_a_folder_the_nfo_tier_reje
 # --- missing ALBUMARTIST tag with the folder-name fallback -----------------------------
 
 
-def _missing_album_artist_provider(nfo_data: bytes, fallback_action: str) -> Any:
+def _missing_album_artist_provider(nfo_data: bytes) -> Any:
     """Build a provider where "Artist/My Album/album.nfo" holds the given data."""
     provider = _provider()
     provider.manifest = MagicMock(domain="filesystem_local")
@@ -1957,7 +1958,7 @@ def _missing_album_artist_provider(nfo_data: bytes, fallback_action: str) -> Any
     provider.cache.get = AsyncMock(return_value=None)
     provider.cache.set = AsyncMock()
     provider._resolve_artists_with_mbids = AsyncMock(return_value=[])
-    provider.config.get_value = MagicMock(return_value=fallback_action)
+    provider._album_tracks = AlbumTracks(provider)
     provider._parse_artist = AsyncMock(
         side_effect=lambda name, **_kw: Artist(
             item_id=name, provider=INSTANCE_ID, name=name, provider_mappings=set()
@@ -1980,6 +1981,9 @@ def _missing_album_artist_tags() -> Any:
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        disc=None,
+        track=None,
+        is_compilation=False,
     )
 
 

@@ -6,6 +6,7 @@ import contextlib
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from functools import partial
 from itertools import groupby
 from time import time
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -50,12 +51,15 @@ from music_assistant.controllers.music.constants import (
 from music_assistant.controllers.music.helpers import (
     copy_search_providers,
     fill_track_from_recording,
+    mappings_within_sources,
     metadata_for_update,
     provider_mappings_for_update,
+    provider_mappings_from_urls,
     search_name_match_clause,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     AlbumMatchEvidence,
@@ -878,9 +882,7 @@ class AlbumsController(MediaControllerBase[Album]):
         # the links MusicBrainz keeps name the album on the other providers outright, so
         # those providers are linked first and only the remaining ones are searched
         if musicbrainz := self._musicbrainz_link_provider():
-            cur_provider_domains |= await self._link_musicbrainz_entity(
-                db_album, lambda: musicbrainz.resolve_release(db_album)
-            )
+            cur_provider_domains |= await self._link_musicbrainz_release(db_album, musicbrainz)
         for provider in self.mass.music.providers:
             if provider.domain in cur_provider_domains:
                 continue
@@ -915,11 +917,14 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         if not album.artists:
             return False
+        providers = copy_search_providers(
+            self.mass.music.providers, MediaType.ALBUM, album.provider_mappings, allowed, preferred
+        )
+        if await self._link_musicbrainz_copy(album, providers):
+            return True
         # resolve the album's tracklist at most once for all the services searched
         base_tracks_memo = _BaseTracksMemo()
-        for provider in copy_search_providers(
-            self.mass.music.providers, MediaType.ALBUM, album.provider_mappings, allowed, preferred
-        ):
+        for provider in providers:
             cache_key = f"{album.uri}.{provider.instance_id}"
             if await self.mass.cache.get(
                 cache_key,
@@ -1232,7 +1237,10 @@ class AlbumsController(MediaControllerBase[Album]):
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:
             with self._musicbrainz_request():
-                release = await musicbrainz.get_release_details(release_id)
+                async with musicbrainz.aggregate_answer(
+                    MediaType.ALBUM, AggregateEvidence(mbid=release_id)
+                ):
+                    release = await musicbrainz.get_release_details(release_id)
         except InvalidDataError as err:
             self.logger.debug("Release %s could not be looked up: %s", release_id, err)
             return None

@@ -9,11 +9,11 @@ queue no longer plays it.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import web
@@ -32,6 +32,8 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer, BufferUser
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.controllers.streams.live_sources import LiveSources
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.stream_slot_rig import (
@@ -51,6 +53,8 @@ from tests.controllers.streams.stream_slot_rig import (
 if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
+pytestmark = pytest.mark.usefixtures("encoder_bypassed")
+
 PLAYER_ID = "player1"
 ENDINGS = ("normal end", "disconnect", "error", "cancellation")
 # the names the stream route's controller leaves a mock in these tests, and why
@@ -58,7 +62,7 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the queue has no crossfade",
     "serves_as_file": "the speaker gets a stream, not a file",
     "_select_item_crossfade_mode": "not exercised by these tests yet",
-    "_mark_served_to_end": "not exercised by these tests yet",
+    "_queue_stream_requests.mark_served_to_end": "not exercised by these tests yet",
     "_update_audio_processing_context": "not exercised by these tests yet",
 }
 
@@ -793,16 +797,6 @@ class _Connection:
             raise ConnectionResetError("Cannot write to closing transport")
 
 
-@pytest.fixture(autouse=True)
-def _passthrough_encoder() -> Iterator[None]:
-    """Hand the item audio to the speaker as it comes, without an encoder in between."""
-    with patch(
-        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
-        side_effect=lambda audio_input, **_kwargs: audio_input,
-    ):
-        yield
-
-
 def _start_request(
     rig: SlotRig, queue_item: QueueItem
 ) -> tuple[asyncio.Task[web.StreamResponse], _Connection]:
@@ -826,8 +820,6 @@ def _start_request(
     ctrl = real_streams_controller(rig.mass, rig.audio, ROUTE_STUBS)
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
-    ctrl._open_item_streams = {}
-    ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.serves_as_file.return_value = False
@@ -866,9 +858,10 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl.audio = rig.audio
     ctrl.logger = Mock()
     ctrl._active_output_streams = 0
-    ctrl._items_served_to_end = {}
+    ctrl._queue_stream_requests = QueueStreamRequests(ctrl)
     ctrl._boundary_mix_owners = {}
-    ctrl._get_live_audio_source_session = Mock(return_value=None)
+    ctrl._live_sources = LiveSources(ctrl)
+    ctrl._live_sources.get_live_audio_source_session = Mock(return_value=None)
     ctrl._update_audio_processing_context = Mock()
     media = PlayerMedia(
         uri=queue_item.uri,

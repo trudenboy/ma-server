@@ -30,6 +30,7 @@ from music_assistant.providers.squeezelite.constants import (
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     DEFAULT_PLAYER_VOLUME,
+    PLAYER_ARTWORK_SIZE,
     REPEATMODE_MAP,
 )
 from music_assistant.providers.squeezelite.constants import (
