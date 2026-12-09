@@ -393,6 +393,7 @@ async def test_play_media_resets_elapsed_anchor() -> None:
     player._attr_elapsed_time_last_updated = time.time() - 4
     mass.streams.resolve_stream_url = AsyncMock(return_value="http://127.0.0.1:8097/x.flac")
 
+    started = time.time()
     with (
         patch.object(SqueezelitePlayer, "synced_to", new_callable=PropertyMock, return_value=None),
         patch.object(
@@ -408,7 +409,7 @@ async def test_play_media_resets_elapsed_anchor() -> None:
         )
 
     assert player._attr_elapsed_time == 0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_play_media_drops_heartbeat_from_before_the_flush() -> None:

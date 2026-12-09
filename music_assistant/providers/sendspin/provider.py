@@ -476,6 +476,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                     self._unencrypted_clients.add(client_id)
                 else:
                     self._unencrypted_clients.discard(client_id)
+                connection = client.connection if client is not None else None
+                if connection is not None and not connection.is_server_initiated:
+                    # a browser or app player comes in through the webserver, which binds the
+                    # player to the API connections of that browser or app
+                    self.mass.webserver.bind_forwarded_sendspin_player(
+                        connection.websocket_connection.get_extra_info("peername"), client_id
+                    )
                 self._set_held_elsewhere(client_id, held=False)
                 # A reconnect within aiosendspin's cleanup delay reuses the player, and this
                 # event fires before the new connection's roles are attached.

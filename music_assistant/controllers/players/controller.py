@@ -400,7 +400,7 @@ class PlayerController(
 
     @property
     def providers(self) -> list[PlayerProvider]:
-        """Return all loaded/running MusicProviders."""
+        """Return all loaded/running PlayerProviders."""
         return cast("list[PlayerProvider]", self.mass.get_providers(ProviderType.PLAYER))
 
     def iter_players(

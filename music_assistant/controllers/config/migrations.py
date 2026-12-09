@@ -27,6 +27,8 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -68,6 +70,8 @@ from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
 )

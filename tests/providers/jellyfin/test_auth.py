@@ -48,10 +48,10 @@ async def jellyfin_provider(mass: MusicAssistant) -> JellyfinProvider:
     return provider
 
 
-async def test_get_stream_details_normalizes_legacy_audio_url(
+async def test_get_stream_details_streams_the_original_file(
     jellyfin_provider: JellyfinProvider,
 ) -> None:
-    """Return normalized stream details for legacy Jellyfin audio URLs."""
+    """Stream the original file through Jellyfin's static audio stream."""
     client = cast("mock.Mock", jellyfin_provider._client)
     track = _track_payload("track-1")
     client.get_track.return_value = track
@@ -64,8 +64,7 @@ async def test_get_stream_details_normalizes_legacy_audio_url(
 
     assert details.item_id == "track-1"
     assert details.path == (
-        "https://jellyfin.example.com/emby/Items/track-1/stream.mp3"
-        "?static=true&apiKey=a%2Fb%3D&foo=bar#cover"
+        "https://jellyfin.example.com/Audio/track-1/stream?static=true&apiKey=CURRENT_TOKEN"
     )
     assert details.stream_type is StreamType.HTTP
     assert details.can_seek is True

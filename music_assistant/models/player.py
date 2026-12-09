@@ -138,7 +138,6 @@ _CONTROL_PRIORITY = {"chromecast": 0, "dlna": 1, "airplay": 2, "sendspin": 3}
 # typically). Chromecast and DLNA usually have good user-configured names, AirPlay also
 # provides sensible names, Squeezelite and Sendspin may use MAC addresses or technical ids.
 _NAME_PRIORITY = {"chromecast": 1, "airplay": 2, "dlna": 3, "squeezelite": 4, "sendspin": 5}
-_TECHNICAL_NAME_PREFIXES = ("ap_", "cc_", "dlna_", "sq_", "sendspin_", "universal_")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1890,7 +1889,7 @@ class Player:
     @property
     def initialized(self) -> asyncio.Event:
         """
-        Return if the player is initialized.
+        Return the event that is set once the player is initialized.
 
         Used by player controller to indicate that the player was published.
         """
@@ -2624,7 +2623,7 @@ class Player:
         self._state_dirty = False
         self._input_snapshot = new_snapshot
         self._input_anchors = {
-            protocol_id: _position_anchor(protocol)
+            protocol_id: position_anchor(protocol)
             for protocol_id, protocol in self._protocols.items()
         }
         # read once: every protocol is asked for it
@@ -4166,11 +4165,10 @@ class Player:
     @property
     def stop_called(self) -> bool:
         """
-        Return True if the STOP command was called on the player.
+        Return whether the player stopped since it last started playing.
 
-        This is used to differentiate between a user-initiated stop
-        and a natural end of playback (e.g. end of track/queue).
-        mainly for debugging/logging purposes by the streams controller.
+        True after a STOP command and after every change to idle, a natural end of
+        playback included, until the player plays again.
         """
         return self._stop_called
 
@@ -4798,7 +4796,7 @@ class Player:
         probe = self._probe_synced_to
         return (
             tuple(
-                (protocol_id, _protocol_inputs(protocol, probe[protocol_id]))
+                (protocol_id, protocol_inputs(protocol, probe[protocol_id]))
                 for protocol_id, protocol in self._protocols.items()
             ),
             extra_data.get(ATTR_FAKE_POWER),
@@ -4820,10 +4818,10 @@ class Player:
             if (prev := prev_anchors.get(protocol_id)) is None:
                 return True
             prev_player_anchor, prev_media_anchor, prev_playing = prev
-            new_player_anchor, new_media_anchor, playing = _position_anchor(protocol)
-            if _anchor_moved(
+            new_player_anchor, new_media_anchor, playing = position_anchor(protocol)
+            if anchor_moved(
                 prev_player_anchor, new_player_anchor, prev_playing, playing
-            ) or _anchor_moved(prev_media_anchor, new_media_anchor, prev_playing, playing):
+            ) or anchor_moved(prev_media_anchor, new_media_anchor, prev_playing, playing):
                 return True
         return False
 
@@ -4844,8 +4842,8 @@ class Player:
         :param prev_state: The state the player had before the current one.
         :param reachable: Whether a protocol that renders audio reaches the device.
         """
-        prev_fingerprint = self._state_fingerprint or _state_fingerprint(prev_state)
-        new_fingerprint = _state_fingerprint(self._state)
+        prev_fingerprint = self._state_fingerprint or state_fingerprint(prev_state)
+        new_fingerprint = state_fingerprint(self._state)
         # not part of the state: whether the device can be reached, which its availability
         # does not tell for a player that is switched off at its power control
         new_fingerprint[ATTR_REACHABLE] = reachable
@@ -4876,9 +4874,9 @@ class Player:
         """
         own_protocol = self._own_protocol
         own = (
-            _protocol_snapshot(self.player_id, own_protocol, own_protocol.synced_to)
+            protocol_snapshot(self.player_id, own_protocol, own_protocol.synced_to)
             if own_protocol is not None
-            else _absent_protocol_snapshot(self.player_id, self._missing_provider_reason())
+            else absent_protocol_snapshot(self.player_id, self._missing_provider_reason())
         )
         own.source_list = self._resolve_input_owners(own.source_list)
         peers: dict[str, PeerSnapshot] = {}
@@ -5032,7 +5030,7 @@ class Player:
         active_protocol: ProtocolSnapshot | None = None
         linked: list[ProtocolSnapshot] = []
         for protocol in self._audio_protocols:
-            snapshot = _protocol_snapshot(
+            snapshot = protocol_snapshot(
                 self.player_id, protocol, protocol.synced_to if probe_synced_to else None
             )
             linked.append(snapshot)
@@ -5324,7 +5322,7 @@ class Player:
         volume_control = self._volume_control
         level = self._reported_volume_level(volume_control)
         if self._applies_held_volume(PlayerFeature.VOLUME_SET, volume_control):
-            return _quieter_level(self._held_volume[PlayerFeature.VOLUME_SET], level)
+            return quieter_level(self._held_volume[PlayerFeature.VOLUME_SET], level)
         return level
 
     def _reported_volume_level(self, volume_control: str) -> int | None:
@@ -5351,7 +5349,7 @@ class Player:
         mute_control = self._mute_control
         muted = self._reported_mute_state(mute_control)
         if self._applies_held_volume(PlayerFeature.VOLUME_MUTE, mute_control):
-            return _quieter_mute(self._held_volume[PlayerFeature.VOLUME_MUTE], muted)
+            return quieter_mute(self._held_volume[PlayerFeature.VOLUME_MUTE], muted)
         return muted
 
     def _reported_mute_state(self, mute_control: str) -> bool | None:

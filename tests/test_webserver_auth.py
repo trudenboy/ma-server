@@ -64,6 +64,9 @@ from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
 from tests.common import set_music_source_access
 
+# the port of every stub websocket connection, so that one from the address the stub gateway
+# dials from is the gateway's own connection
+CLIENT_PORT = 54321
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
