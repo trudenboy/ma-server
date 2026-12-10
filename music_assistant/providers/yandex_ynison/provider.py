@@ -1654,7 +1654,7 @@ class YandexYnisonProvider(PluginProvider):
         # player that consumed the stream, which is not what holds the source session
         owner_player_id = self._playback.owner_player_id
         source_session = (
-            self.mass.players.get_audio_source_session(owner_player_id) if owner_player_id else None
+            self.mass.players.audio_sources.get(owner_player_id) if owner_player_id else None
         )
         self._playback.reset()
         self._last_volume_sent = None
@@ -1897,7 +1897,7 @@ class YandexYnisonProvider(PluginProvider):
         # source to be selected again.
         if not self._playback.owner_player_id:
             return
-        self.mass.players.refresh_source(self._playback.owner_player_id, self._audio_source)
+        self.mass.players.audio_sources.refresh(self._playback.owner_player_id, self._audio_source)
 
     def _remember_and_publish_source_options(self, queue: dict[str, Any]) -> None:
         """Store Ynison queue options and mirror them to the active source session."""
@@ -1908,7 +1908,7 @@ class YandexYnisonProvider(PluginProvider):
 
     def _publish_source_options(self, owner_player_id: str) -> None:
         """Publish the last Ynison ordering options to one claimed source session."""
-        self.mass.players.update_source_options(
+        self.mass.players.audio_sources.update_options(
             owner_player_id,
             AUDIO_SOURCE_ID,
             self.instance_id,

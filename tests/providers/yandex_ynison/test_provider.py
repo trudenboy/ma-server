@@ -124,7 +124,7 @@ except ImportError:
             "iter_protocols",
         ):
             setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
-        players.get_audio_source_session = MagicMock(return_value=None)
+        players.audio_sources.get = MagicMock(return_value=None)
         players.is_live_audio_source = MagicMock(return_value=False)
         players.get_player_control = MagicMock(return_value=None)
         players.player_controls = MagicMock(return_value=[])
@@ -325,9 +325,7 @@ def _make_mock_mass() -> MagicMock:
     mass.players.cmd_play = AsyncMock()
     mass.players.cmd_volume_set = AsyncMock()
     mass.players.trigger_player_update = MagicMock()
-    mass.players.get_audio_source_session.return_value = MagicMock(
-        playback_session_id="playback-session"
-    )
+    mass.players.audio_sources.get.return_value = MagicMock(playback_session_id="playback-session")
 
     # Player queues
     mass.player_queues.play_media = AsyncMock()
@@ -692,7 +690,7 @@ class TestSourceSelection:
 
         await provider.on_source_selected("main", "new-player", "new-player", "session_1")
 
-        provider.mass.players.update_source_options.assert_called_once_with(
+        provider.mass.players.audio_sources.update_options.assert_called_once_with(
             "new-player",
             AUDIO_SOURCE_ID,
             provider.instance_id,
@@ -884,9 +882,7 @@ class TestClearActivePlayer:
         provider = _make_provider()
         provider._playback.consumer_player_id = "some-player"
         provider._playback.owner_player_id = "some-player"
-        provider.mass.players.get_audio_source_session.return_value.playback_session_id = (
-            "generation-7"
-        )
+        provider.mass.players.audio_sources.get.return_value.playback_session_id = "generation-7"
 
         provider._clear_active_player()
 
@@ -928,7 +924,7 @@ class TestClearActivePlayer:
         provider = _make_provider()
         provider._playback.consumer_player_id = "some-player"
         provider._playback.owner_player_id = "some-player"
-        provider.mass.players.get_audio_source_session.return_value = None
+        provider.mass.players.audio_sources.get.return_value = None
 
         provider._clear_active_player()
 
@@ -1030,7 +1026,7 @@ class TestYnisonStateHandling:
 
         await provider._handle_ynison_state(state)
 
-        provider.mass.players.update_source_options.assert_called_once_with(
+        provider.mass.players.audio_sources.update_options.assert_called_once_with(
             "player1",
             AUDIO_SOURCE_ID,
             provider.instance_id,
@@ -1057,7 +1053,7 @@ class TestYnisonStateHandling:
 
         await provider._handle_ynison_state(state)
 
-        provider.mass.players.update_source_options.assert_called_once_with(
+        provider.mass.players.audio_sources.update_options.assert_called_once_with(
             "player1",
             AUDIO_SOURCE_ID,
             provider.instance_id,
@@ -1082,7 +1078,7 @@ class TestYnisonStateHandling:
 
         await provider._handle_ynison_state(state)
 
-        provider.mass.players.update_source_options.assert_not_called()
+        provider.mass.players.audio_sources.update_options.assert_not_called()
 
     async def test_clears_on_device_switch(self) -> None:
         """Clears active player when device switches away."""
@@ -4483,7 +4479,7 @@ class TestUpdateSourceCapabilitiesRefresh:
         # Linked yandex_music provider available → capabilities ON
         provider._yandex_provider = MagicMock()
         provider._playback.owner_player_id = "player1"
-        provider.mass.players.refresh_source = MagicMock()
+        provider.mass.players.audio_sources.refresh = MagicMock()
         return provider
 
     def test_a_capability_flip_refreshes_the_session(self) -> None:
@@ -4497,8 +4493,8 @@ class TestUpdateSourceCapabilitiesRefresh:
 
         provider._update_source_capabilities()
 
-        provider.mass.players.refresh_source.assert_called_once()
-        player_id, source = provider.mass.players.refresh_source.call_args.args
+        provider.mass.players.audio_sources.refresh.assert_called_once()
+        player_id, source = provider.mass.players.audio_sources.refresh.call_args.args
         assert player_id == "player1"
         assert isinstance(source, AudioSource)
         assert source.can_play_pause is True
@@ -4514,7 +4510,7 @@ class TestUpdateSourceCapabilitiesRefresh:
 
         provider._update_source_capabilities()
 
-        provider.mass.players.refresh_source.assert_not_called()
+        provider.mass.players.audio_sources.refresh.assert_not_called()
 
     def test_the_source_is_still_rebuilt_when_no_player_is_using_it(self) -> None:
         """The provider's own copy is updated regardless, ready for the next selection."""
