@@ -72,8 +72,8 @@ from music_assistant.constants import (
     CONF_PROTOCOL_DEFAULTS,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
+    OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
-    PROTOCOL_PRIORITY,
     SETUP_REASON_PROVIDER_NOT_INSTALLED,
 )
 from music_assistant.helpers.player import get_default_player_icon
@@ -89,6 +89,7 @@ from music_assistant.models.player_inputs import (
     state_fingerprint,
 )
 from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_provider import DEFAULT_PROTOCOL_PRIORITY
 from music_assistant.models.player_state import (
     GroupSnapshot,
     PeerSnapshot,
@@ -115,7 +116,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamMetadata
 
     from music_assistant import MusicAssistant
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -804,14 +805,14 @@ class Player:
         # as we're explicitly setting it now
         self.mass.cancel_task(f"clear_active_protocol_{self.player_id}")
         if self._own_protocol is not None and protocol_id == self._own_protocol.protocol_id:
-            protocol_id = "native"  # Normalize to "native" for the native protocol
+            protocol_id = OUTPUT_PROTOCOL_NATIVE  # Normalize to "native" for the native protocol
         if protocol_id:
             self._last_output_protocol = protocol_id
         if self._active_output_protocol == protocol_id:
             return  # No change
         if protocol_id:
             protocol_name = protocol_id
-            if protocol_id == "native":
+            if protocol_id == OUTPUT_PROTOCOL_NATIVE:
                 protocol_name = "Native"
             elif protocol := self._protocols.get(protocol_id):
                 protocol_name = protocol.provider.name
@@ -886,7 +887,7 @@ class Player:
 
         :param output_protocol_id: Id of the output: "native" or the id of a protocol.
         """
-        if output_protocol_id == "native":
+        if output_protocol_id == OUTPUT_PROTOCOL_NATIVE:
             own = self._own_protocol
             return own if own and PlayerFeature.PLAY_MEDIA in own.supported_features else None
         return self._protocols.get(output_protocol_id)
@@ -902,7 +903,7 @@ class Player:
         active_protocol = self._active_output_protocol
         if (
             active_protocol
-            and active_protocol != "native"
+            and active_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(active_protocol))
         ):
             return protocol
@@ -1154,7 +1155,7 @@ class Player:
         own = self._own_protocol
         removed_ids = {protocol_id}
         if own is not None and own.protocol_id == protocol_id:
-            removed_ids.add("native")
+            removed_ids.add(OUTPUT_PROTOCOL_NATIVE)
         if self._active_output_protocol in removed_ids:
             self._active_output_protocol = None
         if self._last_output_protocol in removed_ids:
@@ -1549,7 +1550,7 @@ class Player:
             if PlayerFeature.PLAY_MEDIA in own.supported_features:
                 result.append(
                     OutputProtocol(
-                        output_protocol_id="native",
+                        output_protocol_id=OUTPUT_PROTOCOL_NATIVE,
                         name=own.provider.name,
                         protocol_domain=own.provider.domain,
                         priority=0,  # Native is always highest priority
@@ -1558,16 +1559,15 @@ class Player:
                     )
                 )
             elif (
-                own.provider.domain in PROTOCOL_PRIORITY
-                and PlayerFeature.SET_MEMBERS in own.supported_features
-            ):
-                # The own protocol is itself of a known protocol domain.
+                own_priority := _provider_protocol_priority(own.provider)
+            ) is not None and PlayerFeature.SET_MEMBERS in own.supported_features:
+                # The own protocol is itself of a provider that ranks as output protocol.
                 result.append(
                     OutputProtocol(
                         output_protocol_id=own.protocol_id,
                         name=own.provider.name,
                         protocol_domain=own.provider.domain,
-                        priority=PROTOCOL_PRIORITY[own.provider.domain],
+                        priority=own_priority,
                         available=own.available_for_playback,
                         is_native=True,
                     )
@@ -1597,17 +1597,22 @@ class Player:
             provider_id = stored.get("provider") or ""
             protocol_domain = provider_id.split("--")[0] if provider_id else "unknown"
             is_native = stored.get("role") == ProtocolRole.NATIVE
+            priority = _provider_protocol_priority(
+                self.mass.get_provider(provider_id) if provider_id else None
+            )
             # resolve the persisted derived-transport edge (if any) so derived
             # outputs keep their base reference even while not attached
             derived_from = (stored.get("values") or {}).get(CONF_UNDERLYING_PLAYER_ID)
             if derived_from and own is not None and derived_from == own.protocol_id:
-                derived_from = "native"
+                derived_from = OUTPUT_PROTOCOL_NATIVE
             result.append(
                 OutputProtocol(
-                    output_protocol_id="native" if is_native else protocol_id,
+                    output_protocol_id=OUTPUT_PROTOCOL_NATIVE if is_native else protocol_id,
                     name=protocol_domain.title(),
                     protocol_domain=protocol_domain,
-                    priority=0 if is_native else PROTOCOL_PRIORITY.get(protocol_domain, 100),
+                    priority=0
+                    if is_native
+                    else (DEFAULT_PROTOCOL_PRIORITY if priority is None else priority),
                     available=False,  # Protocols that are not attached are not available
                     is_native=is_native,
                     derived_from=None if is_native else derived_from,
@@ -1631,22 +1636,28 @@ class Player:
             ),
             None,
         )
+        priorities = {
+            protocol_id: priority
+            if (priority := _provider_protocol_priority(protocol.provider)) is not None
+            else DEFAULT_PROTOCOL_PRIORITY
+            for protocol_id, protocol in self._protocols.items()
+        }
         self._audio_protocols = sorted(
             (
                 protocol
                 for protocol_id, protocol in self._protocols.items()
                 if self._roles[protocol_id] not in OWN_PROTOCOL_ROLES
             ),
-            key=lambda protocol: PROTOCOL_PRIORITY.get(protocol.provider.domain, 100),
+            key=lambda protocol: priorities[protocol.protocol_id],
         )
         own_id = self._own_protocol.protocol_id if self._own_protocol else None
         self._linked_protocols = [
             LinkedOutputProtocol(
                 output_protocol_id=protocol.protocol_id,
                 protocol_domain=protocol.provider.domain,
-                priority=PROTOCOL_PRIORITY.get(protocol.provider.domain, 100),
+                priority=priorities[protocol.protocol_id],
                 derived_from=(
-                    "native"
+                    OUTPUT_PROTOCOL_NATIVE
                     if (underlying_id := protocol.underlying_protocol_id)
                     and underlying_id == own_id
                     else underlying_id
@@ -1855,7 +1866,7 @@ class Player:
         active_protocol = self._active_output_protocol
         if (
             active_protocol
-            and active_protocol != "native"
+            and active_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(active_protocol))
             and protocol.available_for_playback
             and feature in protocol.supported_features
@@ -1886,7 +1897,7 @@ class Player:
         preferred_conf = self.mass.config.get_player_value(
             self.player_id, CONF_PREFERRED_OUTPUT_PROTOCOL
         )
-        if preferred_conf and preferred_conf not in ("auto", "native"):
+        if preferred_conf and preferred_conf not in ("auto", OUTPUT_PROTOCOL_NATIVE):
             preferred = self._commandable_protocol(str(preferred_conf))
             if (
                 preferred is not None
@@ -1917,7 +1928,7 @@ class Player:
             return control
         # Availability is not checked - the named output is the one about to render.
         if (
-            output_protocol_id != "native"
+            output_protocol_id != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(output_protocol_id))
             and protocol is not self._own_protocol
             and feature in protocol.supported_features
@@ -2128,7 +2139,7 @@ class Player:
             for protocol in self._audio_protocols:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
-        session = self.mass.players.get_audio_source_session(self.player_id)
+        session = self.mass.players.audio_sources.get(self.player_id)
         session_owner = self._shown_source_owner(session)
         followed_sessions = self._collect_followed_sessions(groups, synced_to)
         standing_sources = self._collect_standing_sources()
@@ -2354,7 +2365,7 @@ class Player:
             if (
                 parent_id
                 and parent_id != self.player_id
-                and (session := self.mass.players.get_audio_source_session(parent_id))
+                and (session := self.mass.players.audio_sources.get(parent_id))
             ):
                 sessions[parent_id] = session
         return sessions
@@ -2622,7 +2633,7 @@ class Player:
             playback_state != PlaybackState.PAUSED
             # while an output protocol renders the audio, MA owns playback and the
             # source the device reports for itself is overruled anyway
-            or self._active_output_protocol not in (None, "native")
+            or self._active_output_protocol not in (None, OUTPUT_PROTOCOL_NATIVE)
             or not self._external_source_active(own)
         ):
             self._external_pause_since = None
@@ -2650,6 +2661,13 @@ class Player:
             self.update_state,
             task_id=f"external_pause_{self.player_id}",
         )
+
+
+def _provider_protocol_priority(provider: object) -> int | None:
+    """Return the protocol priority a provider declares, None when it declares none."""
+    priority = getattr(provider, "protocol_priority", None)
+    # a mocked provider (tests) answers any attribute with a mock
+    return priority if isinstance(priority, int) and not isinstance(priority, bool) else None
 
 
 __all__ = [

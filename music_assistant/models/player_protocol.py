@@ -38,7 +38,6 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import (
     DeviceInfo,
-    OutputProtocol,
     PlayerMedia,
     PlayerOption,
     PlayerOptionValueType,
@@ -404,6 +403,16 @@ class PlayerProtocol(ABC):
         queue in flow mode.
         """
         return False
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """
+        Return if the player gets its audio as an HTTP stream from the server.
+
+        A player that is fed its audio over a protocol of its own does not get the settings
+        that only apply to HTTP streams.
+        """
+        return True
 
     @property
     @final
@@ -1273,23 +1282,6 @@ class PlayerProtocol(ABC):
             "play_media needs to be implemented when PlayerFeature.PLAY_MEDIA is set"
         )
 
-    async def on_protocol_playback(
-        self,
-        output_protocol: OutputProtocol,
-    ) -> None:
-        """
-        Handle callback when playback starts on a protocol output.
-
-        Called by the Player Controller on the native protocol of a player after
-        play_media is executed on one of its audio protocols. Allows the native
-        implementation to perform special logic when protocol playback starts.
-
-        Optional - providers can override to implement protocol-specific logic.
-
-        :param output_protocol: The OutputProtocol object containing protocol details.
-        """
-        return  # Optional callback - no-op by default
-
     def get_shared_stream(
         self, media: PlayerMedia, pcm_format: AudioFormat
     ) -> AsyncGenerator[bytes] | None:
@@ -1614,11 +1606,9 @@ class PlayerProtocol(ABC):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as err:  # noqa: BLE001 - one failing callback must not stop the others
-                self.logger.error(
-                    "Error calling on_detach callback for protocol %s: %s",
-                    self.protocol_id,
-                    err,
+            except Exception:  # one failing callback must not stop the others
+                self.logger.exception(
+                    "Error calling on_detach callback for protocol %s", self.protocol_id
                 )
 
     async def on_remove(self) -> None:
