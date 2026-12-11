@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
+    CONF_ENABLED,
     CONF_HTTP_PROFILE,
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
@@ -729,6 +730,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # artist's albums in the library.
     # TODO: remove after 2.13 release
     if _migrate_artist_catalogue_selection(data):
+        changed = True
+
+    # Switch Smart Fades off on a host below its recommended hardware, where it was set up
+    # automatically before that setup required the recommended hardware.
+    # TODO: remove after 2.13 release
+    if _migrate_smart_fades_below_recommended(data):
         changed = True
 
     return changed
@@ -1794,4 +1801,38 @@ def _migrate_artist_catalogue_selection(data: dict[str, Any]) -> bool:
         return False
     queue_values[CONF_DEFAULT_ENQUEUE_SELECT_ARTIST] = "library_album_tracks"
     LOGGER.info("Moved the artist playback selection to the tracks of the library albums")
+    return True
+
+
+def _migrate_smart_fades_below_recommended(data: dict[str, Any]) -> bool:
+    """
+    Switch Smart Fades off once on a host below its recommended hardware.
+
+    Return True when the settings changed, which includes storing the marker on the first run.
+    """
+    if data.get(CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    enabled_configs = [
+        provider_cfg
+        for provider_cfg in all_provider_configs.values()
+        if isinstance(provider_cfg, dict)
+        and provider_cfg.get("domain") == "smart_fades"
+        and provider_cfg.get(CONF_ENABLED, True)
+    ]
+    if enabled_configs and not system_meets_requirements(
+        min_memory_gb=RECOMMENDED_RAM_GB, min_cpu_cores=RECOMMENDED_CPU_CORES
+    ):
+        for provider_cfg in enabled_configs:
+            provider_cfg[CONF_ENABLED] = False
+        LOGGER.warning(
+            "Turned Smart Fades off: this system is below its recommended hardware "
+            "(%.0fGB RAM, %d CPU cores). It can be turned on again in its provider settings.",
+            RECOMMENDED_RAM_GB,
+            RECOMMENDED_CPU_CORES,
+        )
+    # stored even when nothing changed, so Smart Fades turned on again afterwards stays on
+    data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
     return True

@@ -864,6 +864,22 @@ class WiimPlayer(PlayerProtocol):
             self.logger.debug("Failed to sync position for %s: %s", self._attr_name, err)
             return
         media = self.device.current_media
+        if (
+            media is not None
+            and media.position is not None
+            and self._ma_stream_sent is not None
+            and media.uri == self._ma_stream_sent[0]
+        ):
+            # While loading our stream the device can report it at the position it last played,
+            # further than the stream can have played since we handed it over.
+            since_sent = time.monotonic() - self._ma_stream_sent[1]
+            if since_sent < POSITION_CHECK_TIMEOUT and media.position > since_sent + POSITION_SLACK:
+                self._update_ma_state_from_sdk_cache()
+                return
+            # A read that fits shows the device plays our stream, so later app seeks may run ahead.
+            # One at 0 s or at the stream's end doesn't show that yet.
+            if media.position and media.position != media.duration:
+                self._ma_stream_sent = None
         # Right after taking our stream the device briefly reports it as being at its end.
         if (
             media is not None

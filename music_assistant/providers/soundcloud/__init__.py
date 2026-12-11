@@ -102,6 +102,38 @@ DRM_PROTOCOL_MARKER = "encrypted"
 PREVIEW_CDN_HOST = "cf-preview-media.sndcdn.com"
 
 
+class _SoundcloudAPI(SoundcloudAsyncAPI):  # type: ignore[misc]
+    """Soundcloud api client that awaits a hook before every request."""
+
+    def __init__(
+        self,
+        auth_token: str,
+        client_id: str,
+        http_session: ClientSession,
+        before_request: Callable[[], Awaitable[None]],
+    ) -> None:
+        """
+        Initialize the api client.
+
+        :param auth_token: The authorization header value.
+        :param client_id: The Soundcloud client id.
+        :param http_session: The aiohttp session to send the requests with.
+        :param before_request: Coroutine function awaited before each request.
+        """
+        super().__init__(auth_token, client_id, http_session)
+        self._before_request = before_request
+
+    async def get(
+        self,
+        url: str,
+        headers: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run the hook, then send the request."""
+        await self._before_request()
+        return cast("dict[str, Any]", await super().get(url, headers=headers, params=params))
+
+
 class DrmProtectedTrackError(MediaNotFoundError):
     """Error raised when a Soundcloud track can only be played in Soundcloud's own apps."""
 
