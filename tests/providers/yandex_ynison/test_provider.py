@@ -1838,6 +1838,52 @@ class TestYnisonStateHandling:
         assert len(provider._prefetched_list) == 5
         assert provider._prefetched_list[4]["playable_id"] == "t5"
 
+    async def test_prefetch_prefers_recommended_wave_items(self) -> None:
+        """Wave prefetch appends the next recommended item, not a rotor batch."""
+        provider = _make_provider()
+        mock_ynison = _mock_ynison()
+        mock_ynison.device_id = provider._device_id
+        mock_ynison.connected = True
+        playable_list = [
+            {"playable_id": "t1", "from": "src"},
+            {"playable_id": "t2", "from": "src"},
+            {"playable_id": "t3", "from": "src"},
+            {"playable_id": "t4", "from": "src"},
+        ]
+        mock_ynison.state.active_device_id = provider._device_id
+        mock_ynison.state.player_state["player_queue"] = {
+            "current_playable_index": 2,
+            "playable_list": playable_list,
+            "entity_id": "user:onyourwave",
+            "entity_type": "RADIO",
+            "version": make_version_block(provider._device_id),
+            "queue": {
+                "wave_queue": {
+                    "recommended_playable_list": [
+                        {"playable_id": "t4", "from": "src"},
+                        {"playable_id": "t5", "from": "src"},
+                        {"playable_id": "t6", "from": "src"},
+                    ]
+                }
+            },
+        }
+        provider._ynison = mock_ynison
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock()
+
+        _stub_attr(provider.mass, "loop", asyncio.get_running_loop())
+        _stub_attr(provider.mass, "_tracked_tasks", {})
+        _stub_attr(provider.mass, "create_task", partial(MusicAssistant.create_task, provider.mass))
+
+        provider._maybe_prefetch(2, playable_list, "user:onyourwave", "RADIO")
+        assert provider._prefetch_task is not None
+        await provider._prefetch_task
+
+        provider._yandex_provider.get_rotor_station_tracks.assert_not_awaited()
+        sent_state = mock_ynison.update_player_state.await_args.kwargs["player_state"]
+        sent_ids = [item["playable_id"] for item in sent_state["player_queue"]["playable_list"]]
+        assert sent_ids == ["t1", "t2", "t3", "t4", "t5"]
+
     async def test_signal_completion_uses_prefetched(self) -> None:
         """Track completion uses pre-fetched data instead of making API call."""
         provider = _make_provider()
@@ -4177,6 +4223,32 @@ class TestActivatePlayback:
 
         assert provider._playback.consumer_player_id == "player1"
         provider.mass.create_task.assert_called()  # type: ignore[unreachable]
+
+    async def test_reuses_live_source_without_reopening_stream(self) -> None:
+        """An already-streaming source on the target is not selected again."""
+        provider = _make_provider()
+        provider._playback.consumer_player_id = None
+
+        player = MagicMock()
+        player.player_id = "player1"
+        player.display_name = "Player 1"
+        player.state.playback_state = PlaybackState.PLAYING
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        session = MagicMock()
+        session.provider_instance_id = provider.instance_id
+        session.source_id = AUDIO_SOURCE_ID
+        session.stream_session_id = "stream-token"
+        session.paused = False
+        provider.mass.players.audio_sources.get.return_value = session
+
+        play_media_calls = _arm_play_media_recorder(provider)
+        await provider._activate_playback(_make_ynison_state(progress_ms=10_000, paused=False))
+        await asyncio.sleep(0)
+
+        assert play_media_calls == []
+        assert provider._playback.consumer_player_id == "player1"
 
     async def test_unpause_after_external_pause_fires_play_media(self) -> None:
         """

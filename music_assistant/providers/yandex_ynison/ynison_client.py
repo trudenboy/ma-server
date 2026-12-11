@@ -1137,6 +1137,13 @@ class YnisonClient:
                 and duration_ms == watermark.duration_ms
                 and status.get("paused") is watermark.paused
             ):
+                baseline = self._status_baseline
+                if baseline is not None and baseline.is_repeated_by(status, self.device_id):
+                    # The newest known status is this very send, so the echo
+                    # carries current progress; adopt it into state instead of
+                    # leaving the retained (older) position behind. Older
+                    # heartbeats after a newer peer status stay suppressed.
+                    return True, False
                 return True, True
         return False, False
 
@@ -1550,7 +1557,6 @@ class YnisonClient:
         new_index = queue.get("current_playable_index", -1)
         queue_len = len(queue.get("playable_list", []))
         entity_type = queue.get("entity_type", "")
-
         item_changed = self.state.current_item_navigated or (
             (old_track != new_track or old_index != new_index) and not self.state.current_item_kept
         )
