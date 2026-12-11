@@ -105,6 +105,7 @@ uv>=0.8.0
 websocket-client==1.9.2
 wiim==0.4.1
 xmltodict==1.0.4
+ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
 yandex-music[async]==3.2.3
