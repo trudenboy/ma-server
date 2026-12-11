@@ -1260,13 +1260,18 @@ class YandexYnisonProvider(PluginProvider):
         significant_change = False
         new_track = state.current_track_id
         new_index = state.current_index
-        if state.current_item_kept and new_track == self._playback.track_id:
-            # Our own trim re-indexed the playing item; it is the same occurrence.
-            self._playback.index = new_index
-        if new_track and (
-            state.current_item_navigated
-            or new_track != self._playback.track_id
-            or (self._playback.index >= 0 and new_index != self._playback.index)
+        queue_length = len(
+            state.player_state.get("player_queue", {}).get("playable_list", []) or []
+        )
+        reindexed = self._apply_reindexed_item(state, new_track, new_index, queue_length)
+        if (
+            not reindexed
+            and new_track
+            and (
+                state.current_item_navigated
+                or new_track != self._playback.track_id
+                or (self._playback.index >= 0 and new_index != self._playback.index)
+            )
         ):
             self.logger.info("Track changed: %s -> %s", self._playback.track_id, new_track)
             self._playback.track_id = new_track
@@ -1274,7 +1279,7 @@ class YandexYnisonProvider(PluginProvider):
             # The grace window ignores stale echoed progress after the change.
             self._playback.request_restart(state.progress_ms, RestartReason.TRACK_CHANGE)
             significant_change = True
-        elif new_track and new_track == self._playback.track_id:
+        elif not reindexed and new_track and new_track == self._playback.track_id:
             # Same-track resume after pause or external stream drop: explicitly
             # seek to the Ynison position so the new stream starts at the right offset.
             if needs_reselect or switching_player:
@@ -1313,6 +1318,8 @@ class YandexYnisonProvider(PluginProvider):
                             state.progress_ms,
                             our_ms,
                         )
+
+        self._playback.queue_length = queue_length
 
         # Update metadata from state
         self._update_metadata(state)
@@ -2494,6 +2501,36 @@ class YandexYnisonProvider(PluginProvider):
         )
 
         return list(playable_list) + new_items
+
+    def _apply_reindexed_item(
+        self,
+        state: YnisonState,
+        new_track: str | None,
+        new_index: int,
+        queue_length: int,
+    ) -> bool:
+        """Update the index of an item a queue append/trim merely reindexed."""
+        if not new_track or new_track != self._playback.track_id:
+            return False
+        if state.current_item_navigated or self._playback.index < 0:
+            return False
+        if new_index == self._playback.index:
+            return False
+        if not state.current_item_kept and (
+            self._playback.queue_length < 0 or queue_length == self._playback.queue_length
+        ):
+            return False
+        self.logger.debug(
+            "Current item reindexed: %s index %d -> %d queue %d -> %d",
+            new_track,
+            self._playback.index,
+            new_index,
+            self._playback.queue_length,
+            queue_length,
+        )
+        self._playback.index = new_index
+        self._playback.queue_length = queue_length
+        return True
 
     def _take_rotor_pending(
         self,

@@ -4546,6 +4546,54 @@ class TestActivatePlayback:
         assert play_media_calls, "play_media must fire even without stop event"
         assert provider._playback.externally_paused is False  # cleared by _activate_playback
 
+    async def test_index_only_reindex_of_same_track_does_not_restart(self) -> None:
+        """A queue append/trim shifting the index is not a new track occurrence."""
+        provider = _make_provider()
+        provider._playback.track_id = "track1"
+        provider._playback.index = 4
+        provider._playback.queue_length = 5
+        provider._playback.progress_ms = 10_000
+
+        player = MagicMock()
+        player.player_id = "player1"
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        state = _make_ynison_state(
+            progress_ms=10_000,
+            current_playable_index=5,
+            playable_list=[{"playable_id": "track1"}] * 6,
+        )
+
+        await provider._activate_playback(state)
+
+        assert provider._playback.index == 5
+        assert provider._playback.queue_length == 6
+        assert not provider._playback.restart_requested()
+
+    async def test_same_track_new_index_at_same_queue_length_restarts(self) -> None:
+        """A real repeat occurrence at an unchanged queue length still restarts."""
+        provider = _make_provider()
+        provider._playback.track_id = "track1"
+        provider._playback.index = 4
+        provider._playback.queue_length = 6
+        provider._playback.progress_ms = 10_000
+
+        player = MagicMock()
+        player.player_id = "player1"
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        state = _make_ynison_state(
+            progress_ms=10_000,
+            current_playable_index=5,
+            playable_list=[{"playable_id": "track1"}] * 6,
+        )
+
+        await provider._activate_playback(state)
+
+        assert provider._playback.restart_requested()
+
     async def test_detects_track_change(self) -> None:
         """Detects track change and updates streaming track id."""
         provider = _make_provider()
