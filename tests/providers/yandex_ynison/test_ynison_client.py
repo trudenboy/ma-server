@@ -361,7 +361,7 @@ class TestYnisonClientParseState:
             {
                 "player_state": {
                     "status": {
-                        "progress_ms": "9317",
+                        "progress_ms": "9318",
                         "duration_ms": "164000",
                         "paused": False,
                         "version": {"device_id": "", "version": "0", "timestamp_ms": "0"},
@@ -370,7 +370,7 @@ class TestYnisonClientParseState:
             }
         )
 
-        assert client.state.progress_ms == 9317
+        assert client.state.progress_ms == 9318
         assert client.state.last_update_is_echo is True
         assert client.state.status_is_relay is True
 

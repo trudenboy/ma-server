@@ -2537,6 +2537,33 @@ class TestPCMNormalization:
         owner_a.get_audio_stream.assert_not_called()
 
 
+class TestRadioReplenishmentLimit:
+    """Rotor fallback keeps the visible append small."""
+
+    async def test_limit_appends_only_the_first_unique_track(self) -> None:
+        """A large rotor batch is trimmed to one new item when requested."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        tracks = []
+        for track_id in ("new1", "new2", "new3"):
+            track = MagicMock()
+            track.id = track_id
+            track.title = track_id
+            track.albums = []
+            track.cover_uri = ""
+            tracks.append(track)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=(tracks, "batch")
+        )
+
+        result = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+
+        assert result is not None
+        assert [item["playable_id"] for item in result] == ["old", "new1"]
+
+
 class TestRadioReplenishmentErrors:
     """Radio queue fallback owns typed MA failures only."""
 
@@ -5718,6 +5745,7 @@ class TestTrackBoundaryRecovery:
             _entity_id: str,
             _entity_type: str,
             playable_list: list[dict[str, Any]],
+            **_kwargs: Any,
         ) -> list[dict[str, Any]] | None:
             nonlocal refill_calls
             refill_calls += 1
@@ -5788,6 +5816,7 @@ class TestTrackBoundaryRecovery:
             _entity_id: str,
             _entity_type: str,
             playable_list: list[dict[str, Any]],
+            **_kwargs: Any,
         ) -> list[dict[str, Any]]:
             peer = {"device_id": "peer", "version": "9", "timestamp_ms": "0"}
             client._parse_state(

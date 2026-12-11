@@ -1138,11 +1138,16 @@ class YnisonClient:
                 and status.get("paused") is watermark.paused
             ):
                 baseline = self._status_baseline
-                if baseline is not None and baseline.is_repeated_by(status, self.device_id):
-                    # The newest known status is this very send, so the echo
-                    # carries current progress; adopt it into state instead of
-                    # leaving the retained (older) position behind. Older
-                    # heartbeats after a newer peer status stay suppressed.
+                if (
+                    baseline is not None
+                    and baseline.version is None
+                    and baseline.matches(progress_ms, duration_ms, bool(status.get("paused")), now)
+                ):
+                    # The newest known status is this very send (Yandex may
+                    # round its position by a millisecond), so the echo carries
+                    # current progress; adopt it into state instead of leaving
+                    # the retained (older) position behind. Older heartbeats
+                    # after a newer peer status stay suppressed.
                     return True, False
                 return True, True
         return False, False
@@ -1707,7 +1712,11 @@ class YnisonClient:
                 self.state.status_is_relay = True
                 continue
             if key == "status":
-                self.state.status_is_relay = self._is_known_status(value)
+                # A rounded echo of our newest send is still our relay, even
+                # when the millisecond offset defeats the exact comparison.
+                self.state.status_is_relay = self._is_known_status(value) or (
+                    is_echo and not suppress_status
+                )
             if suppress_status and key == "status":
                 continue
             if key == "status" and not self.state.status_is_relay:
