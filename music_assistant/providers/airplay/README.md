@@ -549,6 +549,8 @@ An AirPlay volume command sets the receiver's own volume, and that level stays b
 
 A volume is still sent when the AirPlay output itself is the resolved volume control, and when a mute has to travel with the stream.
 
+A WiiM or Bose SoundTouch can set a level of its own when a session starts without one. While its native protocol owns the volume, its session therefore starts with the native level it had before connecting, sent once more after 2 seconds. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
+
 ### Volume Feedback
 
 Devices can report their own volume changes back over DACP; Music Assistant applies them unless `ignore_volume` is set, and sets that level on the device over AirPlay whichever control owns the volume: a Sonos holds a change made with its own controls (app, buttons, its API) until the sender sets it. The level goes back exactly as reported (`VOLUME_DB`), because a level rounded to a whole percent can move a device a step on its own scale. The DACP volume reports of Apple devices are always ignored: a HomePod holds its reports back for 5 seconds for every connected sender whose DACP service it can not find, such as the control connection, so an old level can arrive long after a newer one.
@@ -661,7 +663,9 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    stops feeding old audio, kills the per-seek ffmpeg (never the persistent
    stdin), sends `ACTION=FLUSH` to every member and awaits `[STATUS] flushed`,
    then feeds a fresh ffmpeg into the same stdin, awaits `[STATUS] audio` and
-   sends one shared `START`.
+   sends one shared `START`. That `START` gives every member the full start lead on
+   its own instant, so a positive `sync_adjust`, which commands that member earlier,
+   moves the shared instant out by as much.
    Standby keeps each protocol connection alive for the same flush-refill resume.
    The park is sent with `STANDBY_TIMEOUT_MS` set to the pause timeout plus 90 s,
    so the binary's own 120 s idle timeout never ends a park before the pause
