@@ -285,7 +285,7 @@ leader for a sync group; a sync group without a leader is left as it is):
   (`PlayerProtocol.requests_next_item`, such as the MSX bridge) is left alone. Every protocol
   offers this method (`PlayerProtocol.playback_methods`) unless it leaves it out: one that gets a
   queue as one stream pushed to it (AirPlay, Sendspin, Snapcast, a universal group), and one that
-  moves on by itself or cannot report the end of an item (Sonos S2, AmpliPi, Alexa).
+  moves on by itself or cannot report the end of an item (Sonos S2, Samsung WAM, AmpliPi, Alexa).
 - **Continuous stream**: the stream has no item ends of its own.
 
 The step is for the end of an item only: all of the item's audio went out to the player in that
@@ -297,6 +297,13 @@ source), a queue that is not the active source of its player, a member of a grou
 is switched off. Like the check above it runs in a task of its own, waits for the command that
 holds the player's playback lock, and gives up when the queue is not idle any more, moved to
 another item or started another stream session.
+
+A sleep timer to the end of an item or chapter (`sleep_timer.py`) stops the queue once its player
+reports that point, runs out of audio there or moves on from it. A player that was handed its
+next item ahead of time starts that item on its own at the end of the target, and the queue
+cannot take it back. When the target ends with its item, such a player is stopped
+`SLEEP_TIMER_STOP_LEAD` seconds before that end instead, timed again on every report while the
+target plays; the stop when it reports the next item stays as the fallback.
 
 While an announcement plays on the queue's player, the queue ignores that player's updates. A
 playing queue the announcement interrupts (`hold_for_announcement`) keeps the position it was at
