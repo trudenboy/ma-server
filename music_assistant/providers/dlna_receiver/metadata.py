@@ -101,7 +101,7 @@ def position_for(instance: RendererInstance, now: float | None = None) -> tuple[
     duration = instance.stream_metadata.duration if instance.stream_metadata else None
     if duration is None:
         duration = parse_duration((instance.current_metadata or {}).get("duration"))
-    duration = duration or 0
+    duration = int(duration or 0)
     if duration:
         elapsed = min(elapsed, duration)
     return max(0, elapsed), duration

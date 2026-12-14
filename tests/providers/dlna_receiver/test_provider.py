@@ -34,7 +34,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.constants import CONF_BIND_IP
-from music_assistant.controllers.players.audio_sources import AudioSourceMixin, AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSessions
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.providers.dlna_receiver import __file__ as provider_package_file
 from music_assistant.providers.dlna_receiver.constants import (
@@ -146,18 +146,27 @@ def test_manifest_has_provider_icon() -> None:
     assert manifest["icon"] == "cast-audio"
 
 
-def test_manifest_uses_canonical_docs_without_unused_credit() -> None:
-    """Manifest links MA documentation and credits only used dependencies."""
+def test_manifest_declares_audio_source_and_working_links() -> None:
+    """Manifest declares the live source capability and reachable docs/support links."""
     manifest = json.loads(Path(provider_package_file).with_name("manifest.json").read_text())
 
-    assert manifest["documentation"] == "https://www.music-assistant.io/plugins/dlna-receiver/"
+    assert manifest["provides"] == ["audio_source"]
+    assert manifest["documentation"] == "https://trudenboy.github.io/ma-provider-dlna-receiver/"
+    assert (
+        manifest["support_url"] == "https://github.com/trudenboy/ma-provider-dlna-receiver/issues"
+    )
     assert "credits" not in manifest
 
 
 async def test_async_init_without_players_does_not_create_unbound_renderer(provider_cls) -> None:  # type: ignore[no-untyped-def]
     """The all-players default waits instead of advertising a dead renderer."""
 
-    def _all_players(**_kwargs: object) -> list[object]:
+    def _iter_players(
+        *,
+        return_unavailable: bool = True,
+        return_disabled: bool = False,
+    ) -> list[object]:
+        del return_unavailable, return_disabled
         return []
 
     def _subscribe(_callback: object, _events: object) -> Callable[[], None]:
@@ -165,7 +174,7 @@ async def test_async_init_without_players_does_not_create_unbound_renderer(provi
 
     mass = _mass_stub(
         cache=None,
-        players=types.SimpleNamespace(all_players=_all_players),
+        players=types.SimpleNamespace(iter_players=_iter_players),
         subscribe=_subscribe,
         http_session=object(),
     )
@@ -352,7 +361,10 @@ def _make_contract_provider(
             "Any",
             _mass_stub(
                 cache=None,
-                players=types.SimpleNamespace(all_players=lambda *_args, **_kwargs: []),
+                players=types.SimpleNamespace(
+                    all_players=lambda *_args, **_kwargs: [],
+                    iter_players=lambda *_args, **_kwargs: [],
+                ),
             ),
         ),
         cast("Any", types.SimpleNamespace(domain="dlna_receiver")),
@@ -377,6 +389,8 @@ def test_get_audio_sources_one_per_instance(provider_cls) -> None:  # type: igno
     assert {s.item_id for s in sources} == {"player_kitchen", "player_bedroom"}
     for source in sources:
         assert source.provider == prov.instance_id
+        assert source.name == prov.name
+        assert source.owner_player_id == source.item_id
         assert source.exclusive is True
         assert source.can_initiate is False
         assert source.allow_external_trigger is True
@@ -413,6 +427,7 @@ def test_get_audio_sources_use_unknown_content_type(provider_cls) -> None:  # ty
 
     (source,) = asyncio.run(prov.get_audio_sources())
 
+    assert source.owner_player_id is None
     mapping = next(iter(source.provider_mappings))
     assert mapping.audio_format.content_type == ContentType.UNKNOWN
     assert mapping.audio_format.codec_type == ContentType.UNKNOWN
@@ -577,6 +592,38 @@ def test_on_source_unselected_ignores_stale_session(provider_cls) -> None:  # ty
     assert prov._claims["player_kitchen"] == ("queue1", "sess-b")
 
 
+async def test_on_source_released_releases_matching_claim() -> None:
+    """MA releasing the source for good clears the claim and playback state."""
+    inst = _make_instance("player_kitchen", "Kitchen", "http://cp.local/track.flac")
+    inst.stream_metadata = StreamMetadata(title="Song")
+    inst.play_start_time = 100.0
+    prov = _make_contract_provider(DLNAReceiverProvider, {"player_kitchen": inst})
+    prov._claims["player_kitchen"] = ("player_kitchen", "sess-a")
+
+    await prov.on_source_released("player_kitchen", "player_kitchen")
+
+    state = cast("Any", inst)
+    assert prov._claims == {}
+    assert state.stream_metadata is None
+    assert state.play_start_time is None
+    assert state.renderer.transport_state == TRANSPORT_STATE_STOPPED
+
+
+async def test_on_source_released_ignores_claim_owned_by_another_player() -> None:
+    """A late release for an old player cannot clear the new owner's claim."""
+    inst = _make_instance("player_kitchen", "Kitchen", "http://cp.local/track.flac")
+    inst.stream_metadata = StreamMetadata(title="Song")
+    inst.play_start_time = 100.0
+    prov = _make_contract_provider(DLNAReceiverProvider, {"player_kitchen": inst})
+    prov._claims["player_kitchen"] = ("player_other", "sess-b")
+
+    await prov.on_source_released("player_kitchen", "player_kitchen")
+
+    assert prov._claims["player_kitchen"] == ("player_other", "sess-b")
+    assert inst.stream_metadata is not None
+    assert inst.play_start_time == 100.0
+
+
 async def test_source_handoff_uses_owner_player_and_ignores_old_teardown() -> None:
     """A protocol consumer hands off ownership without stopping the new owner."""
     inst = _make_instance("player_kitchen", "Kitchen", "http://cp.local/track.flac")
@@ -611,23 +658,6 @@ async def test_source_handoff_uses_owner_player_and_ignores_old_teardown() -> No
         await prov.unload()
 
 
-class _SourcePlayers(AudioSourceMixin):
-    """Use MA's real source sessions while recording player update signals."""
-
-    def __init__(self, session: AudioSourceSession) -> None:
-        self._source_sessions = {session.player_id: session}
-        self.logger = logging.getLogger(__name__)
-        self.updated_players: list[str] = []
-
-    def get_player(self, _player_id: str) -> object:
-        """Keep the renderer's target available during the metadata update."""
-        return self
-
-    def trigger_player_update(self, player_id: str) -> None:
-        """Record the visible update emitted by MA's source metadata API."""
-        self.updated_players.append(player_id)
-
-
 async def test_metadata_reaches_real_ma_source_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """Live metadata reaches the owning player through MA's current public API."""
     inst = _make_instance("player_kitchen", "Kitchen", "http://cp.local/track.flac")
@@ -636,9 +666,18 @@ async def test_metadata_reaches_real_ma_source_session(monkeypatch: pytest.Monke
     inst.metadata_dirty = True
     prov = _make_contract_provider(DLNAReceiverProvider, {"player_kitchen": inst})
     source = (await prov.get_audio_sources())[0]
-    session = AudioSourceSession("owner_player", source, prov.instance_id)
-    players = _SourcePlayers(session)
-    prov.mass = cast("Any", _mass_stub(players=players))
+    updated_players: list[str] = []
+    players = types.SimpleNamespace(
+        logger=logging.getLogger(__name__),
+        updated_players=updated_players,
+        get_player=lambda _player_id: object(),
+        trigger_player_update=updated_players.append,
+    )
+    mass = _mass_stub(players=players)
+    sessions = AudioSourceSessions(cast("Any", mass))
+    players.audio_sources = sessions
+    session = sessions.start("owner_player", source, prov.instance_id)
+    prov.mass = cast("Any", mass)
     prov._claims["player_kitchen"] = ("owner_player", "session_current")
     sleeps = 0
 
@@ -718,7 +757,7 @@ def test_on_play_resumes_paused_player_without_restarting_stream(provider_cls) -
         _mass_stub(
             players=types.SimpleNamespace(
                 get_player=lambda _player_id: types.SimpleNamespace(
-                    resolve_output_player=lambda: types.SimpleNamespace(
+                    resolve_output_protocol=lambda: types.SimpleNamespace(
                         supported_features={PlayerFeature.PAUSE}, play=_record_output_play
                     )
                 )
@@ -761,7 +800,7 @@ async def test_sender_pause_controls_supported_output_player() -> None:
         _mass_stub(
             players=types.SimpleNamespace(
                 get_player=lambda _player_id: types.SimpleNamespace(
-                    resolve_output_player=lambda: output
+                    resolve_output_protocol=lambda: output
                 )
             )
         ),
@@ -786,7 +825,7 @@ async def test_sender_pause_rejects_output_without_pause() -> None:
         _mass_stub(
             players=types.SimpleNamespace(
                 get_player=lambda _player_id: types.SimpleNamespace(
-                    resolve_output_player=lambda: output
+                    resolve_output_protocol=lambda: output
                 )
             )
         ),
@@ -1257,23 +1296,23 @@ async def test_connected_player_options_are_sorted_and_keep_missing_selection(
     players = [
         types.SimpleNamespace(
             player_id="bedroom",
-            display_name="Bedroom",
             name="Bedroom",
             type=PlayerType.PLAYER,
+            session_only=False,
             device_info=types.SimpleNamespace(identifiers={}),
         ),
         types.SimpleNamespace(
             player_id="kitchen",
-            display_name="Kitchen",
             name="Kitchen",
             type=PlayerType.PLAYER,
+            session_only=False,
             device_info=types.SimpleNamespace(identifiers={}),
         ),
         types.SimpleNamespace(
             player_id="kitchen-display",
-            display_name="Kitchen Display",
             name="Kitchen Display",
             type=PlayerType.DISPLAY,
+            session_only=False,
             device_info=types.SimpleNamespace(identifiers={}),
         ),
     ]
@@ -1358,7 +1397,7 @@ async def test_metadata_loop_does_not_hide_unexpected_errors(
         _mass_stub(
             players=types.SimpleNamespace(
                 get_player=lambda _player_id: object(),
-                update_source_metadata=_raise_unexpected,
+                audio_sources=types.SimpleNamespace(update_metadata=_raise_unexpected),
             ),
         ),
     )

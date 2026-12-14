@@ -97,7 +97,13 @@ class _Players:
         self.items = {cast("Any", player).player_id: player for player in players}
         self.on_scan: Any = None
 
-    def all_players(self, **_kwargs: object) -> list[object]:
+    def iter_players(
+        self,
+        return_unavailable: bool = True,
+        return_disabled: bool = False,
+        provider_filter: str | None = None,
+    ) -> list[object]:
+        del return_unavailable, return_disabled, provider_filter
         if self.on_scan:
             self.on_scan()
         return list(self.items.values())
@@ -164,7 +170,6 @@ def _player(
     """Build a complete player shape consumed by RendererRegistry."""
     return SimpleNamespace(
         player_id=player_id,
-        display_name=name,
         name=name,
         type=player_type,
         volume_level=volume_level,

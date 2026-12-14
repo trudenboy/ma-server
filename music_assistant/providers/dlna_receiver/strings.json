@@ -4,8 +4,8 @@
       "label": "Friendly name prefix",
       "description": "Prefix for DLNA renderer names shown on the network. Player name is appended automatically in multi-player mode."
     },
-    "target_players": {
-      "label": "Target players",
+    "connected_players": {
+      "label": "[%key:common::config_entries::connected_players::label%]",
       "description": "Select the Music Assistant players to expose as DLNA renderers. Leave the selection empty to create a renderer for every eligible player."
     },
     "bind_ip": {

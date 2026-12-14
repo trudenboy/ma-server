@@ -23,6 +23,7 @@
   "provider.bookorbit.config_entries.username.label": "common.config_entries.username.label",
   "provider.bookorbit.config_entries.verify_ssl.description": "common.config_entries.verify_ssl.description",
   "provider.bookorbit.config_entries.verify_ssl.label": "common.config_entries.verify_ssl.label",
+  "provider.dlna_receiver.config_entries.connected_players.label": "common.config_entries.connected_players.label",
   "provider.emby.config_entries.password.description": "common.config_entries.password.description",
   "provider.emby.config_entries.password.label": "common.config_entries.password.label",
   "provider.emby.config_entries.username.description": "common.config_entries.username.description",

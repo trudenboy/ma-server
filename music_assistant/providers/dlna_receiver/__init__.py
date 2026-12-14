@@ -17,7 +17,7 @@ Architecture
 
 Multi-player mode
 ~~~~~~~~~~~~~~~~~
-The ``target_players`` multi-select controls which Music Assistant players
+The ``connected_players`` multi-select controls which Music Assistant players
 receive virtual DLNA renderers. An empty selection dynamically includes every
 eligible player. Each renderer has a unique UDN and HTTP port, so DLNA control
 points see every selected player as a separate device — e.g.

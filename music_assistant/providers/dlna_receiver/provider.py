@@ -429,6 +429,22 @@ class DLNAReceiverProvider(PluginProvider):
             await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
             clear_playback(inst)
 
+    async def on_source_released(self, source_id: str, player_id: str) -> None:
+        """
+        Release provider state when Music Assistant's player lets go of the source.
+
+        :param source_id: The AudioSource.item_id that was released.
+        :param player_id: The player that let the source go.
+        """
+        claim = self._claims.get(source_id)
+        if claim is None or claim[0] != player_id:
+            return
+        del self._claims[source_id]
+        inst = self._instances.get(source_id)
+        if inst:
+            await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
+            clear_playback(inst)
+
     def _configured_target_player_ids(self) -> frozenset[str]:
         """Return the configured connected-player allowlist, or empty for all players."""
         value = self.config.get_value(CONF_CONNECTED_PLAYERS)
@@ -461,7 +477,8 @@ class DLNAReceiverProvider(PluginProvider):
         return AudioSource(
             item_id=source_id,
             provider=self.instance_id,
-            name=inst.renderer.friendly_name,
+            name=self.name,
+            owner_player_id=inst.player_id or None,
             provider_mappings={
                 ProviderMapping(
                     item_id=source_id,
@@ -472,6 +489,9 @@ class DLNAReceiverProvider(PluginProvider):
             },
             # Playback is initiated by the external DLNA sender through the
             # renderer bound to this player.
+            can_play_pause=False,
+            can_seek=False,
+            can_next_previous=False,
             can_initiate=False,
             allow_external_trigger=True,
             exclusive=True,
@@ -538,8 +558,8 @@ class DLNAReceiverProvider(PluginProvider):
             player = self.mass.players.get_player(target)
             if player is None:
                 return False
-            output = player.resolve_output_player()
-            if PlayerFeature.PAUSE not in output.supported_features:
+            output = player.resolve_output_protocol()
+            if output is None or PlayerFeature.PAUSE not in output.supported_features:
                 return False
             try:
                 await output.play()
@@ -557,7 +577,7 @@ class DLNAReceiverProvider(PluginProvider):
         duration = parse_duration(meta.get("duration"))
 
         # Stream metadata for MA UI display; travels with the StreamDetails
-        # and is refreshed via update_source_metadata by the metadata loop.
+        # and is refreshed through the audio source session by the metadata loop.
         inst.stream_metadata = StreamMetadata(
             title=meta.get("title") or "DLNA Stream",
             artist=meta.get("artist"),
@@ -601,8 +621,8 @@ class DLNAReceiverProvider(PluginProvider):
         player = self.mass.players.get_player(inst.player_id)
         if player is None:
             return False
-        output = player.resolve_output_player()
-        if PlayerFeature.PAUSE not in output.supported_features:
+        output = player.resolve_output_protocol()
+        if output is None or PlayerFeature.PAUSE not in output.supported_features:
             return False
         try:
             await output.pause()
@@ -713,7 +733,7 @@ class DLNAReceiverProvider(PluginProvider):
 
                 claim = self._claims.get(source_id)
                 if claim and self._should_push_metadata(inst, now):
-                    self.mass.players.update_source_metadata(
+                    self.mass.players.audio_sources.update_metadata(
                         claim[0],
                         source_id,
                         self.instance_id,
