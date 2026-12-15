@@ -21,7 +21,6 @@ from music_assistant_models.errors import (
     PlayerUnavailableError,
 )
 
-from music_assistant.constants import ATTR_ENABLED
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import (
@@ -211,24 +210,31 @@ class WebKioskProvider(PlayerProvider):
         if self.http_server:
             await self.http_server.stop()
         async with self._player_lock:
-            for player in list(
-                self.mass.players.iter_players(
-                    provider_filter=self.instance_id,
-                    return_disabled=True,
-                    return_protocol_players=True,
-                )
-            ):
+            for player in list(self.protocols):
                 try:
                     self.logger.debug("Unloading player %s", player.display_name)
-                    await self.mass.players.unregister(player.player_id)
+                    await self.mass.players.unregister(player.protocol_id)
                 except MusicAssistantError:
-                    self.logger.exception("Error unregistering player %s", player.player_id)
+                    self.logger.exception("Error unregistering player %s", player.protocol_id)
         self._player_last_activity.clear()
         self._sendspin_owners.clear()
         self.logger.info("Web Kiosk provider unloaded")
 
     async def discover_players(self) -> None:
-        """Discover players — kiosk players are registered on demand when browsers connect."""
+        """Register connected kiosks that are not attached, such as a re-enabled one."""
+        if not self.http_server:
+            return
+        for protocol_id in self.http_server.connected_player_ids():
+            if self.mass.players.get_protocol(
+                protocol_id
+            ) is None and self.mass.players.wants_protocol(protocol_id):
+                await self.http_server.reattach_player(protocol_id)
+
+    def get_player_id(self, protocol_id: str) -> str:
+        """Return the MA Player id for a kiosk protocol id, or protocol_id when unattached."""
+        if (proto := self.get_protocol(protocol_id)) is not None and proto.player is not None:
+            return proto.player.player_id
+        return protocol_id
 
     async def get_or_register_player(
         self,
@@ -247,7 +253,7 @@ class WebKioskProvider(PlayerProvider):
         async with self._player_lock:
             if self._unloading:
                 return None
-            existing = self.mass.players.get_player(player_id, raise_unavailable=False)
+            existing = self.mass.players.get_protocol(player_id)
             if existing and isinstance(existing, WebKioskPlayer):
                 if user_agent:
                     existing.update_browser_info(user_agent)
@@ -260,7 +266,7 @@ class WebKioskProvider(PlayerProvider):
                         await self.bridge_manager.prepare_player(existing)
                         await self.bridge_manager.evaluate_bridge(existing)
                 return existing
-            if not self.mass.config.get_raw_player_config_value(player_id, ATTR_ENABLED, True):
+            if not self.mass.players.wants_protocol(player_id):
                 return None
             name = display_name or self.player_display_name(player_id)
             player = WebKioskPlayer(
@@ -355,10 +361,12 @@ class WebKioskProvider(PlayerProvider):
         Called when user chooses to remove the player from MA.
         This fully unregisters the player. It will reappear if the kiosk reconnects.
         """
+        kiosk = self._resolve_kiosk(player_id)
+        protocol_id = kiosk.protocol_id if kiosk is not None else player_id
         if self.http_server:
-            self.http_server.broadcast_stop(player_id)
-        await self._handle_player_unregister(player_id, permanent=True)
-        self.logger.info("Player %s removed by user", player_id)
+            self.http_server.broadcast_stop(protocol_id)
+        await self._handle_player_unregister(protocol_id, permanent=True)
+        self.logger.info("Player %s removed by user", protocol_id)
 
     def next_wave_seq(self, player_id: str) -> int:
         """Return the next energy-curve generation for this player."""
@@ -396,11 +404,11 @@ class WebKioskProvider(PlayerProvider):
         # MA serializes its own playback commands per player (and its group)
         # with this lock. Queue pause and stop do not take it, so the kiosk takes
         # over the output before the first await instead (see below).
-        async with playback_lock(self.mass, player_id):
+        async with playback_lock(self.mass, self.get_player_id(player_id)):
             async with self._player_lock:
                 if self._unloading:
                     return
-                player = self.mass.players.get_player(player_id)
+                player = self._resolve_kiosk(player_id)
                 if not isinstance(player, WebKioskPlayer) or not player.sendspin_client_id:
                     return
                 client_id = player.sendspin_client_id
@@ -408,7 +416,8 @@ class WebKioskProvider(PlayerProvider):
                     return
                 if player.sendspin_fallback:
                     return
-                queue = self.mass.player_queues.get_active_queue(player_id)
+                ma_id = player.ma_player_id
+                queue = self.mass.player_queues.get_active_queue(ma_id)
                 if queue is None:
                     raise PlayerUnavailableError("No active queue for Sendspin fallback")
                 # A startup failure also requests fallback. Only playback that was
@@ -417,7 +426,7 @@ class WebKioskProvider(PlayerProvider):
                 # A sync follower's active queue belongs to its leader. Leaving the
                 # group ends the kiosk's part in it, as an ungroup does in Music
                 # Assistant: the leader keeps playing and nothing is carried over.
-                protocol = self.mass.players.get_player(client_id)
+                protocol = self.mass.players.get_protocol(client_id)
                 follower = bool(protocol and protocol.synced_to and protocol.synced_to != client_id)
                 identity = player.sendspin_claim
                 player.sendspin_fallback = True
@@ -431,15 +440,16 @@ class WebKioskProvider(PlayerProvider):
                     # captured group's own membership handling intact.
                     if protocol and (protocol.synced_to or len(protocol.group_members) > 1):
                         await self.mass.players.cmd_set_members(
-                            player.player_id, player_ids_to_remove=[client_id]
+                            ma_id, player_ids_to_remove=[client_id]
                         )
                     # Release the kiosk's own bridge instead of unregistering the
                     # Sendspin provider's player: removing the client lets that
                     # provider drop its player itself, and a later verified claim
                     # sets the bridge up again so the provider registers it anew.
                     if self.bridge_manager:
-                        await self.bridge_manager.remove_bridge(player_id)
-                    player.set_active_output_protocol("native")
+                        await self.bridge_manager.remove_bridge(player.protocol_id)
+                    if player.player is not None:
+                        player.player.set_active_output_protocol("native")
                 except BaseException as err:
                     player.sendspin_fallback = False
                     if claim is not None:
@@ -570,6 +580,21 @@ class WebKioskProvider(PlayerProvider):
             return f"{prefix_label} ({suffix}) [{remote_ip}]"
         return f"{prefix_label} ({suffix})"
 
+    def _resolve_kiosk(self, player_or_protocol_id: str) -> WebKioskPlayer | None:
+        """Resolve a WebKioskPlayer from either its protocol_id (wk_...) or MA player_id (pl...)."""
+        proto = self.mass.players.get_protocol(player_or_protocol_id)
+        if isinstance(proto, WebKioskPlayer) and proto.provider is self:
+            return proto
+        if (
+            ma_player := self.mass.players.get_player(
+                player_or_protocol_id, raise_unavailable=False
+            )
+        ) is not None:
+            own = ma_player.own_protocol
+            if isinstance(own, WebKioskPlayer) and own.provider is self:
+                return own
+        return None
+
     async def _unregister_if_browser_gone(self, player_id: str) -> None:
         """Unregister after the grace window if no browser socket came back."""
         try:
@@ -582,7 +607,7 @@ class WebKioskProvider(PlayerProvider):
             server = self.http_server
             if server is not None and server.client_count(player_id) > 0:
                 return
-            player = self.mass.players.get_player(player_id, raise_unavailable=False)
+            player = self.mass.players.get_protocol(player_id)
             if not isinstance(player, WebKioskPlayer):
                 return
             self.logger.info("Unregistering kiosk player %s because its page closed", player_id)
@@ -673,7 +698,7 @@ class WebKioskProvider(PlayerProvider):
         # identity carried by the media is the reliable one during play_media.
         if media is not None and media.source_id and media.queue_item_id:
             return self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
-        queue = self.mass.player_queues.get_active_queue(player_id)
+        queue = self.mass.player_queues.get_active_queue(self.get_player_id(player_id))
         return getattr(queue, "current_item", None)
 
     async def _fallback_sendspin_safely(self, player_id: str, client_id: str) -> None:
@@ -685,7 +710,7 @@ class WebKioskProvider(PlayerProvider):
 
     async def _stop_failed_playback(self, player_id: str, playback_generation: str) -> None:
         """End the current playback when the browser reports that it failed."""
-        player = self.mass.players.get_player(player_id)
+        player = self.mass.players.get_protocol(player_id)
         if (
             not isinstance(player, WebKioskPlayer)
             or playback_generation != player.playback_generation
@@ -702,7 +727,7 @@ class WebKioskProvider(PlayerProvider):
         # that lock until this player reports IDLE. The generation check and the
         # state change below run without an await in between, so a replacement
         # that starts meanwhile is never mistaken for the finished stream.
-        player = self.mass.players.get_player(player_id)
+        player = self.mass.players.get_protocol(player_id)
         if not isinstance(player, WebKioskPlayer) or player.playback_state != PlaybackState.PLAYING:
             return
         if playback_generation != player.playback_generation:
@@ -719,12 +744,13 @@ class WebKioskProvider(PlayerProvider):
         """Return playback commands to the Sendspin output after a failed fallback teardown."""
         commanded = not claim.owns_player or player.playback_state == PlaybackState.PAUSED
         claim.release()
-        player.set_active_output_protocol(client_id)
+        if player.player is not None:
+            player.player.set_active_output_protocol(client_id)
         # A pause or stop reached the kiosk during the teardown, while the
         # Sendspin output kept playing. That output has no pause, so stop it as
         # Music Assistant would. A cancelled teardown awaits nothing more.
         if commanded and isinstance(err, Exception):
-            if output := self.mass.players.get_player(client_id):
+            if output := self.mass.players.get_protocol(client_id):
                 try:
                     await output.stop()
                 except MusicAssistantError:
@@ -807,7 +833,7 @@ class WebKioskProvider(PlayerProvider):
                 if self.bridge_manager:
                     await self.bridge_manager.release_bridge(player_id, permanent=permanent)
                 if permanent:
-                    await self.mass.players.unregister(player_id, permanent=True)
+                    await self.mass.players.remove_protocol(player_id)
                 else:
                     await self.mass.players.unregister(player_id)
             finally:
@@ -828,18 +854,18 @@ class WebKioskProvider(PlayerProvider):
                 break
             now = time.monotonic()
             cutoff = now - (timeout_minutes * 60)
-            for player in list(self.players):
+            for player in list(self.protocols):
                 if not isinstance(player, WebKioskPlayer):
                     continue
                 if self.http_server and self.http_server.client_count(player.player_id) > 0:
                     continue
-                last = self._player_last_activity.get(player.player_id, 0)
+                last = self._player_last_activity.get(player.protocol_id, 0)
                 if last > 0 and last < cutoff:
                     self.logger.info(
                         "Unregistering idle kiosk player %s (no activity for %d min)",
-                        player.player_id,
+                        player.protocol_id,
                         timeout_minutes,
                     )
                     await self._handle_player_unregister(
-                        player.player_id, only_if_disconnected=True
+                        player.protocol_id, only_if_disconnected=True
                     )

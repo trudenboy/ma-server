@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
-from music_assistant_models.enums import ProviderFeature
+from music_assistant_models.enums import ProviderFeature, ProviderTier
+from music_assistant_models.provider import ProviderManifest
 
 import music_assistant.providers.web_kiosk as provider_package
 from music_assistant.providers.web_kiosk import setup
@@ -50,13 +51,14 @@ async def test_get_config_entries_exposes_expected_keys(provider: WebKioskProvid
     }
 
 
-def test_manifest_declares_a_community_tier() -> None:
-    """Upstream requires every public provider manifest to declare its maintainer tier."""
-    manifest = json.loads(
-        (Path(provider_package.__file__).parent / "manifest.json").read_text(encoding="utf-8")
-    )
+async def test_manifest_omits_server_managed_tier() -> None:
+    """Server sets the community tier and rejects an explicit tier key in manifest.json."""
+    manifest_path = Path(provider_package.__file__).parent / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert manifest["tier"] == "community"
+    assert "tier" not in manifest
+    parsed = await ProviderManifest.parse(str(manifest_path))
+    assert parsed.tier == ProviderTier.COMMUNITY
 
 
 async def test_party_qr_is_an_opt_in(provider: WebKioskProvider) -> None:

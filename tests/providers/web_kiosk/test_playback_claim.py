@@ -19,7 +19,7 @@ def _media(uri: str = "song") -> PlayerMedia:
 
 async def test_claim_starts_playback_it_owns(player: WebKioskPlayer, mass_mock: Mock) -> None:
     """With nothing in between, the claim starts the stream and leaves it playing."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     claim = player.claim()
 
     assert await claim.start(lambda: player.play_media(_media()))
@@ -29,7 +29,7 @@ async def test_claim_starts_playback_it_owns(player: WebKioskPlayer, mass_mock: 
 
 async def test_claim_does_not_start_after_a_stop(player: WebKioskPlayer, mass_mock: Mock) -> None:
     """A stop during the wait wins: the stream is not started."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     await player.play_media(_media())
     claim = player.claim()
     await player.stop()
@@ -45,9 +45,9 @@ async def test_claim_does_not_start_on_a_replaced_player(
     provider: WebKioskProvider, player: WebKioskPlayer, mass_mock: Mock
 ) -> None:
     """A player instance replaced during the wait is not the one the stream may reach."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     claim = player.claim()
-    mass_mock.players.get_player.return_value = WebKioskPlayer(provider, player.player_id)
+    mass_mock.players.get_protocol.return_value = WebKioskPlayer(provider, player.player_id)
     begin = AsyncMock()
 
     assert not await claim.start(begin)
@@ -57,7 +57,7 @@ async def test_claim_does_not_start_on_a_replaced_player(
 
 async def test_pause_during_the_wait_is_kept(player: WebKioskPlayer, mass_mock: Mock) -> None:
     """A pause issued while playback is prepared leaves the started stream paused."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     await player.play_media(_media())
     claim = player.claim()
     await player.pause()
@@ -71,7 +71,7 @@ async def test_play_after_a_pause_at_the_claim_wins(
     player: WebKioskPlayer, mass_mock: Mock
 ) -> None:
     """A play issued during the wait overrides the pause the player had when it was claimed."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     await player.play_media(_media())
     await player.pause()
     claim = player.claim()
@@ -86,22 +86,39 @@ async def test_released_takeover_without_a_start_goes_idle(
     player: WebKioskPlayer, mass_mock: Mock
 ) -> None:
     """Playback taken over from an output is dropped when no stream replaced it."""
-    mass_mock.players.get_player.return_value = player
-    cast("Any", player).set_active_output_protocol = Mock()
+    mass_mock.players.get_protocol.return_value = player
+    ma_player = Mock(
+        state=Mock(
+            current_media=None,
+            playback_state=PlaybackState.PLAYING,
+            elapsed_time=0.0,
+            elapsed_time_last_updated=0.0,
+        )
+    )
+    cast("Any", player)._player = ma_player
     claim = player.claim(take_over=True)
 
     claim.release()
 
     assert player.playback_state == PlaybackState.IDLE
     assert player.current_media is None
+    ma_player.set_active_output_protocol.assert_called_once_with("native")
 
 
 async def test_released_takeover_keeps_the_stream_it_started(
     player: WebKioskPlayer, mass_mock: Mock
 ) -> None:
     """Releasing after a start leaves the new stream alone."""
-    mass_mock.players.get_player.return_value = player
-    cast("Any", player).set_active_output_protocol = Mock()
+    mass_mock.players.get_protocol.return_value = player
+    ma_player = Mock(
+        state=Mock(
+            current_media=None,
+            playback_state=PlaybackState.PLAYING,
+            elapsed_time=0.0,
+            elapsed_time_last_updated=0.0,
+        )
+    )
+    cast("Any", player)._player = ma_player
     claim = player.claim(take_over=True)
     await claim.start(lambda: player.play_media(_media()))
 

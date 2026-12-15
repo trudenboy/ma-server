@@ -11,7 +11,12 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_URL, uuid5
 
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.enums import (
+    IdentifierType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+)
 from music_assistant_models.errors import (
     MusicAssistantError,
     PlayerUnavailableError,
@@ -19,13 +24,13 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.player import DeviceInfo
 
-from music_assistant.constants import CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3
-from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.constants import PlaybackQuality
+from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlayerProtocol
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
-
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.player import Player
 
     from .http_server import WebKioskHTTPServer
     from .ownership import VerifiedSendspinClaim
@@ -48,7 +53,7 @@ def playback_lock(mass: MusicAssistant, player_id: str) -> AbstractAsyncContextM
     :param mass: The Music Assistant instance.
     :param player_id: The player whose playback is read and changed.
     """
-    return mass.players.get_group_and_player_lock(player_id, strict=True)
+    return mass.players.get_group_and_player_lock(player_id)
 
 
 def _positive_seconds(value: object) -> float | None:
@@ -123,7 +128,7 @@ def browser_device_info(user_agent: str) -> tuple[str, str, str | None]:
     return model, vendor, version
 
 
-class WebKioskPlayer(Player):
+class WebKioskPlayer(PlayerProtocol):
     """Represents a web browser kiosk as a Music Assistant player."""
 
     current_stream_url: str | None = None
@@ -188,6 +193,7 @@ class WebKioskPlayer(Player):
         self._playback_generation = secrets.token_hex(16)
         self._command_count = 0
         self._commanded_state = PlaybackState.IDLE
+        self._unsub_player_state: Callable[[], None] | None = None
 
     @property
     def playback_speed(self) -> float:
@@ -226,27 +232,27 @@ class WebKioskPlayer(Player):
         """Return poll interval in seconds."""
         return 5 if self.playback_state == PlaybackState.PLAYING else 30
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """Return per-player config entries — codec is configurable per kiosk."""
-        return [CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3]
+    @property
+    def player_id(self) -> str:
+        """Return the kiosk protocol id (wk_...)."""
+        return self.protocol_id
 
-    def on_protocol_player_updated(
-        self, protocol_player: Player, changed_values: dict[str, tuple[Any, Any]]
-    ) -> None:
-        """Adopt playback arriving on this browser's linked Sendspin output."""
-        # Music Assistant marks a protocol active only for playback it starts or
-        # groups itself. Playback a Sendspin group starts on this browser is not
-        # adopted by the core, so the kiosk would keep reporting its idle native
-        # output without this.
-        if (
-            not self.sendspin_fallback
-            and self.sendspin_client_id == protocol_player.player_id
-            and protocol_player.protocol_parent_id == self.player_id
-            and protocol_player.state.playback_state
-            in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-        ):
-            self.set_active_output_protocol(protocol_player.player_id)
-        super().on_protocol_player_updated(protocol_player, changed_values)
+    @property
+    def ma_player_id(self) -> str:
+        """Return the MA Player id this protocol is attached to, or protocol_id when unattached."""
+        return self.player.player_id if self.player is not None else self.protocol_id
+
+    @property
+    def configured_name(self) -> str | None:
+        """Return the configured user name from the parent player or own config."""
+        if self.player is not None:
+            return self.player.config.name
+        return self.config.name
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.COMPRESSED
 
     def on_ws_connected(self) -> None:
         """Mark player as available when a WebSocket client connects."""
@@ -279,7 +285,7 @@ class WebKioskPlayer(Player):
         if requested == self.html5_requested:
             return
         self.html5_requested = requested
-        if self.initialized.is_set():
+        if self.player is not None:
             self.update_state()
 
     def update_browser_info(self, user_agent: str) -> None:
@@ -288,8 +294,27 @@ class WebKioskPlayer(Player):
         self._attr_device_info.model = model
         self._attr_device_info.manufacturer = vendor
         self._attr_device_info.software_version = version
-        if self.initialized.is_set():
+        if self.player is not None:
             self.update_state()
+
+    async def on_attach(self, player: Player) -> None:
+        """Subscribe to parent player updates to adopt incoming Sendspin group playback."""
+        await super().on_attach(player)
+        if self._unsub_player_state is not None:
+            self._unsub_player_state()
+        self._unsub_player_state = self.mass.players.subscribe_player_state_update(
+            self._on_parent_player_updated
+        )
+
+    async def on_detach(self) -> None:
+        """Unsubscribe from parent updates and stop the kiosk page if disabled."""
+        if self._unsub_player_state is not None:
+            self._unsub_player_state()
+            self._unsub_player_state = None
+        await super().on_detach()
+        if not self.mass.players.wants_protocol(self.protocol_id):
+            if (pages := self._pages()) is not None:
+                pages.broadcast_stop(self.protocol_id)
 
     async def on_config_updated(self) -> None:
         """Publish configured-name changes even when the effective name stays the same."""
@@ -361,7 +386,8 @@ class WebKioskPlayer(Player):
         try:
             # Read the queue position and pause state only once a pending track
             # change has finished, and keep the lock through the seek and re-pause.
-            async with playback_lock(self.mass, self.player_id):
+            ma_id = self.ma_player_id
+            async with playback_lock(self.mass, ma_id):
                 # A stream started while this waited went to every page, this one
                 # included, and starts where the queue is: nothing to rebuild.
                 if not claim.owns_player or (stream := self._refreshable_stream()) is None:
@@ -370,7 +396,7 @@ class WebKioskPlayer(Player):
                 with self.suppress_ws_notify():
                     return await claim.start(
                         lambda: self.mass.players.cmd_seek(
-                            self.player_id, resume_position(duration, position)
+                            ma_id, resume_position(duration, position)
                         )
                     )
         finally:
@@ -573,18 +599,19 @@ class WebKioskPlayer(Player):
 
     def _take_over_output(self) -> None:
         """Continue the playback of the active output protocol as this player's own."""
-        state = self.state
+        if (player := self.player) is not None:
+            state = player.state
+            self._attr_current_media = state.current_media
+            self._attr_playback_state = state.playback_state
+            self._attr_elapsed_time = state.elapsed_time
+            self._attr_elapsed_time_last_updated = state.elapsed_time_last_updated
+            player.set_active_output_protocol("native")
         self._playback_generation = secrets.token_hex(16)
         self._serves_flow = False
-        self._attr_current_media = state.current_media
-        self._attr_playback_state = state.playback_state
-        self._attr_elapsed_time = state.elapsed_time
-        self._attr_elapsed_time_last_updated = state.elapsed_time_last_updated
         # No browser stream plays this yet: no evidence to hold the clock on,
         # and no start time to check reports against.
         self._clock_evidence_at = None
         self._track_started_at = 0.0
-        self.set_active_output_protocol("native")
 
     def _drop_takeover(self) -> None:
         """Drop playback taken over from an output that no stream replaced (IDLE)."""
@@ -599,7 +626,7 @@ class WebKioskPlayer(Player):
     async def _resolves_to_flow(self, media: PlayerMedia) -> bool:
         """Return whether Music Assistant serves this media as a flow stream of its queue."""
         try:
-            url = await self.mass.streams.resolve_stream_url(self.player_id, media)
+            url = await self.mass.streams.resolve_stream_url(self.ma_player_id, media)
         except MusicAssistantError:
             return False
         return isinstance(url, str) and url.startswith(f"{self.mass.streams.base_url}/flow/")
@@ -608,14 +635,40 @@ class WebKioskPlayer(Player):
         """Return the server that sends messages to this player's pages, while it runs."""
         return cast("WebKioskProvider", self.provider).http_server
 
+    def _on_parent_player_updated(
+        self, updated_player: Player, _changed_values: dict[str, tuple[Any, Any]]
+    ) -> None:
+        """Adopt playback arriving on this browser's linked Sendspin output."""
+        # Music Assistant marks a protocol active only for playback it starts or
+        # groups itself. Playback a Sendspin group starts on this browser is not
+        # adopted by the core, so the kiosk would keep reporting its idle native
+        # output without this.
+        if (
+            updated_player is not self.player
+            or self.sendspin_fallback
+            or not self.sendspin_client_id
+        ):
+            return
+        sp = updated_player.attached_protocols.get(self.sendspin_client_id)
+        if (
+            sp is not None
+            and sp.underlying_protocol_id == self.protocol_id
+            and sp.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and updated_player.active_output_protocol != self.sendspin_client_id
+        ):
+            updated_player.set_active_output_protocol(self.sendspin_client_id)
+
     def _uses_sendspin_output(self) -> bool:
         """Return whether the browser asked for Sendspin and its linked output can play."""
         client_id = self.sendspin_client_id
         if not client_id or self.sendspin_fallback or self.html5_requested:
             return False
-        if all(link.output_protocol_id != client_id for link in self.linked_output_protocols):
-            return False
-        protocol = self.mass.players.get_player(client_id)
+        if self.player is not None:
+            protocol = self.player.attached_protocols.get(client_id)
+        else:
+            protocol = self.mass.players.get_protocol(client_id)
+            if protocol is not None and protocol.underlying_protocol_id != self.protocol_id:
+                return False
         return bool(protocol and protocol.available_for_playback)
 
     async def _resume_from_pause(self) -> None:
@@ -660,7 +713,7 @@ class PlaybackClaim:
         player = self._player
         return (
             self._generation == player.playback_generation
-            and player.mass.players.get_player(player.player_id) is player
+            and player.mass.players.get_protocol(player.protocol_id) is player
         )
 
     async def start(self, begin: Callable[[], Awaitable[object]]) -> bool:

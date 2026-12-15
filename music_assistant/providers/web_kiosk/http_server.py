@@ -17,7 +17,8 @@ from aiohttp import ClientError, WSCloseCode, WSMsgType, web
 from music_assistant_models.enums import EventType, MediaType, PlaybackState
 from music_assistant_models.errors import MusicAssistantError
 
-from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, SENDSPIN_SERVER_PORT
+from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
+from music_assistant.providers.sendspin.constants import DEFAULT_SERVER_PORT
 
 from .constants import (
     CONF_SHOW_STOP_NOTIFICATION,
@@ -225,7 +226,7 @@ class WebKioskHTTPServer:
         """Send configured display-name changes to connected kiosk pages."""
         if player.player_id not in self._ws_clients:
             return
-        name = player.config.name
+        name = player.configured_name
         if player.player_id in self._player_names and self._player_names[player.player_id] == name:
             return
         self._player_names[player.player_id] = name
@@ -332,6 +333,10 @@ class WebKioskHTTPServer:
         """Return whether any connected page of this player shows lyrics."""
         return any(ws in self._ws_lyrics for ws in self._ws_clients.get(player_id, ()))
 
+    def connected_player_ids(self) -> tuple[str, ...]:
+        """Return protocol IDs of kiosks that currently have at least one open WebSocket."""
+        return tuple(self._ws_clients)
+
     async def reattach_player(self, player_id: str) -> None:
         """Register a player again for its connected browser after it was enabled."""
         clients = [ws for ws in self._ws_clients.get(player_id, ()) if not ws.closed]
@@ -349,7 +354,7 @@ class WebKioskHTTPServer:
             sendspin_claim=claim,
             user_agent=user_agent,
         )
-        if player is None or self.provider.mass.players.get_player(player_id) is not player:
+        if player is None or self.provider.mass.players.get_protocol(player_id) is not player:
             return
         player.on_ws_connected()
         self._update_volume_support(player_id)
@@ -425,17 +430,27 @@ class WebKioskHTTPServer:
         self._player_names.clear()
         self._group_signatures.clear()
 
+    def _kiosk_for_player(self, player: Player) -> WebKioskPlayer | None:
+        """Return the WebKioskPlayer attached to an MA Player, if owned by this provider."""
+        own = getattr(player, "own_protocol", None)
+        if isinstance(own, WebKioskPlayer) and own.provider is self.provider:
+            return own
+        return self._get_kiosk_player(player.player_id)
+
     def _on_player_state_updated(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
         """Publish effective Sendspin track changes to this server's connected browsers."""
-        if isinstance(player, WebKioskPlayer) and player.player_id in self._ws_clients:
-            self.broadcast_player_name(player)
-            self._publish_effective_media(player)
-        for player_id in tuple(self._ws_clients):
-            kiosk = self.provider.mass.players.get_player(player_id)
-            if kiosk is not None:
-                self._publish_group(kiosk)
+        kiosk = self._kiosk_for_player(player)
+        if kiosk is not None and kiosk.protocol_id in self._ws_clients:
+            self.broadcast_player_name(kiosk)
+            self._publish_effective_media(kiosk)
+        for protocol_id in tuple(self._ws_clients):
+            ma_player = self.provider.mass.players.get_player(
+                self.provider.get_player_id(protocol_id), raise_unavailable=False
+            )
+            if ma_player is not None:
+                self._publish_group(ma_player, ws_key=protocol_id)
         if player.player_id in self._display_clients:
             self._publish_display_state(player.player_id)
             media = player.state.current_media
@@ -445,42 +460,54 @@ class WebKioskHTTPServer:
             ) != self._display_lyrics.get(player.player_id):
                 self.provider._spawn(self._publish_display_lyrics(player.player_id))
 
-    def _publish_group(self, player: Player, *, force: bool = False) -> None:
+    def _publish_group(
+        self, player: Player, *, ws_key: str | None = None, force: bool = False
+    ) -> None:
         """Publish actual MA group membership, including changes to the leader name."""
+        key = ws_key or (
+            kiosk.protocol_id if (kiosk := self._kiosk_for_player(player)) else player.player_id
+        )
         state = player.state
         group_id = state.active_group or state.synced_to
         # A linked output can join a group before the native player's state is refreshed.
-        output = self.provider.mass.players.get_player(player.active_output_protocol or "")
+        output_id = player.active_output_protocol or ""
+        output = player.attached_protocols.get(
+            output_id
+        ) or self.provider.mass.players.get_protocol(output_id)
         if not group_id and output is not None:
-            group_id = output.state.active_group or output.state.synced_to
-            if not group_id and len(output.state.group_members) > 1:
+            group_id = output.synced_to
+            if not group_id and len(output.group_members) > 1:
                 group_id = player.player_id
         if not group_id and len(state.group_members) > 1:
             group_id = player.player_id
         group = self.provider.mass.players.get_player(group_id) if group_id else None
         signature = (group_id, group.state.name if group else None)
-        if not force and self._group_signatures.get(player.player_id) == signature:
+        if not force and self._group_signatures.get(key) == signature:
             return
-        self._group_signatures[player.player_id] = signature
+        self._group_signatures[key] = signature
         message = json.dumps(
             {"type": "group", "group_id": signature[0], "group_name": signature[1]}
         )
-        for ws in self._ws_clients.get(player.player_id, set()):
+        for ws in self._ws_clients.get(key, set()):
             if not ws.closed:
-                self._post(ws, message, player.player_id)
+                self._post(ws, message, key)
 
     def _publish_effective_media(self, player: WebKioskPlayer, *, force: bool = False) -> None:
         """Publish a new metadata generation when the track the pages hear changes."""
+        ma_player = player.player or self.provider.mass.players.get_player(
+            player.ma_player_id, raise_unavailable=False
+        )
         if (
             not player.sendspin_client_id
-            or player.active_output_protocol != player.sendspin_client_id
+            or ma_player is None
+            or ma_player.active_output_protocol != player.sendspin_client_id
         ):
             if player.serves_flow:
                 self._publish_flow_item(player)
             return
         media = (
-            player.state.current_media
-            if player.state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            ma_player.state.current_media
+            if ma_player.state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
             else None
         )
         signature = (
@@ -510,7 +537,12 @@ class WebKioskHTTPServer:
 
     def _publish_flow_item(self, player: WebKioskPlayer) -> None:
         """Send the pages the queue's new current item while they play its flow stream."""
-        state = player.state
+        ma_player = player.player or self.provider.mass.players.get_player(
+            player.ma_player_id, raise_unavailable=False
+        )
+        if ma_player is None:
+            return
+        state = ma_player.state
         media = state.current_media
         if (
             state.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
@@ -591,14 +623,17 @@ class WebKioskHTTPServer:
         prefix = self._get_prefix(request)
         players = (
             "".join(
-                f"<li>{html_escape(p.display_name)} — {html_escape(p.state.playback_state.value)}</li>"
-                for p in self.provider.players
+                f"<li>{html_escape(p.display_name)} — "
+                f"{html_escape(p.player.state.playback_state.value if p.player is not None else p.playback_state.value)}</li>"
+                for p in self.provider.protocols
             )
             or "<li>No players registered</li>"
         )
         hostname = request.url.host or request.host.split(":")[0]
         host_addr = f"[{hostname}]" if ":" in hostname else hostname
-        sendspin_url = f"http://{host_addr}:{SENDSPIN_SERVER_PORT}"
+        sendspin_prov = self.provider.mass.get_provider("sendspin")
+        sendspin_port = getattr(sendspin_prov, "server_port", DEFAULT_SERVER_PORT)
+        sendspin_url = f"http://{host_addr}:{sendspin_port}"
         html = f"""<!DOCTYPE html>
 <html>
 <head><title>Web Kiosk</title>
@@ -731,7 +766,7 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
             {
                 "status": "ok",
                 "provider": "web_kiosk",
-                "players": len(self.provider.players),
+                "players": len(self.provider.protocols),
             }
         )
 
@@ -801,13 +836,13 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
                 player.on_ws_connected()
             # Tell the kiosk its server-derived player_id so it can target MA
             # JSON-RPC playback commands before the first "play" push arrives.
-            custom_name = player.config.name if player else None
+            custom_name = player.configured_name if player else None
             self._player_names[player_id] = custom_name
             self._update_output_mode(player_id)
             welcome = json.dumps(
                 {
                     "type": "welcome",
-                    "player_id": player_id,
+                    "player_id": player.ma_player_id if player else player_id,
                     "custom_name": custom_name,
                     "server_version": self.provider.mass.version,
                     # Seconds a seek leaves before the end of a song; the
@@ -908,7 +943,7 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
 
     async def _send_queue_snapshot(self, ws: web.WebSocketResponse, player_id: str) -> None:
         """Send the current compact queue to one player page that asked for it."""
-        payload = self._display_only_queue_snapshot(player_id)
+        payload = self._display_only_queue_snapshot(self.provider.get_player_id(player_id))
         if payload is None:
             return
         async with self._outbound_lock(player_id):
@@ -961,7 +996,7 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
 
     def _publish_display_queue(self, player_id: str) -> None:
         """Send a compact queue snapshot to display and queue-enabled pages."""
-        payload = self._display_only_queue_snapshot(player_id)
+        payload = self._display_only_queue_snapshot(self.provider.get_player_id(player_id))
         if payload is None:
             return
         signature = self._display_queue_signature(payload)
@@ -988,7 +1023,8 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
             if any(ws in self._ws_queue_requested for ws in clients)
         )
         for player_id in player_ids:
-            queue = self.provider.mass.player_queues.get_active_queue(player_id)
+            ma_id = self.provider.get_player_id(player_id)
+            queue = self.provider.mass.player_queues.get_active_queue(ma_id)
             if queue is None:
                 continue
             if queue_id is None or queue.queue_id == queue_id:
@@ -1004,7 +1040,8 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
         queue: PlayerQueue | None = None
         if media is not None:
             duration, _start = media_timeline(media)
-        if isinstance(player, WebKioskPlayer) and player.serves_flow:
+        kiosk = self._kiosk_for_player(player)
+        if kiosk is not None and kiosk.serves_flow:
             queue = self.provider.mass.player_queues.get_active_queue(player.player_id)
             if queue is not None:
                 elapsed = queue.corrected_elapsed_time
@@ -1190,14 +1227,14 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
             lock = self._outbound_locks.get(player_id)
             if lock is not None and not lock.locked():
                 del self._outbound_locks[player_id]
-            offline_player = self.provider.mass.players.get_player(player_id)
-            if offline_player and isinstance(offline_player, WebKioskPlayer):
+            offline_player = self._get_kiosk_player(player_id)
+            if offline_player is not None:
                 offline_player.on_ws_disconnected()
             # Gone for good only if nothing reconnects. A reload does.
             self.provider.schedule_player_close(player_id)
             self._flow_items.pop(player_id, None)
         elif (
-            isinstance(kiosk := self.provider.mass.players.get_player(player_id), WebKioskPlayer)
+            (kiosk := self._get_kiosk_player(player_id)) is not None
             and kiosk.serves_flow
             and played == kiosk.playback_generation
         ):
@@ -1225,11 +1262,15 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
 
     def _needs_native_output(self, player: WebKioskPlayer) -> bool:
         """Return whether an HTML5 tab needs playback moved off the Sendspin output."""
+        ma_player = player.player or self.provider.mass.players.get_player(
+            player.ma_player_id, raise_unavailable=False
+        )
         return bool(
             player.html5_requested
             and player.sendspin_client_id
             and not player.sendspin_fallback
-            and player.active_output_protocol == player.sendspin_client_id
+            and ma_player is not None
+            and ma_player.active_output_protocol == player.sendspin_client_id
         )
 
     async def _move_playback_to_native_output(self, player: WebKioskPlayer) -> None:
@@ -1253,8 +1294,16 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
         """Push the current play state to a freshly connected kiosk."""
         if player is None:
             return
-        self._publish_group(player, force=True)
-        if player.sendspin_client_id and player.active_output_protocol == player.sendspin_client_id:
+        ma_player = player.player or self.provider.mass.players.get_player(
+            player.ma_player_id, raise_unavailable=False
+        )
+        if ma_player is not None:
+            self._publish_group(ma_player, ws_key=player.protocol_id, force=True)
+        if (
+            player.sendspin_client_id
+            and ma_player is not None
+            and ma_player.active_output_protocol == player.sendspin_client_id
+        ):
             self._publish_effective_media(player, force=True)
             return
         # A stream that started after this page connected (moving playback off
@@ -1651,9 +1700,9 @@ small {{ color: #9a9aa6; display: block; margin-top: 4px; }}
 
     def _get_kiosk_player(self, player_id: str) -> WebKioskPlayer | None:
         """Return the WebKioskPlayer for player_id if it belongs to this provider, else None."""
-        player = self.provider.mass.players.get_player(player_id, raise_unavailable=False)
-        if isinstance(player, WebKioskPlayer) and player.provider == self.provider:
-            return player
+        protocol = self.provider.mass.players.get_protocol(player_id)
+        if isinstance(protocol, WebKioskPlayer) and protocol.provider is self.provider:
+            return protocol
         return None
 
     def _get_prefix(self, request: web.Request) -> str:

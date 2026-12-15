@@ -35,18 +35,23 @@ def _page_server(
 
 
 def _playing_player(media: PlayerMedia) -> Mock:
-    """Return the state Player exposes while it plays the given media."""
-    player = Mock(
+    """Return the kiosk protocol and attached Player state while it plays the given media."""
+    ma_player = Mock(
         player_id="wk_test",
+        active_output_protocol="client",
+        attached_protocols={},
+        state=Mock(playback_state=PlaybackState.PLAYING, current_media=media),
+    )
+    return Mock(
+        player_id="wk_test",
+        protocol_id="wk_test",
         playback_generation="generation-1",
         sendspin_client_id="client",
-        active_output_protocol="client",
         serves_flow=False,
         current_media=media,
         corrected_elapsed_time=1.0,
+        player=ma_player,
     )
-    player.state = Mock(playback_state=PlaybackState.PLAYING, current_media=media)
-    return player
 
 
 def test_media_cache_follows_the_players_current_media(
@@ -64,7 +69,7 @@ def test_media_cache_follows_the_players_current_media(
     assert posted.call_count == 1
 
     media = PlayerMedia(uri="track", title="Second", duration=30)
-    player.state.current_media = media
+    player.player.state.current_media = media
     server._publish_effective_media(player)
     assert posted.call_count == 2
 
@@ -86,7 +91,7 @@ def test_group_cache_follows_the_group_name(
         "get_player",
         Mock(side_effect=lambda player_id, **_: group if player_id == "room" else None),
     )
-    kiosk = Mock(player_id="wk_test", active_output_protocol=None)
+    kiosk = Mock(player_id="wk_test", active_output_protocol=None, attached_protocols={})
     kiosk.state = Mock(active_group="room", synced_to=None, group_members=[])
 
     server._publish_group(kiosk)
@@ -143,7 +148,7 @@ def test_flow_item_follows_the_queue(
     media = PlayerMedia(
         uri="flow", title="Two", duration=30, source_id="wk_test", queue_item_id="q2"
     )
-    player.state.current_media = media
+    player.player.state.current_media = media
     player.current_media = media
     server._publish_flow_item(player)
     assert posted.call_count == 2

@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from aiosendspin.server import SendspinClient, SendspinServer
     from aiosendspin.server.server import ExternalStreamStartRequest
 
-    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
     from .provider import WebKioskProvider
@@ -123,8 +123,8 @@ class WebKioskSendspinBridge:
                     ]
                 },
             )
-            sendspin_prov.register_bridge_underlying_player(
-                self.client_id, self.kiosk_player.player_id
+            sendspin_prov.register_bridge_underlying_protocol(
+                self.client_id, self.kiosk_player.protocol_id
             )
         hello = self.hello_payload
         existing = self.sendspin_server.get_client(self.client_id)
@@ -137,7 +137,7 @@ class WebKioskSendspinBridge:
                     ]
                 },
                 hello,
-                underlying_player_id=self.kiosk_player.player_id,
+                underlying_protocol_id=self.kiosk_player.protocol_id,
             )
             self._client = existing
             return
@@ -228,7 +228,7 @@ class WebKioskSendspinBridgeManager(SendspinBridgeManagerBase[WebKioskSendspinBr
         client_id = player.sendspin_client_id
         sendspin = self.sendspin_provider
         if (
-            not self._should_have_bridge(player)
+            not self.qualifies(player)
             or not client_id
             or sendspin is None
             or self.sendspin_server is None
@@ -239,26 +239,15 @@ class WebKioskSendspinBridgeManager(SendspinBridgeManagerBase[WebKioskSendspinBr
             raise InvalidDataError("Sendspin identity ownership has not been verified")
         identifiers = {IdentifierType.UUID: player.device_info.identifiers[IdentifierType.UUID]}
         sendspin.register_bridge_identifiers(client_id, identifiers)
-        sendspin.register_bridge_underlying_player(client_id, player.player_id)
-        existing = self.mass.players.get_player(client_id)
+        sendspin.register_bridge_underlying_protocol(client_id, player.protocol_id)
+        existing = self.mass.players.get_protocol(client_id)
         if existing is None:
             return
-        parent = self.mass.players.get_player(existing.protocol_parent_id or "")
-        if (
-            parent is not None
-            and parent.provider.domain == "universal_player"
-            and {link.output_protocol_id for link in parent.linked_output_protocols} == {client_id}
-        ):
-            # Give MA's one-output wrapper the browser identity before native registration.
-            # MA then owns the wrapper replacement and configuration/group migration.
-            # No public controller or bridge API exposes this hand-off yet; removing it
-            # leaves both the wrapper and the kiosk player registered. Tracking: issue #44.
-            parent.device_info.add_identifier(IdentifierType.UUID, identifiers[IdentifierType.UUID])
         await sendspin.apply_bridge_claim(
             client_id,
             identifiers,
             self._create_bridge(player).hello_payload,
-            underlying_player_id=player.player_id,
+            underlying_protocol_id=player.protocol_id,
         )
 
     async def release_bridge(self, player_id: str, permanent: bool = False) -> None:
@@ -266,32 +255,33 @@ class WebKioskSendspinBridgeManager(SendspinBridgeManagerBase[WebKioskSendspinBr
         await self.remove_bridge(player_id, permanent=permanent)
         self._client_ids.pop(player_id, None)
 
-    def _bridge_client_id(self, player: Player) -> str | None:
-        """Return the browser Sendspin identity bridging the given player."""
-        if not isinstance(player, WebKioskPlayer):
-            return None
-        return player.sendspin_client_id
+    def qualifies(self, protocol: PlayerProtocol) -> bool:
+        """Bridge policy: the option is on, and the browser has announced an identity."""
+        provider = cast("WebKioskProvider", self.provider)
+        return (
+            provider.sendspin_bridge_enabled
+            and isinstance(protocol, WebKioskPlayer)
+            and bool(protocol.sendspin_client_id)
+            and not protocol.sendspin_fallback
+        )
 
-    def _create_bridge(self, player: Player) -> WebKioskSendspinBridge:
-        """Create a (not yet started) bridge for a kiosk player."""
+    def _own_client_id(self, protocol: PlayerProtocol) -> str | None:
+        """Return the browser Sendspin identity bridging the given protocol."""
+        if not isinstance(protocol, WebKioskPlayer):
+            return None
+        return protocol.sendspin_client_id
+
+    def _create_bridge(self, protocol: PlayerProtocol) -> WebKioskSendspinBridge:
+        """Create a (not yet started) bridge for a kiosk protocol."""
         sendspin_server = self.sendspin_server
         assert sendspin_server is not None  # guaranteed by _lifecycle_allows_bridge
-        kiosk_player = cast("WebKioskPlayer", player)
+        kiosk_player = cast("WebKioskPlayer", protocol)
         client_id = kiosk_player.sendspin_client_id
         if not client_id:
-            raise RuntimeError(f"Kiosk {kiosk_player.player_id} has no Sendspin client id")
+            raise RuntimeError(f"Kiosk {kiosk_player.protocol_id} has no Sendspin client id")
         return WebKioskSendspinBridge(
             cast("WebKioskProvider", self.provider),
             kiosk_player,
             sendspin_server,
             client_id,
-        )
-
-    def _should_have_bridge(self, player: Player) -> bool:
-        """Bridge policy: the option is on, and the browser has announced an identity."""
-        provider = cast("WebKioskProvider", self.provider)
-        return (
-            provider.sendspin_bridge_enabled
-            and isinstance(player, WebKioskPlayer)
-            and bool(player.sendspin_client_id)
         )

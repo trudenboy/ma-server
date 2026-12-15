@@ -6,7 +6,7 @@ import json
 import time
 from collections.abc import Coroutine
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, PropertyMock, patch
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
@@ -57,7 +57,7 @@ async def test_stream_end_reports_idle_without_a_queue_command(
     provider: WebKioskProvider, mass_mock: Mock, player: WebKioskPlayer
 ) -> None:
     """The end of a flow stream is the end of the queue: IDLE, and MA takes it from there."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     await player.play_media(_queue_media())
     player.update_position(30)
     play_media = AsyncMock()
@@ -109,7 +109,7 @@ async def test_reconnect_rebuilds_a_flow_stream_at_the_queue_position(
         corrected_elapsed_time=position,
     )
     mass_mock.players.cmd_seek = AsyncMock()
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
 
     assert player.can_refresh_stream()
     assert await player.refresh_stream()
@@ -123,7 +123,7 @@ async def test_flow_track_change_publishes_media_with_its_stream_start(
 ) -> None:
     """Each new queue item reaches the pages once, with where its song starts in the stream."""
     server, post, _send, wave = _pages(provider, player, Mock(closed=False))
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     await player.play_media(_queue_media())
     first = _queue_media()
     second = _queue_media("item-2", media_type=MediaType.TRACK)
@@ -134,6 +134,16 @@ async def test_flow_track_change_publishes_media_with_its_stream_start(
         synced_to=None,
         group_members=[],
     )
+    ma_cfg = Mock()
+    ma_cfg.name = None
+    ma_player = Mock(
+        player_id=player.player_id,
+        active_output_protocol=None,
+        attached_protocols={player.protocol_id: player},
+        config=ma_cfg,
+        state=state,
+    )
+    player._player = ma_player
 
     def messages() -> list[dict[str, object]]:
         return _sent(post)
@@ -141,34 +151,29 @@ async def test_flow_track_change_publishes_media_with_its_stream_start(
     def media_messages() -> list[dict[str, object]]:
         return [message for message in messages() if message["type"] == "media"]
 
-    patcher = patch.object(WebKioskPlayer, "state", new_callable=PropertyMock, return_value=state)
-    patcher.start()
-    try:
-        # The item the play message announced is not announced again.
-        server._on_player_state_updated(player, {})
-        assert media_messages() == []
+    # The item the play message announced is not announced again.
+    server._on_player_state_updated(ma_player, {})
+    assert media_messages() == []
 
-        # 200 s into the stream the queue reports item 2 at 12 s of the song.
-        player._track_started_at = time.monotonic() - 210
-        player.update_position(200)
-        player._attr_elapsed_time_last_updated = time.time()
-        mass_mock.player_queues.get.return_value = Mock(
-            corrected_elapsed_time=12.0, playback_speed=1.0, current_item=Mock()
-        )
-        state.current_media = second
-        server._on_player_state_updated(player, {})
-        server._on_player_state_updated(player, {})
+    # 200 s into the stream the queue reports item 2 at 12 s of the song.
+    player._track_started_at = time.monotonic() - 210
+    player.update_position(200)
+    player._attr_elapsed_time_last_updated = time.time()
+    mass_mock.player_queues.get.return_value = Mock(
+        corrected_elapsed_time=12.0, playback_speed=1.0, current_item=Mock()
+    )
+    state.current_media = second
+    server._on_player_state_updated(ma_player, {})
+    server._on_player_state_updated(ma_player, {})
 
-        media = media_messages()
-        assert len(media) == 1
-        assert media[0]["title"] == "Item-2"
-        assert media[0]["duration"] == 180
-        assert media[0]["start"] == pytest.approx(12 - 200, abs=0.5)
-        assert media[0]["playback_speed"] == 1.0
-        assert media[0]["wave_seq"] == 2
-        wave.assert_called_with(player.player_id, 2)
-    finally:
-        patcher.stop()
+    media = media_messages()
+    assert len(media) == 1
+    assert media[0]["title"] == "Item-2"
+    assert media[0]["duration"] == 180
+    assert media[0]["start"] == pytest.approx(12 - 200, abs=0.5)
+    assert media[0]["playback_speed"] == 1.0
+    assert media[0]["wave_seq"] == 2
+    wave.assert_called_with(player.player_id, 2)
 
 
 def _pages(
@@ -197,7 +202,7 @@ async def test_play_media_announces_its_first_item_once(
 ) -> None:
     """State updates inside play_media do not announce the item the play message carries."""
     server, post, _send, wave = _pages(provider, player, Mock(closed=False))
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     first = _queue_media()
     state = Mock(
         playback_state=PlaybackState.PLAYING,
@@ -206,12 +211,21 @@ async def test_play_media_announces_its_first_item_once(
         synced_to=None,
         group_members=[],
     )
+    ma_cfg = Mock()
+    ma_cfg.name = None
+    ma_player = Mock(
+        player_id=player.player_id,
+        active_output_protocol=None,
+        attached_protocols={player.protocol_id: player},
+        config=ma_cfg,
+        state=state,
+    )
+    player._player = ma_player
     # Music Assistant runs state subscribers synchronously inside update_state().
     cast("Any", player).update_state = Mock(
-        side_effect=lambda: server._on_player_state_updated(player, {})
+        side_effect=lambda: server._on_player_state_updated(ma_player, {})
     )
-    with patch.object(WebKioskPlayer, "state", new_callable=PropertyMock, return_value=state):
-        await player.play_media(first)
+    await player.play_media(first)
 
     stream = [m["type"] for m in _sent(post) if m["type"] in ("play", "media")]
     assert stream == ["play"]
@@ -225,7 +239,7 @@ async def test_page_that_received_the_current_stream_is_not_rebuilt(
     """A stream started after the page connected reached it; the snapshot does not restart it."""
     page = Mock(closed=False)
     server, _post, send, _wave = _pages(provider, player, page)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.player_queues.get.return_value = Mock(
         current_item=Mock(duration=180), corrected_elapsed_time=0.2
     )
@@ -265,7 +279,7 @@ async def test_page_leaving_a_shared_flow_rebuilds_it_for_the_others(
     """The queue follows one page's copy of the stream; when a page leaves, the rest get a new one."""
     leaving, staying = Mock(closed=False), Mock(closed=False)
     server, post, _send, _wave = _pages(provider, player, leaving, staying)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.player_queues.get.return_value = Mock(
         current_item=Mock(duration=180), corrected_elapsed_time=42.3
     )

@@ -19,7 +19,6 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 import music_assistant.providers.web_kiosk.provider as provider_module
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.providers.web_kiosk.constants import CONF_ENABLE_PARTY_QR
 from music_assistant.providers.web_kiosk.http_server import WebKioskHTTPServer
 from music_assistant.providers.web_kiosk.ownership import VerifiedSendspinClaim
@@ -86,11 +85,35 @@ def test_player_display_name_ip_based(provider: WebKioskProvider) -> None:
     assert provider.player_display_name("wk_192_168_10_15") == "Web Kiosk (192.168.10.15)"
 
 
+def _attach_ma_player(player: WebKioskPlayer, output: str = "native") -> Mock:
+    """Attach a mock MA Player owning active_output_protocol and state."""
+    ma_cfg = Mock()
+    ma_cfg.name = None
+    ma_player = Mock(
+        player_id=player.protocol_id,
+        active_output_protocol=output,
+        attached_protocols={player.protocol_id: player},
+        config=ma_cfg,
+        state=Mock(
+            current_media=None,
+            playback_state=PlaybackState.IDLE,
+            elapsed_time=None,
+            elapsed_time_last_updated=None,
+        ),
+    )
+    ma_player.name = player.name
+    ma_player.set_active_output_protocol.side_effect = lambda pid: setattr(
+        ma_player, "active_output_protocol", pid
+    )
+    player._player = ma_player
+    return ma_player
+
+
 async def test_get_or_register_player_registers_once(
     provider: WebKioskProvider, mass_mock: Mock
 ) -> None:
     """A new player id registers; a repeat call reuses the existing player."""
-    mass_mock.players.get_player.return_value = None
+    mass_mock.players.get_protocol.return_value = None
     mass_mock.players.register = AsyncMock()
 
     player = await provider.get_or_register_player("wk_test")
@@ -115,7 +138,7 @@ async def test_closed_page_unregisters_player_after_grace(
     """The last socket closing removes the player once the grace window passes."""
     monkeypatch.setattr(provider_module, "PLAYER_DISCONNECT_GRACE_SECONDS", 0.05)
     _run_tasks(mass_mock)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
 
     provider.schedule_player_close("wk_test")
     await asyncio.sleep(0.12)
@@ -129,7 +152,7 @@ async def test_reconnect_during_grace_keeps_player(
     """A socket that returns inside the window cancels removal. A reload does this."""
     monkeypatch.setattr(provider_module, "PLAYER_DISCONNECT_GRACE_SECONDS", 0.05)
     _run_tasks(mass_mock)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
 
     provider.schedule_player_close("wk_test")
     provider.cancel_player_close("wk_test")
@@ -144,7 +167,7 @@ async def test_close_waits_while_another_browser_is_connected(
     """A grace timer that wakes while a socket is open leaves the player registered."""
     monkeypatch.setattr(provider_module, "PLAYER_DISCONNECT_GRACE_SECONDS", 0.05)
     _run_tasks(mass_mock)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     provider.http_server = Mock()
     provider.http_server.client_count.return_value = 1
 
@@ -217,7 +240,7 @@ async def test_concurrent_tabs_share_one_registered_player(
             raise RuntimeError("Duplicate registration")
         registry[player.player_id] = player  # type: ignore[attr-defined]
 
-    mass_mock.players.get_player.side_effect = lambda player_id, **_: registry.get(player_id)
+    mass_mock.players.get_protocol.side_effect = lambda player_id, **_: registry.get(player_id)
     mass_mock.players.register.side_effect = register
     first = asyncio.create_task(provider.get_or_register_player("wk_shared"))
     await entered.wait()
@@ -234,11 +257,7 @@ async def test_unload_unregisters_disabled_players(
     provider: WebKioskProvider, mass_mock: Mock, player: object
 ) -> None:
     """Disabled kiosks do not remain attached to an unloaded provider."""
-
-    def iter_players(**kwargs: object) -> list[object]:
-        return [player] if kwargs.get("return_disabled") else []
-
-    mass_mock.players.iter_players.side_effect = iter_players
+    mass_mock.players.iter_protocols.return_value = [player]
     await provider.unload()
 
     mass_mock.players.unregister.assert_awaited_once_with("wk_test")
@@ -251,7 +270,7 @@ async def test_unload_reports_unexpected_unregister_failures(
     provider: WebKioskProvider, player: WebKioskPlayer, mass_mock: Mock, error: Exception
 ) -> None:
     """Expected player failures are tolerated; programming failures reach the caller."""
-    mass_mock.players.iter_players.return_value = [player]
+    mass_mock.players.iter_protocols.return_value = [player]
     mass_mock.players.unregister.side_effect = error
     if isinstance(error, RuntimeError):
         with pytest.raises(RuntimeError, match="Broken teardown"):
@@ -265,7 +284,7 @@ async def test_idle_timeout_keeps_a_connected_browser(
 ) -> None:
     """An open kiosk never disappears from MA just because playback is idle."""
     _run_tasks(mass_mock)
-    mass_mock.players.iter_players.return_value = [player]
+    mass_mock.players.iter_protocols.return_value = [player]
     provider.http_server = Mock()
     provider.http_server.client_count.return_value = 1
     provider.http_server.stop = AsyncMock()
@@ -296,7 +315,7 @@ async def test_unload_waits_for_an_inflight_disconnect_removal(
     """An old disconnect removal cannot continue after provider unload returns."""
     monkeypatch.setattr(provider_module, "PLAYER_DISCONNECT_GRACE_SECONDS", 0)
     _run_tasks(mass_mock)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     entered = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -358,7 +377,7 @@ async def test_background_media_work_reports_unexpected_errors(
         provider.spawn_lyrics("wk_test", 1)
     else:
         _playing_at_end(player)
-        mass_mock.players.get_player.return_value = player
+        mass_mock.players.get_protocol.return_value = player
         cast("Any", player).stop = AsyncMock(side_effect=error)
         provider.track_ended("wk_test", cast("WebKioskPlayer", player).playback_generation)
 
@@ -378,7 +397,7 @@ async def test_queued_end_task_rechecks_generation_before_advancing(
         return task
 
     mass_mock.create_task.side_effect = spawn
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.player_queues.get_active_queue.return_value = Mock(
         queue_id="wk_test", current_index=0
     )
@@ -409,7 +428,7 @@ async def test_closing_kiosk_preserves_sendspin_settings(
             player.player_id, "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
         ),
     )
-    mass_mock.players.get_player.side_effect = lambda pid, **_: (
+    mass_mock.players.get_protocol.side_effect = lambda pid, **_: (
         player if pid == "wk_test" else Mock()
     )
     provider.schedule_player_close(player.player_id)
@@ -445,14 +464,17 @@ async def test_sendspin_identity_has_one_kiosk_owner(
     )
     assert first.sendspin_client_id is None
     assert second.sendspin_client_id == "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
-    mass_mock.players.get_player.return_value = Mock()
+    provider.bridge_manager._client_ids[second.protocol_id] = (
+        "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
+    )
+    mass_mock.players.get_protocol.return_value = Mock(underlying_protocol_id=second.protocol_id)
     await provider.remove_player(first.player_id)
-    mass_mock.players.unregister.assert_awaited_once_with("wk_first", permanent=True)
-    mass_mock.players.unregister.reset_mock()
+    mass_mock.players.remove_protocol.assert_awaited_once_with("wk_first")
+    mass_mock.players.remove_protocol.reset_mock()
     await provider.remove_player(second.player_id)
-    assert mass_mock.players.unregister.await_args_list == [
-        (("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",), {"permanent": True}),
-        (("wk_second",), {"permanent": True}),
+    assert mass_mock.players.remove_protocol.await_args_list == [
+        (("hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",), {}),
+        (("wk_second",), {}),
     ]
 
 
@@ -511,7 +533,8 @@ async def test_sendspin_fallback_resumes_only_playing_queue(
     client_id = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     player.sendspin_client_id = client_id
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, client_id)
-    mass_mock.players.get_player = Mock(
+    ma_player = _attach_ma_player(player)
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda player_id, **_: player if player_id == player.player_id else None
     )
     queue = PlayerQueue(
@@ -528,7 +551,7 @@ async def test_sendspin_fallback_resumes_only_playing_queue(
     await provider.fallback_sendspin(player.player_id, expected_client_id=client_id)
 
     assert player.sendspin_fallback
-    assert player.active_output_protocol == "native"
+    assert ma_player.active_output_protocol == "native"
     assert mass_mock.player_queues.resume.await_count == int(resumed)
     assert queue.state == queue_state
 
@@ -540,8 +563,8 @@ async def test_failed_fallback_teardown_returns_the_output_to_sendspin(
     client_id = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     player.sendspin_client_id = client_id
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, client_id)
-    player.set_active_output_protocol(client_id)
-    mass_mock.players.get_player = Mock(
+    ma_player = _attach_ma_player(player, output=client_id)
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda player_id, **_: player if player_id == player.player_id else None
     )
     queue = PlayerQueue(
@@ -560,7 +583,7 @@ async def test_failed_fallback_teardown_returns_the_output_to_sendspin(
         await provider.fallback_sendspin(player.player_id, expected_client_id=client_id)
 
     assert not player.sendspin_fallback
-    assert player.active_output_protocol == client_id
+    assert ma_player.active_output_protocol == client_id
     mass_mock.player_queues.resume.assert_not_awaited()
 
 
@@ -587,7 +610,8 @@ async def test_sendspin_fallback_resumes_inside_the_track(
     client_id = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     player.sendspin_client_id = client_id
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, client_id)
-    mass_mock.players.get_player = Mock(
+    _attach_ma_player(player)
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda player_id, **_: player if player_id == player.player_id else None
     )
     queue = PlayerQueue(
@@ -633,7 +657,7 @@ async def test_announcement_end_reports_idle_without_advancing_queue(
         )
     )
     player.note_seek(5)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.player_queues.play_index = AsyncMock()
 
     await provider._finish_playback("wk_test", player.playback_generation)
@@ -720,9 +744,9 @@ async def test_failed_html5_stream_stops_current_playback(
 ) -> None:
     """A stream the browser cannot load ends playback instead of staying PLAYING."""
     await player.play_media(PlayerMedia(uri="broken", duration=180, source_id="wk_test"))
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
 
-    def state() -> PlaybackState:
+    def state() -> object:
         return player.playback_state
 
     await provider._stop_failed_playback("wk_test", "stale-generation")
@@ -754,9 +778,9 @@ async def test_unload_cancels_completion_work_in_flight(
         finished.set()
 
     _playing_at_end(player)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     player.stop = hold_transition  # type: ignore[method-assign]
-    mass_mock.players.iter_players = Mock(return_value=[])
+    mass_mock.players.iter_protocols = Mock(return_value=[])
 
     provider.track_ended("wk_test", player.playback_generation)
     await asyncio.wait_for(entered.wait(), 1)
@@ -776,9 +800,12 @@ async def test_sendspin_fallback_of_sync_follower_leaves_the_group_like_ungroup(
     client_id = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     player.sendspin_client_id = client_id
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, client_id)
+    ma_player = _attach_ma_player(player, output=client_id)
     leader = Mock(player_id="speaker", set_members=AsyncMock())
     protocol = Mock(player_id=client_id, synced_to="speaker", group_members=[])
-    players = {player.player_id: player, client_id: protocol, "speaker": leader}
+    protocols = {player.protocol_id: player, client_id: protocol}
+    players = {player.player_id: ma_player, "speaker": leader}
+    mass_mock.players.get_protocol = Mock(side_effect=lambda pid, **_: protocols.get(pid))
     mass_mock.players.get_player = Mock(side_effect=lambda pid, **_: players.get(pid))
     leader_queue = PlayerQueue(
         queue_id="speaker",
@@ -803,7 +830,7 @@ async def test_sendspin_fallback_of_sync_follower_leaves_the_group_like_ungroup(
     )
     provider.bridge_manager.remove_bridge.assert_awaited_once_with(player.player_id)
     mass_mock.players.unregister.assert_not_awaited()
-    assert player.active_output_protocol == "native"
+    assert ma_player.active_output_protocol == "native"
     mass_mock.player_queues.resume.assert_not_awaited()
     mass_mock.player_queues.play_media.assert_not_awaited()
     mass_mock.player_queues.load.assert_not_awaited()
@@ -822,7 +849,7 @@ async def test_unload_cancels_browser_fallback_in_flight(
         return task
 
     mass_mock.create_task = Mock(side_effect=spawn)
-    mass_mock.players.iter_players = Mock(return_value=[])
+    mass_mock.players.iter_protocols = Mock(return_value=[])
     entered = asyncio.Event()
     finished = asyncio.Event()
 
@@ -850,7 +877,8 @@ async def test_stop_during_fallback_teardown_is_not_undone(
     client_id = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     player.sendspin_client_id = client_id
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, client_id)
-    mass_mock.players.get_player = Mock(
+    _attach_ma_player(player)
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda pid, **_: player if pid == player.player_id else None
     )
     queue = PlayerQueue(
@@ -923,7 +951,7 @@ async def test_stream_end_goes_idle_and_leaves_the_queue_to_music_assistant(
 ) -> None:
     """At the end of its stream the kiosk reports IDLE and issues no queue command."""
     _playing_at_end(player)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.player_queues.play_index = AsyncMock()
     mass_mock.player_queues.get_active_queue = Mock()
 
@@ -944,7 +972,7 @@ async def test_end_reports_do_not_wait_for_the_playback_lock(
         PlayerMedia(uri="announce", media_type=MediaType.ANNOUNCEMENT, duration=4)
     )
     player.note_seek(4)
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     held = asyncio.Event()
     release = asyncio.Event()
 
@@ -966,36 +994,6 @@ async def test_end_reports_do_not_wait_for_the_playback_lock(
     finally:
         release.set()
         await holder
-
-
-async def _kiosk_queue(
-    mass_mock: Mock, player: WebKioskPlayer, *item_ids: str
-) -> PlayerQueuesController:
-    """Give the kiosk a real Music Assistant queue that is playing its first item."""
-    mass_mock.config.get_raw_core_config_value.return_value = "GLOBAL"
-    # The stream layer behind the queue's item loader: no seek, no stream length.
-    mass_mock.streams.audio.get_stream_details = AsyncMock(
-        return_value=Mock(seek_position=0, duration=None)
-    )
-    queues = PlayerQueuesController(mass_mock)
-    mass_mock.player_queues = queues
-    await queues.on_player_register(player)
-    queues.update_items(
-        player.player_id,
-        [
-            QueueItem(queue_id=player.player_id, queue_item_id=item_id, name=item_id, duration=30)
-            for item_id in item_ids
-        ],
-    )
-    queue = queues.get(player.player_id)
-    assert queue is not None
-    queue.current_index = 0
-    mass_mock.players.get_player.return_value = player
-    await player.play_media(
-        PlayerMedia(uri=item_ids[0], duration=30, source_id="wk_test", queue_item_id=item_ids[0])
-    )
-    player.note_seek(29)
-    return queues
 
 
 async def test_owned_work_finishes_when_its_caller_is_cancelled(

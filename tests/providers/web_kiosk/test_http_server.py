@@ -103,7 +103,7 @@ async def test_ws_rejects_invalid_positions(
     position: object,
 ) -> None:
     """Invalid positions cannot corrupt durationless playback or break the connection."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     ws = await http_client.ws_connect("/ws?device_id=test")
     await ws.receive_json()
     player._attr_playback_state = PlaybackState.PLAYING
@@ -137,7 +137,7 @@ async def test_ws_accepts_finite_positions(
     position: float,
 ) -> None:
     """Finite non-negative reports still update the durationless player clock."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     ws = await http_client.ws_connect("/ws?device_id=test")
     await ws.receive_json()
     player._attr_playback_state = PlaybackState.PLAYING
@@ -168,7 +168,7 @@ async def test_ws_ignores_position_reports_of_another_playback(
     generation: str | None,
 ) -> None:
     """A delayed report from a previous stream on another tab cannot move the clock."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     current = await http_client.ws_connect("/ws?device_id=test")
     await current.receive_json()
     stale = await http_client.ws_connect("/ws?device_id=test")
@@ -195,7 +195,7 @@ async def test_stream_requires_token(
 ) -> None:
     """GET /stream/{player_id} rejects a request without a valid token."""
     registered = WebKioskPlayer(provider, "wk_test", name="Test Kiosk")
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
 
     resp = await http_client.get("/stream/wk_test?token=wrong")
 
@@ -210,7 +210,7 @@ async def test_stream_redirects_to_ma_url(
     media.uri = "spotify://track/1"
     registered = WebKioskPlayer(provider, "wk_test", name="Test Kiosk")
     registered._attr_current_media = media
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
     token = provider.get_stream_token("wk_test")
 
     resp = await http_client.get(f"/stream/wk_test?token={token}", allow_redirects=False)
@@ -749,7 +749,7 @@ async def test_delayed_ended_cannot_end_a_replacement_stream(
         return task
 
     mass_mock.create_task.side_effect = spawn
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     provider.spawn_wave = Mock()  # type: ignore[method-assign]
     provider.spawn_lyrics = Mock()  # type: ignore[method-assign]
     await player.play_media(
@@ -847,7 +847,7 @@ async def test_ws_reports_browser_volume_capability(
     volume_control: str | None,
 ) -> None:
     """MA exposes volume only after the connected browser reports it can apply commands."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     query = "" if volume_control is None else "?volume_control=" + volume_control
     ws = await http_client.ws_connect("/ws" + query)
     await ws.receive_json()
@@ -867,7 +867,7 @@ async def test_ws_volume_capability_tracks_sendspin_and_html5_playback(
     http_client: TestClient[Any, Any], mass_mock: Mock, player: WebKioskPlayer
 ) -> None:
     """Sendspin gains software volume, and returning to hardware-only HTML5 removes it."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     ws = await http_client.ws_connect("/ws?volume_control=0")
     await ws.receive_json()
     changed = asyncio.Event()
@@ -891,7 +891,7 @@ async def test_browser_device_info_describes_browser(
     http_client: TestClient[Any, Any], mass_mock: Mock, player: WebKioskPlayer
 ) -> None:
     """Browser identification replaces repeated provider-name placeholders."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/129.0.0.0 Safari/537.36"
     ws = await http_client.ws_connect("/ws", headers={"User-Agent": agent})
     welcome = await ws.receive_json()
@@ -937,7 +937,7 @@ async def test_html5_reconnect_prepares_stream_at_current_song_position(
     )
     if paused:
         await registered.pause()
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
 
     seek_positions: list[int] = []
 
@@ -1004,7 +1004,7 @@ async def test_idle_reconnect_restores_volume_before_playback(
     registered = WebKioskPlayer(provider, "wk_idle", name="Idle")
     registered.update_state = Mock()  # type: ignore[misc,method-assign]
     registered._attr_volume_level = 30
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
     ws = await http_client.ws_connect("/ws?device_id=idle")
     await ws.receive_json()
     async with asyncio.timeout(1):
@@ -1195,7 +1195,7 @@ async def test_reconnect_snapshot_restores_mute(
     registered = WebKioskPlayer(provider, "wk_muted", name="Muted")
     registered.update_state = Mock()  # type: ignore[misc,method-assign]
     registered._attr_volume_muted = True
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
     ws = await http_client.ws_connect("/ws?device_id=muted")
     await ws.receive_json()
     async with asyncio.timeout(1):
@@ -1235,7 +1235,7 @@ async def test_snapshot_is_not_interleaved_with_a_track_change(
         return task
 
     mass_mock.create_task.side_effect = spawn
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.players.cmd_seek = AsyncMock()
     mass_mock.players.cmd_pause = AsyncMock()
     provider.spawn_wave = Mock()  # type: ignore[method-assign]
@@ -1274,7 +1274,7 @@ async def test_reload_during_an_announcement_receives_the_announcement(
     player: WebKioskPlayer,
 ) -> None:
     """The announcement holds the playback lock; a reloaded page still gets it and reports."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     provider.spawn_wave = Mock()  # type: ignore[method-assign]
     provider.spawn_lyrics = Mock()  # type: ignore[method-assign]
     await player.play_media(
@@ -1310,7 +1310,7 @@ async def test_page_reports_are_handled_while_its_snapshot_waits(
     player: WebKioskPlayer,
 ) -> None:
     """A snapshot waiting for a playback command does not stop the page's reports."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     mass_mock.players.cmd_seek = AsyncMock()
     provider.spawn_wave = Mock()  # type: ignore[method-assign]
     provider.spawn_lyrics = Mock()  # type: ignore[method-assign]
@@ -1356,7 +1356,7 @@ async def test_failed_page_preparation_closes_the_socket_for_a_reconnect(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A page that could not get its play state is closed, so it reconnects and retries."""
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
     provider.spawn_wave = Mock()  # type: ignore[method-assign]
     provider.spawn_lyrics = Mock()  # type: ignore[method-assign]
     _serve_flow(mass_mock, "wk_test", 30)
@@ -1431,7 +1431,7 @@ async def test_closing_the_page_does_not_interrupt_its_stream_rebuild(
         PlayerMedia(uri="track", duration=180, source_id="wk_rebuild", queue_item_id="item")
     )
     await registered.pause()
-    mass_mock.players.get_player.return_value = registered
+    mass_mock.players.get_protocol.return_value = registered
     seeking = asyncio.Event()
     release = asyncio.Event()
 

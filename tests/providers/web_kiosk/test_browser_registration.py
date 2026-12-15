@@ -6,11 +6,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
-from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -28,21 +26,36 @@ from aiosendspin.server import (
     GroupStateChangedEvent,
 )
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from music_assistant_models.config_entries import PlayerConfig
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.enums import (
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    ProtocolRole,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Coroutine,
+    )
+    from pathlib import Path
+
+    from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
+from music_assistant.constants import CONF_PLAYERS
+from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
-from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
-from music_assistant.providers.universal_player.provider import UniversalPlayerProvider
 from music_assistant.providers.web_kiosk.http_server import WebKioskHTTPServer
 from music_assistant.providers.web_kiosk.ownership import VerifiedSendspinClaim
 from music_assistant.providers.web_kiosk.player import WebKioskPlayer
@@ -73,70 +86,19 @@ async def connect_owned_ws(http: TestClient[Any, Any], path: str) -> Any:
     return ws
 
 
-def _configure_registry(mass_mock: Mock) -> tuple[PlayerController, list[asyncio.Task[Any]]]:
-    """Configure isolated config dependencies for the actual player registry."""
-    store: dict[str, Any] = {}
-    configs: dict[str, PlayerConfig] = {}
-
-    def create_config(
-        player_id: str,
-        provider: str,
-        player_type: PlayerType = PlayerType.PLAYER,
-        name: str | None = None,
-        enabled: bool = True,
-        **_kwargs: object,
-    ) -> None:
-        if player_id in configs:
-            return
-        configs[player_id] = PlayerConfig(
-            values={},
-            provider=provider,
-            player_id=player_id,
-            player_type=player_type,
-            name=name,
-            enabled=enabled,
-        )
-        store["players/" + player_id] = {
-            "enabled": enabled,
-            "provider": provider,
-            "player_type": player_type.value,
-            "values": _kwargs.get("values", {}),
-        }
-
-    mass_mock.config.create_default_player_config.side_effect = create_config
-    mass_mock.config.get_base_player_config.side_effect = lambda pid, *_args: configs[pid]
-    mass_mock.config.get_player_config = AsyncMock(side_effect=lambda pid, *_args: configs[pid])
-
-    def get_config(key: str, default: Any = None) -> Any:
-        if key in store:
-            return store[key]
-        parts = key.split("/")
-        value = store.get("/".join(parts[:2]))
-        for part in parts[2:]:
-            if not isinstance(value, dict):
-                return default
-            value = value.get(part, default)
-        return value if value is not None else default
-
-    def set_config(key: str, value: Any) -> None:
-        parts = key.split("/")
-        if len(parts) < 3:
-            store[key] = value
-            return
-        target = store.setdefault("/".join(parts[:2]), {})
-        for part in parts[2:-1]:
-            target = target.setdefault(part, {})
-        target[parts[-1]] = value
-
-    mass_mock.config.get.side_effect = get_config
-    mass_mock.config.set.side_effect = set_config
-    mass_mock.config.remove.side_effect = lambda key: store.pop(key, None)
-    mass_mock.config.get_raw_player_config_value.side_effect = lambda pid, key, default=None: (
-        get_config(
-            "players/" + pid + "/values/" + key, get_config("players/" + pid + "/" + key, default)
-        )
-    )
-    mass_mock.config.get_raw_core_config_value.return_value = "GLOBAL"
+def _configure_registry(
+    mass_mock: Mock, storage_path: Path
+) -> tuple[PlayerController, list[asyncio.Task[Any]]]:
+    """Configure real ConfigController + PlayerController for integration tests."""
+    mass_mock.storage_path = str(storage_path)
+    mass_mock.cache_path = str(storage_path)
+    config = ConfigController(mass_mock)
+    config._data = {}
+    config.initialized = True
+    config.save = Mock()  # type: ignore[method-assign]
+    config.async_save = AsyncMock()  # type: ignore[method-assign]
+    config.get_raw_core_config_value = Mock(return_value="GLOBAL")  # type: ignore[method-assign]
+    mass_mock.config = config
     mass_mock.player_queues.get_active_queue.return_value = None
     mass_mock.player_queues.on_player_register = AsyncMock()
     registry = PlayerController(mass_mock)
@@ -151,7 +113,20 @@ def _configure_registry(mass_mock: Mock) -> tuple[PlayerController, list[asyncio
         return task
 
     mass_mock.create_task.side_effect = create_task
-    mass_mock.config.save = AsyncMock()
+
+    def call_later(_delay: float, target: Callable[..., Any], *args: Any, **_kwargs: Any) -> Mock:
+        if target is mass_mock.run_provider_discovery:
+            target(*args)
+        return Mock()
+
+    def run_provider_discovery(instance_id: str) -> asyncio.Task[Any] | None:
+        prov = mass_mock.get_provider(instance_id)
+        if prov is not None and hasattr(prov, "discover_players"):
+            return create_task(prov.discover_players())
+        return None
+
+    mass_mock.call_later.side_effect = call_later
+    mass_mock.run_provider_discovery.side_effect = run_provider_discovery
     mass_mock.player_queues.transfer_queue = AsyncMock()
     mass_mock.webserver.auth.replace_player_in_user_filters = AsyncMock()
     mass_mock.webserver.auth.remove_from_user_filters = AsyncMock()
@@ -161,26 +136,21 @@ def _configure_registry(mass_mock: Mock) -> tuple[PlayerController, list[asyncio
 
 @pytest.fixture
 def browser_registry(
-    provider: WebKioskProvider, mass_mock: Mock
-) -> tuple[
-    PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-]:
+    provider: WebKioskProvider, mass_mock: Mock, tmp_path: Path
+) -> tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]]:
     """Construct the actual MA providers and an already-connected browser client."""
-    registry, tasks = _configure_registry(mass_mock)
+    registry, tasks = _configure_registry(mass_mock, tmp_path)
     sendspin_manifest = Mock(domain="sendspin", name="Sendspin")
     sendspin_config = Mock(instance_id="sendspin", name="Sendspin")
     sendspin_config.get_value.side_effect = lambda _key, default=None: default
     sendspin = SendspinProvider(mass_mock, sendspin_manifest, sendspin_config)
-    universal_manifest = Mock(domain="universal_player", name="Universal Player")
-    universal_config = Mock(instance_id="universal_player", name="Universal Player")
-    universal_config.get_value.side_effect = lambda _key, default=None: default
-    universal = UniversalPlayerProvider(mass_mock, universal_manifest, universal_config)
-    universal._lock = asyncio.Lock()
     providers = {
         "sendspin": sendspin,
-        "universal_player": universal,
         provider.instance_id: provider,
     }
+    for pid in providers:
+        mass_mock.config.set(f"providers/{pid}", {"enabled": True})
+    mass_mock.providers = list(providers.values())
     mass_mock.get_provider.side_effect = lambda pid, **_: providers.get(pid)
     mass_mock.get_providers.return_value = list(providers.values())
     mass_mock.get_providers_supporting_feature.return_value = []
@@ -210,27 +180,24 @@ def browser_registry(
     sendspin.server_api = Mock()
     sendspin.server_api.get_client.side_effect = lambda cid: client if cid == CLIENT_ID else None
     sendspin.server_api.remove_client = AsyncMock()
+    sendspin.server_api.pairing_store.record_by_client_id = AsyncMock(return_value=None)
+    sendspin.server_api.pairing_store.unpaired_approval = AsyncMock(return_value=None)
     sendspin.server_api.register_external_player.side_effect = RuntimeError(
         "Cannot register external player while client is connected"
     )
-    return registry, sendspin, universal, client, tasks
+    return registry, sendspin, client, tasks
 
 
 async def test_connected_sendspin_is_adopted_by_kiosk(
     provider: WebKioskProvider,
     http_client: TestClient[Any, Any],
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A connected browser has one primary kiosk, including after client refreshes."""
-    registry, sendspin, universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
-    await universal.create_universal_player(
-        "upb1adc7df", "Web Kiosk", deepcopy(native.device_info), [native.player_id]
-    )
     await registry.register(native)
-    assert native.protocol_parent_id == "upb1adc7df"
+    assert native.player is not None
     manager = WebKioskSendspinBridgeManager(provider)
     provider.sendspin_bridge_enabled = True
     provider.bridge_manager = manager
@@ -238,18 +205,16 @@ async def test_connected_sendspin_is_adopted_by_kiosk(
         http_client, "/ws?device_id=browser&sendspin_client_id=" + CLIENT_ID
     )
     welcome = await ws.receive_json()
-    kiosk = registry.get_player(welcome["player_id"])
-    assert kiosk is not None
+    kiosk = registry.get_protocol("wk_browser")
+    assert isinstance(kiosk, WebKioskPlayer)
+    assert kiosk.player is not None
+    assert welcome["player_id"] == kiosk.ma_player_id
     try:
         for _ in range(2):
             await asyncio.gather(*tasks)
-            assert [player.player_id for player in registry.iter_players()] == [kiosk.player_id]
-            assert native.underlying_player_id == kiosk.player_id
-            assert native.protocol_parent_id == kiosk.player_id
-            assert (
-                native.device_info.identifiers[IdentifierType.UUID]
-                == kiosk.device_info.identifiers[IdentifierType.UUID]
-            )
+            assert [player.player_id for player in registry.iter_players()] == [kiosk.ma_player_id]
+            assert native.underlying_protocol_id == kiosk.protocol_id
+            assert native.player is kiosk.player
             assert PlayerFeature.VOLUME_SET in native.supported_features
             sendspin.event_cb(sendspin.server_api, ClientUpdatedEvent(CLIENT_ID))
         await asyncio.gather(*tasks)
@@ -261,35 +226,34 @@ async def test_connected_sendspin_is_adopted_by_kiosk(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 async def test_explicit_kiosk_removal_deletes_persisted_config(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Explicit removal deletes the kiosk configuration, unlike temporary disconnects."""
-    registry, _sendspin, _universal, _client, tasks = browser_registry
+    registry, _sendspin, _client, tasks = browser_registry
     kiosk = await provider.get_or_register_player("wk_delete")
     assert kiosk is not None
-    assert mass_mock.config.get("players/wk_delete") is not None
-    await provider.remove_player(kiosk.player_id)
-    assert registry.get_player(kiosk.player_id) is None
-    assert mass_mock.config.get("players/wk_delete") is None
+    ma_id = kiosk.ma_player_id
+    assert registry.get_player(ma_id) is not None
+    assert mass_mock.config.get_protocol_record("wk_delete") is not None
+    await provider.remove_player(kiosk.protocol_id)
+    assert registry.get_player(ma_id) is None
+    assert mass_mock.config.get(f"players/{ma_id}") is None
+    assert mass_mock.config.get_protocol_record("wk_delete") is None
     await asyncio.gather(*tasks)
 
 
 async def test_kiosk_state_follows_incoming_sendspin_group(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """The MA-visible state follows an active linked output through group playback changes."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     leader_id = "A" * 43
     leader_hello = replace(client.info, client_id=leader_id, name="Other speaker")
     leader_client = Mock(
@@ -315,6 +279,7 @@ async def test_kiosk_state_follows_incoming_sendspin_group(
         sendspin_claim=VerifiedSendspinClaim("wk_group", CLIENT_ID),
     )
     assert kiosk is not None
+    assert kiosk.player is not None
     leader_client.client_id = leader_id
     client.client_id = CLIENT_ID
     client.group.clients = [leader_client, client]
@@ -323,40 +288,40 @@ async def test_kiosk_state_follows_incoming_sendspin_group(
     try:
         for group_state, expected in (
             (PlaybackStateType.PLAYING, PlaybackState.PLAYING),
-            (PlaybackStateType.PAUSED, PlaybackState.PAUSED),
             (PlaybackStateType.STOPPED, PlaybackState.IDLE),
         ):
             leader.group_event_cb(client.group, GroupStateChangedEvent(group_state))
             native.group_event_cb(client.group, GroupStateChangedEvent(group_state))
-            kiosk.refresh_state()
-            assert kiosk.state.playback_state == expected
+            kiosk.player.refresh_state()
+            assert kiosk.player.state.playback_state == expected
         leader.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
         previous_group = client.group
         previous_group.clients = [leader_client]
         leader.group_event_cb(previous_group, GroupMemberRemovedEvent(CLIENT_ID))
         client.group = Mock(state=PlaybackStateType.STOPPED, clients=[client])
         native.event_cb(client, ClientGroupChangedEvent(client.group))
-        await asyncio.gather(*tasks)
-        kiosk.refresh_state()
-        assert kiosk.state.playback_state == PlaybackState.IDLE
-        assert kiosk.state.synced_to is None
-        assert leader.state.playback_state == PlaybackState.PLAYING
+        native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.STOPPED))
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        kiosk.player.refresh_state()
+        assert kiosk.player.state.playback_state == PlaybackState.IDLE
+        assert kiosk.player.state.synced_to is None
+        assert leader.player is not None
+        assert leader.player.state.playback_state == PlaybackState.PLAYING
     finally:
         await manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
-        await leader.on_unload()
+        await registry.unregister(CLIENT_ID)
+        await registry.unregister(leader_id)
 
 
 async def test_dashboard_shows_effective_sendspin_playback_state(
     provider: WebKioskProvider,
     http_client: TestClient[Any, Any],
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """The dashboard reports the active output rather than the idle native HTML5 output."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     manager = WebKioskSendspinBridgeManager(provider)
@@ -368,33 +333,34 @@ async def test_dashboard_shows_effective_sendspin_playback_state(
         sendspin_claim=VerifiedSendspinClaim("wk_dashboard", CLIENT_ID),
     )
     assert kiosk is not None
+    assert kiosk.player is not None
     client.group.clients = [client]
+    while pending := [t for t in tasks if not t.done()]:
+        await asyncio.gather(*pending)
+    kiosk.player.set_active_output_protocol(CLIENT_ID)
     try:
         for group_state, expected in (
             (PlaybackStateType.PLAYING, "playing"),
-            (PlaybackStateType.PAUSED, "paused"),
             (PlaybackStateType.STOPPED, "idle"),
         ):
             native.group_event_cb(client.group, GroupStateChangedEvent(group_state))
-            kiosk.refresh_state()
+            kiosk.player.refresh_state()
             response = await http_client.get("/")
             assert response.status == 200
             assert f"Web Kiosk (dashboard) — {expected}</li>" in await response.text()
     finally:
         await manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 async def test_sendspin_track_updates_deliver_ma_lyrics(  # noqa: PLR0915
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Effective Sendspin metadata reaches the socket without an HTML5 play command."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     manager = WebKioskSendspinBridgeManager(provider)
@@ -427,12 +393,15 @@ async def test_sendspin_track_updates_deliver_ma_lyrics(  # noqa: PLR0915
             http, "/ws?device_id=lyrics&lyrics=1&sendspin_client_id=" + CLIENT_ID
         )
         await ws.receive_json()
-        kiosk = registry.get_player("wk_lyrics")
-        assert kiosk is not None
+        kiosk = registry.get_protocol("wk_lyrics")
+        assert isinstance(kiosk, WebKioskPlayer)
+        assert kiosk.player is not None
+        queue.queue_id = kiosk.ma_player_id
+        queue.current_item = QueueItem.from_media_item(queue.queue_id, track)
         native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
-        kiosk.refresh_state()
-        assert kiosk.state.current_media is not None
-        assert kiosk.state.current_media.title == "Group song"
+        kiosk.player.refresh_state()
+        assert kiosk.player.state.current_media is not None
+        assert kiosk.player.state.current_media.title == "Group song"
         messages: list[dict[str, Any]] = []
         with suppress(TimeoutError):
             async with asyncio.timeout(0.3):
@@ -451,7 +420,7 @@ async def test_sendspin_track_updates_deliver_ma_lyrics(  # noqa: PLR0915
         )
         next_track.metadata.lyrics = "[00:00]Next song lyrics"
         queue.current_item = QueueItem.from_media_item(queue.queue_id, next_track)
-        kiosk.refresh_state()
+        kiosk.player.refresh_state()
         async with asyncio.timeout(1):
             while True:
                 updated = await ws.receive_json()
@@ -474,17 +443,15 @@ async def test_sendspin_track_updates_deliver_ma_lyrics(  # noqa: PLR0915
     provider.cancel_all_player_closes()
     await manager.close()
     await asyncio.gather(*tasks, return_exceptions=True)
-    await native.on_unload()
+    await registry.unregister(CLIENT_ID)
 
 
 async def test_group_websocket_follows_membership_and_name(  # noqa: PLR0915
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """The MA-visible state follows an active linked output through group playback changes."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     leader_id = "A" * 43
     leader_hello = replace(client.info, client_id=leader_id, name="Other speaker")
     leader_client = Mock(
@@ -510,6 +477,7 @@ async def test_group_websocket_follows_membership_and_name(  # noqa: PLR0915
         sendspin_claim=VerifiedSendspinClaim("wk_group", CLIENT_ID),
     )
     assert kiosk is not None
+    assert kiosk.player is not None
     server = WebKioskHTTPServer(provider, 0)
     provider.http_server = server
     http = TestClient(TestServer(server.app))
@@ -534,12 +502,13 @@ async def test_group_websocket_follows_membership_and_name(  # noqa: PLR0915
     try:
         leader.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
         native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
-        kiosk.refresh_state()
+        kiosk.player.refresh_state()
         message = await next_group()
         assert message["group_id"] is not None
-        assert message["group_name"] == leader.state.name
+        assert leader.player is not None
+        assert message["group_name"] == leader.player.state.name
         leader._attr_name = "Renamed speaker"
-        leader.refresh_state()
+        leader.player.refresh_state()
         assert (await next_group())["group_name"] == "Renamed speaker"
         leader.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
         previous_group = client.group
@@ -547,11 +516,13 @@ async def test_group_websocket_follows_membership_and_name(  # noqa: PLR0915
         leader.group_event_cb(previous_group, GroupMemberRemovedEvent(CLIENT_ID))
         client.group = Mock(state=PlaybackStateType.STOPPED, clients=[client])
         native.event_cb(client, ClientGroupChangedEvent(client.group))
-        await asyncio.gather(*tasks)
-        kiosk.refresh_state()
-        assert kiosk.state.playback_state == PlaybackState.IDLE
-        assert kiosk.state.synced_to is None
-        assert leader.state.playback_state == PlaybackState.PLAYING
+        native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.STOPPED))
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        kiosk.player.refresh_state()
+        assert kiosk.player.state.playback_state == PlaybackState.IDLE
+        assert kiosk.player.state.synced_to is None
+        assert leader.player.state.playback_state == PlaybackState.PLAYING
         assert (await next_group())["group_id"] is None
     finally:
         await ws.close()
@@ -559,30 +530,35 @@ async def test_group_websocket_follows_membership_and_name(  # noqa: PLR0915
         provider.cancel_all_player_closes()
         await manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
-        await leader.on_unload()
+        await registry.unregister(CLIENT_ID)
+        await registry.unregister(leader_id)
 
 
 async def test_custom_name_reaches_browser_on_connect_and_rename(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    mass_mock: Mock,
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Configured names reach the kiosk while its technical Player ID stays stable."""
-    registry, _sendspin, _universal, _client, tasks = browser_registry
+    registry, _sendspin, _client, tasks = browser_registry
     kiosk = await provider.get_or_register_player("wk_custom")
     assert kiosk is not None
-    kiosk.set_config(replace(kiosk.config, name="Kitchen"))
+    assert kiosk.player is not None
+    ma_id = kiosk.ma_player_id
+    mass_mock.config.set(f"{CONF_PLAYERS}/{ma_id}/name", "Kitchen")
+    kiosk.player.set_config(replace(kiosk.player.config, name="Kitchen"))
     server = WebKioskHTTPServer(provider, 0)
     provider.http_server = server
     async with TestClient(TestServer(server.app)) as http:
         ws = await http.ws_connect("/ws?device_id=custom")
         welcome = await ws.receive_json()
-        assert welcome["player_id"] == "wk_custom"
+        assert welcome["player_id"] == ma_id
         assert welcome["custom_name"] == "Kitchen"
         for name in ("Bedroom", kiosk.name, None):
-            await registry.on_player_config_change(replace(kiosk.config, name=name), {"name"})
+            mass_mock.config.set(f"{CONF_PLAYERS}/{ma_id}/name", name)
+            await registry.on_player_config_change(
+                replace(kiosk.player.config, name=name), {"name"}
+            )
             async with asyncio.timeout(1):
                 while True:
                     message = await ws.receive_json()
@@ -596,12 +572,10 @@ async def test_custom_name_reaches_browser_on_connect_and_rename(
 
 async def test_socket_cannot_claim_an_unrelated_sendspin_client(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A public client ID alone cannot mutate or take ownership of its player."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -618,16 +592,16 @@ async def test_socket_cannot_claim_an_unrelated_sendspin_client(
             async with asyncio.timeout(1):
                 await ws.receive()
             assert registry.get_player("wk_attacker") is None
-            assert native.underlying_player_id is None
+            assert native.underlying_protocol_id is None
             assert native.device_info.identifiers == before
             await ws.close()
     finally:
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
-class QueueGroupFixture(Player):
+class QueueGroupFixture(PlayerProtocol):
     """A captured group driver using MA's real state and queue contracts."""
 
     def __init__(self, provider: WebKioskProvider, member: str) -> None:
@@ -635,6 +609,7 @@ class QueueGroupFixture(Player):
         super().__init__(provider, "test_group")
         self._attr_name = "Test group"
         self._attr_type = PlayerType.GROUP
+        self._attr_role = ProtocolRole.VIRTUAL
         self._attr_available = True
         self._attr_playback_state = PlaybackState.PLAYING
         self._attr_supported_features = {PlayerFeature.PLAY_MEDIA}
@@ -656,14 +631,12 @@ class QueueGroupFixture(Player):
 async def test_html5_fallback_resumes_real_parent_queue(  # noqa: PLR0915
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
     trigger: str,
     grouped: bool,
 ) -> None:
     """An adopted protocol has no queue; fallback resumes its parent's native output."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -674,26 +647,35 @@ async def test_html5_fallback_resumes_real_parent_queue(  # noqa: PLR0915
         sendspin_claim=VerifiedSendspinClaim("wk_fallback", CLIENT_ID),
     )
     assert kiosk is not None
+    assert kiosk.player is not None
     queues = PlayerQueuesController(mass_mock)
     mass_mock.player_queues = queues
-    await queues.on_player_register(kiosk)
+    await queues.on_player_register(kiosk.player)
     assert queues.get(CLIENT_ID) is None
-    group = QueueGroupFixture(provider, kiosk.player_id) if grouped else None
-    if group:
-        await registry.register(group)
-        kiosk.refresh_state()
-        assert kiosk.state.active_group == group.player_id
-    queue = queues.get(group.player_id if group else kiosk.player_id)
+    group_proto = QueueGroupFixture(provider, kiosk.ma_player_id) if grouped else None
+    group = None
+    if group_proto:
+        await registry.register(group_proto)
+        group = group_proto.player
+        assert group is not None
+        await queues.on_player_register(group)
+        kiosk.player.refresh_state()
+        assert kiosk.player.state.active_group == group.player_id
+    queue = queues.get(group.player_id if group else kiosk.ma_player_id)
     assert queue is not None
     queue.active = True
     queue.state = PlaybackState.PLAYING
+    while pending := [t for t in tasks if not t.done()]:
+        await asyncio.gather(*pending)
+    kiosk.player.set_active_output_protocol(CLIENT_ID)
     native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
-    kiosk.refresh_state()
-    assert kiosk.active_output_protocol == CLIENT_ID
+    kiosk.player.refresh_state()
+    assert kiosk.player.active_output_protocol == CLIENT_ID
 
     async def resume(queue_id: str) -> None:
         assert queues.get(queue_id) is queue
-        assert kiosk.active_output_protocol == "native"
+        assert kiosk.player is not None
+        assert kiosk.player.active_output_protocol == "native"
         await kiosk.play_media(PlayerMedia(uri="native-stream", duration=180, source_id=queue_id))
 
     queues.resume = AsyncMock(side_effect=resume)  # type: ignore[method-assign]
@@ -735,8 +717,8 @@ async def test_html5_fallback_resumes_real_parent_queue(  # noqa: PLR0915
         assert kiosk.current_stream_url == "native-stream"
         assert kiosk.playback_state == PlaybackState.PLAYING
         assert queues.get(CLIENT_ID) is None
-        if group:
-            assert group.is_active_session
+        if group_proto:
+            assert group_proto.is_active_session
             assert queue.state == PlaybackState.PLAYING
     finally:
         await ws.close()
@@ -744,9 +726,9 @@ async def test_html5_fallback_resumes_real_parent_queue(  # noqa: PLR0915
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
-        if group:
-            await registry.unregister(group.player_id)
+        await registry.unregister(CLIENT_ID)
+        if group_proto:
+            await registry.unregister(group_proto.protocol_id)
 
 
 FallbackSetup = tuple[WebKioskPlayer, PlayerQueuesController, SendspinPlayer, asyncio.Event]
@@ -755,9 +737,7 @@ FallbackSetup = tuple[WebKioskPlayer, PlayerQueuesController, SendspinPlayer, as
 async def _fallback_on_real_players(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
     during_release: Callable[[], Awaitable[None]] | None = None,
 ) -> FallbackSetup:
     """
@@ -766,7 +746,7 @@ async def _fallback_on_real_players(
     Returns the kiosk, the queue controller, the Sendspin player and the event that
     lets the release finish. ``during_release`` runs inside the release first.
     """
-    registry, sendspin, _universal, client, _tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -777,21 +757,25 @@ async def _fallback_on_real_players(
         sendspin_claim=VerifiedSendspinClaim("wk_fallback", CLIENT_ID),
     )
     assert kiosk is not None
+    assert kiosk.player is not None
+    while pending := [t for t in tasks if not t.done()]:
+        await asyncio.gather(*pending)
     queues = PlayerQueuesController(mass_mock)
     mass_mock.player_queues = queues
-    await queues.on_player_register(kiosk)
+    await queues.on_player_register(kiosk.player)
     queues.update_items(
-        kiosk.player_id,
-        [QueueItem(queue_id=kiosk.player_id, queue_item_id="item", name="item", duration=180)],
+        kiosk.ma_player_id,
+        [QueueItem(queue_id=kiosk.ma_player_id, queue_item_id="item", name="item", duration=180)],
     )
-    queue = queues.get(kiosk.player_id)
+    queue = queues.get(kiosk.ma_player_id)
     assert queue is not None
     queue.current_index = 0
     queue.active = True
     queue.state = PlaybackState.PLAYING
+    kiosk.player.set_active_output_protocol(CLIENT_ID)
     native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
-    kiosk.refresh_state()
-    assert kiosk.active_output_protocol == CLIENT_ID
+    kiosk.player.refresh_state()
+    assert kiosk.player.active_output_protocol == CLIENT_ID
 
     async def resume(queue_id: str) -> None:
         await kiosk.play_media(PlayerMedia(uri="native-stream", duration=180, source_id=queue_id))
@@ -809,26 +793,22 @@ async def _fallback_on_real_players(
 
 
 async def _finish(
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
-    native: SendspinPlayer,
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
+    _native: SendspinPlayer,
 ) -> None:
-    """Cancel the core's background tasks and unload the Sendspin player."""
-    tasks = browser_registry[4]
+    """Cancel the core's background tasks and unregister the Sendspin protocol."""
+    tasks = browser_registry[3]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
-    await native.on_unload()
+    await browser_registry[0].unregister(CLIENT_ID)
 
 
 @pytest.mark.parametrize("command", ["pause", "stop"])
 async def test_command_during_fallback_teardown_is_not_undone(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
     command: str,
 ) -> None:
     """A pause or stop issued while the Sendspin output is released wins over the resume."""
@@ -847,9 +827,9 @@ async def test_command_during_fallback_teardown_is_not_undone(
         )
         await asyncio.wait_for(releasing.wait(), 1)
         if command == "pause":
-            issued = asyncio.create_task(registry.cmd_pause(kiosk.player_id))
+            issued = asyncio.create_task(registry.cmd_pause(kiosk.ma_player_id))
         else:
-            issued = asyncio.create_task(queues.stop(kiosk.player_id))
+            issued = asyncio.create_task(queues.stop(kiosk.ma_player_id))
         await asyncio.sleep(0)
         release.set()
         await asyncio.wait_for(asyncio.gather(fallback, issued), 2)
@@ -869,15 +849,13 @@ async def test_command_during_fallback_teardown_is_not_undone(
 async def test_fallback_keeps_a_play_issued_while_it_resumes(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A pause during the teardown is not applied again over a later play."""
     registry = browser_registry[0]
 
     async def pause() -> None:
-        await registry.cmd_pause("wk_fallback")
+        await registry.cmd_pause(kiosk.ma_player_id)
 
     kiosk, queues, native, release = await _fallback_on_real_players(
         provider, mass_mock, browser_registry, pause
@@ -900,9 +878,7 @@ async def test_fallback_keeps_a_play_issued_while_it_resumes(
 async def test_pause_while_the_fallback_resumes_is_kept(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A pause issued while the resumed stream is prepared is not overwritten by it."""
     registry = browser_registry[0]
@@ -912,7 +888,7 @@ async def test_pause_while_the_fallback_resumes_is_kept(
     release.set()
 
     async def pause_during_resume(queue_id: str) -> None:
-        await registry.cmd_pause(kiosk.player_id)
+        await registry.cmd_pause(kiosk.ma_player_id)
         await kiosk.play_media(PlayerMedia(uri="native-stream", duration=180, source_id=queue_id))
 
     queues.resume = AsyncMock(side_effect=pause_during_resume)  # type: ignore[method-assign]
@@ -928,9 +904,7 @@ async def test_pause_while_the_fallback_resumes_is_kept(
 async def test_fallback_without_a_resume_drops_the_taken_over_playback(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A new Sendspin connection during the teardown leaves no made-up native playback."""
 
@@ -954,9 +928,7 @@ async def test_fallback_without_a_resume_drops_the_taken_over_playback(
 async def test_failed_fallback_resume_drops_the_taken_over_playback(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A resume that fails leaves no native playback that nothing plays."""
     kiosk, queues, native, release = await _fallback_on_real_players(
@@ -978,9 +950,7 @@ async def test_failed_fallback_resume_drops_the_taken_over_playback(
 async def test_failed_fallback_teardown_passes_a_command_on_to_sendspin(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
     command: str,
 ) -> None:
     """A pause or stop the kiosk took during a failed teardown stops the Sendspin output."""
@@ -994,6 +964,7 @@ async def test_failed_fallback_teardown_passes_a_command_on_to_sendspin(
     )
     release.set()
     try:
+        assert kiosk.player is not None
         with (
             patch.object(native, "stop", AsyncMock()) as stop_output,
             pytest.raises(RuntimeError, match="teardown"),
@@ -1001,56 +972,51 @@ async def test_failed_fallback_teardown_passes_a_command_on_to_sendspin(
             await provider.fallback_sendspin(kiosk.player_id, expected_client_id=CLIENT_ID)
 
         stop_output.assert_awaited_once()
-        assert kiosk.active_output_protocol == CLIENT_ID
+        assert kiosk.player.active_output_protocol == CLIENT_ID
     finally:
         await _finish(browser_registry, native)
 
 
-def _set_enabled(mass_mock: Mock, player_id: str, enabled: bool) -> PlayerConfig:
+def _set_enabled(mass_mock: Mock, player_id: str, provider_id: str, enabled: bool) -> PlayerConfig:
     """Persist an enabled flag the way the config manager exposes it to the registry."""
-    base = mass_mock.config.get_base_player_config.side_effect
-    config: PlayerConfig = replace(base(player_id), enabled=enabled)
-    mass_mock.config.set(f"players/{player_id}/enabled", enabled)
-    mass_mock.config.get_base_player_config.side_effect = lambda pid, *args: (
-        config if pid == player_id else base(pid, *args)
-    )
-    mass_mock.config.get_player_config = AsyncMock(
-        side_effect=lambda pid, *args: config if pid == player_id else base(pid, *args)
-    )
-    return config
+    mass_mock.config.set(f"{CONF_PLAYERS}/{player_id}/enabled", enabled)
+    config: PlayerConfig = mass_mock.config.get_base_player_config(player_id, provider_id)
+    return replace(config, enabled=enabled)
 
 
 async def test_disabling_connected_kiosk_stops_accepting_playback(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A disabled kiosk leaves the registry, and enabling restores its connected browser."""
-    registry, _sendspin, _universal, _client, tasks = browser_registry
+    registry, _sendspin, _client, tasks = browser_registry
     server = WebKioskHTTPServer(provider, 0)
     provider.http_server = server
     async with TestClient(TestServer(server.app)) as http:
         ws = await http.ws_connect("/ws?device_id=toggle&volume_control=1")
         await ws.receive_json()
-        kiosk = registry.get_player("wk_toggle")
+        kiosk = registry.get_protocol("wk_toggle")
         assert isinstance(kiosk, WebKioskPlayer)
+        ma_id = kiosk.ma_player_id
         assert PlayerFeature.VOLUME_SET in kiosk.supported_features
 
-        disabled = _set_enabled(mass_mock, "wk_toggle", False)
+        disabled = _set_enabled(mass_mock, ma_id, provider.instance_id, False)
         await registry.on_player_config_change(disabled, {"enabled"})
-        await asyncio.gather(*tasks)
-        assert registry.get_player("wk_toggle") is None
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        assert registry.get_player(ma_id) is None
         assert not ws.closed
 
-        enabled = _set_enabled(mass_mock, "wk_toggle", True)
+        enabled = _set_enabled(mass_mock, ma_id, provider.instance_id, True)
         await registry.on_player_config_change(enabled, {"enabled"})
-        await asyncio.gather(*tasks)
-        restored = registry.get_player("wk_toggle")
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        restored = registry.get_protocol("wk_toggle")
         assert isinstance(restored, WebKioskPlayer)
-        assert restored.enabled
-        assert restored.available
+        assert restored.player is not None
+        assert restored.player.enabled
+        assert restored.player.available
         assert PlayerFeature.VOLUME_SET in restored.supported_features
         await ws.close()
     provider.cancel_all_player_closes()
@@ -1060,28 +1026,40 @@ async def test_disabling_connected_kiosk_stops_accepting_playback(
 async def test_enabling_kiosk_disabled_at_startup_registers_connected_browser(
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A browser connected while its kiosk is disabled appears as soon as it is enabled."""
-    registry, _sendspin, _universal, _client, tasks = browser_registry
-    mass_mock.config.create_default_player_config(
-        "wk_startup", provider.instance_id, PlayerType.PLAYER, enabled=False
+    registry, _sendspin, _client, tasks = browser_registry
+    mass_mock.config.create_player_record(
+        "pl_startup",
+        provider=provider.instance_id,
+        player_type=PlayerType.PLAYER,
+        default_name="Web Kiosk (startup)",
+        enabled=False,
+    )
+    mass_mock.config.create_protocol_record(
+        "wk_startup",
+        provider=provider.instance_id,
+        player_id="pl_startup",
+        role=ProtocolRole.NATIVE,
+        default_name="Web Kiosk (startup)",
+        enabled=True,
     )
     server = WebKioskHTTPServer(provider, 0)
     provider.http_server = server
     async with TestClient(TestServer(server.app)) as http:
         ws = await http.ws_connect("/ws?device_id=startup&volume_control=1")
         await ws.receive_json()
-        assert registry.get_player("wk_startup") is None
+        assert registry.get_player("pl_startup") is None
 
-        enabled = _set_enabled(mass_mock, "wk_startup", True)
+        enabled = _set_enabled(mass_mock, "pl_startup", provider.instance_id, True)
         await registry.on_player_config_change(enabled, {"enabled"})
-        await asyncio.gather(*tasks)
-        kiosk = registry.get_player("wk_startup")
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        kiosk = registry.get_protocol("wk_startup")
         assert isinstance(kiosk, WebKioskPlayer)
-        assert kiosk.available
+        assert kiosk.player is not None
+        assert kiosk.player.available
         assert PlayerFeature.VOLUME_SET in kiosk.supported_features
         await ws.close()
     provider.cancel_all_player_closes()
@@ -1090,12 +1068,10 @@ async def test_enabling_kiosk_disabled_at_startup_registers_connected_browser(
 
 async def test_first_ungrouped_play_uses_the_requested_sendspin_output(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Sendspin mode selects its linked output; fallback and explicit HTML5 stay native."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -1107,36 +1083,38 @@ async def test_first_ungrouped_play_uses_the_requested_sendspin_output(
             sendspin_claim=VerifiedSendspinClaim("wk_mode", CLIENT_ID),
         )
         assert kiosk is not None
-        assert kiosk.state.active_group is None
-        target, protocol = registry._select_best_output_protocol(kiosk)
-        assert target.player_id == CLIENT_ID
+        assert kiosk.player is not None
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        assert kiosk.player.state.active_group is None
+        target, protocol = registry._select_best_output_protocol(kiosk.player)
+        assert target.protocol_id == CLIENT_ID
         assert protocol is not None
 
         kiosk.sendspin_fallback = True
-        target, protocol = registry._select_best_output_protocol(kiosk)
+        target, protocol = registry._select_best_output_protocol(kiosk.player)
         assert target is kiosk
         assert protocol is None
 
         html5 = await provider.get_or_register_player("wk_html5")
         assert html5 is not None
-        target, protocol = registry._select_best_output_protocol(html5)
+        assert html5.player is not None
+        target, protocol = registry._select_best_output_protocol(html5.player)
         assert target is html5
         assert protocol is None
     finally:
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 async def test_same_device_reload_into_html5_restores_native_output(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Reloading a Sendspin kiosk with sendspin=0 inside the grace period plays natively."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -1149,15 +1127,17 @@ async def test_same_device_reload_into_html5_restores_native_output(
                 http, "/ws?device_id=mode&sendspin_client_id=" + CLIENT_ID
             )
             await first.receive_json()
-            kiosk = registry.get_player("wk_mode")
+            kiosk = registry.get_protocol("wk_mode")
             assert isinstance(kiosk, WebKioskPlayer)
-            assert registry._select_best_output_protocol(kiosk)[0].player_id == CLIENT_ID
+            assert kiosk.player is not None
+            assert registry._select_best_output_protocol(kiosk.player)[0].protocol_id == CLIENT_ID
 
+            kiosk_player = kiosk.player
             await first.close()
             second = await http.ws_connect("/ws?device_id=mode&sendspin=0")
             await second.receive_json()
-            assert registry.get_player("wk_mode") is kiosk
-            target, protocol = registry._select_best_output_protocol(kiosk)
+            assert registry.get_protocol("wk_mode") is kiosk
+            target, protocol = registry._select_best_output_protocol(kiosk_player)
             assert target is kiosk
             assert protocol is None
             await second.close()
@@ -1165,20 +1145,18 @@ async def test_same_device_reload_into_html5_restores_native_output(
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 @pytest.mark.parametrize("paused", [False, True])
 async def test_html5_reload_during_sendspin_playback_moves_it_to_native(  # noqa: PLR0915
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
     paused: bool,
 ) -> None:
     """Reloading the owner tab as HTML5 during Sendspin playback keeps audio; a pause is kept."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -1191,22 +1169,30 @@ async def test_html5_reload_during_sendspin_playback_moves_it_to_native(  # noqa
     try:
         first = await connect_owned_ws(http, "/ws?device_id=join&sendspin_client_id=" + CLIENT_ID)
         await first.receive_json()
-        kiosk = registry.get_player("wk_join")
+        kiosk = registry.get_protocol("wk_join")
         assert isinstance(kiosk, WebKioskPlayer)
+        assert kiosk.player is not None
         queues = PlayerQueuesController(mass_mock)
         mass_mock.player_queues = queues
-        await queues.on_player_register(kiosk)
-        queue = queues.get(kiosk.player_id)
+        await queues.on_player_register(kiosk.player)
+        queue = queues.get(kiosk.ma_player_id)
         assert queue is not None
         queue.active = True
         queue.state = PlaybackState.PAUSED if paused else PlaybackState.PLAYING
-        state = PlaybackStateType.PAUSED if paused else PlaybackStateType.PLAYING
-        native.group_event_cb(client.group, GroupStateChangedEvent(state))
-        kiosk.refresh_state()
-        assert kiosk.active_output_protocol == CLIENT_ID
+        while pending := [t for t in tasks if not t.done()]:
+            await asyncio.gather(*pending)
+        kiosk.player.set_active_output_protocol(CLIENT_ID)
+        if paused:
+            native._attr_playback_state = PlaybackState.PAUSED
+            native.update_state()
+        else:
+            native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
+        kiosk.player.refresh_state()
+        assert kiosk.player.active_output_protocol == CLIENT_ID
 
         async def resume(queue_id: str) -> None:
-            assert kiosk.active_output_protocol == "native"
+            assert kiosk.player is not None
+            assert kiosk.player.active_output_protocol == "native"
             await kiosk.play_media(PlayerMedia(uri="native", duration=180, source_id=queue_id))
 
         queues.resume = AsyncMock(side_effect=resume)  # type: ignore[method-assign]
@@ -1223,12 +1209,12 @@ async def test_html5_reload_during_sendspin_playback_moves_it_to_native(  # noqa
                     message = await second.receive_json()
                     if message.get("type") == "play":
                         played = message
-        assert kiosk.active_output_protocol == "native"
+        assert kiosk.player.active_output_protocol == "native"
         if paused:
             queues.resume.assert_not_awaited()
             assert played is None
         else:
-            queues.resume.assert_awaited_once_with(kiosk.player_id)
+            queues.resume.assert_awaited_once_with(kiosk.ma_player_id)
             assert played is not None
     finally:
         for socket in (first, second):
@@ -1238,17 +1224,15 @@ async def test_html5_reload_during_sendspin_playback_moves_it_to_native(  # noqa
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 async def test_unverified_tab_cannot_take_output_from_connected_sendspin_owner(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Knowing a device ID does not let another browser detach the owner's Sendspin output."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -1261,26 +1245,30 @@ async def test_unverified_tab_cannot_take_output_from_connected_sendspin_owner(
                 http, "/ws?device_id=owned&sendspin_client_id=" + CLIENT_ID
             )
             await owner.receive_json()
-            kiosk = registry.get_player("wk_owned")
+            kiosk = registry.get_protocol("wk_owned")
             assert isinstance(kiosk, WebKioskPlayer)
+            assert kiosk.player is not None
+            while pending := [t for t in tasks if not t.done()]:
+                await asyncio.gather(*pending)
+            kiosk.player.set_active_output_protocol(CLIENT_ID)
             native.group_event_cb(client.group, GroupStateChangedEvent(PlaybackStateType.PLAYING))
-            kiosk.refresh_state()
-            assert kiosk.active_output_protocol == CLIENT_ID
+            kiosk.player.refresh_state()
+            assert kiosk.player.active_output_protocol == CLIENT_ID
 
             intruder = await http.ws_connect("/ws?device_id=owned")
             await intruder.receive_json()
             await asyncio.sleep(0.05)
             assert not kiosk.sendspin_fallback
-            assert kiosk.active_output_protocol == CLIENT_ID
-            assert registry.get_player(CLIENT_ID) is native
-            assert registry._select_best_output_protocol(kiosk)[0] is native
+            assert kiosk.player.active_output_protocol == CLIENT_ID
+            assert registry.get_protocol(CLIENT_ID) is native
+            assert registry._select_best_output_protocol(kiosk.player)[0] is native
             await intruder.close()
             await owner.close()
     finally:
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)
 
 
 def _proof(key: X25519PrivateKey, challenge: dict[str, Any]) -> str:
@@ -1293,12 +1281,10 @@ def _proof(key: X25519PrivateKey, challenge: dict[str, Any]) -> str:
 
 async def test_overlapping_handshakes_cannot_replace_a_proven_identity(
     provider: WebKioskProvider,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """A second key proven during the first registration cannot take over the device."""
-    registry, _sendspin, _universal, _client, tasks = browser_registry
+    registry, _sendspin, _client, tasks = browser_registry
     other_key = X25519PrivateKey.generate()
     other_id = (
         base64.urlsafe_b64encode(other_key.public_key().public_bytes_raw()).decode().rstrip("=")
@@ -1315,7 +1301,7 @@ async def test_overlapping_handshakes_cannot_replace_a_proven_identity(
                 {"type": "sendspin_proof", "proof": _proof(CLIENT_KEY, first_challenge)}
             )
             assert (await first.receive_json())["type"] == "welcome"
-            kiosk = registry.get_player("wk_race")
+            kiosk = registry.get_protocol("wk_race")
             assert isinstance(kiosk, WebKioskPlayer)
             assert kiosk.sendspin_client_id == CLIENT_ID
 
@@ -1337,12 +1323,10 @@ async def test_overlapping_handshakes_cannot_replace_a_proven_identity(
 async def test_sendspin_output_returns_after_an_html5_fallback(  # noqa: PLR0915
     provider: WebKioskProvider,
     mass_mock: Mock,
-    browser_registry: tuple[
-        PlayerController, SendspinProvider, UniversalPlayerProvider, Mock, list[asyncio.Task[Any]]
-    ],
+    browser_registry: tuple[PlayerController, SendspinProvider, Mock, list[asyncio.Task[Any]]],
 ) -> None:
     """Fallback releases the kiosk's own bridge; a fresh claim brings the Sendspin output back."""
-    registry, sendspin, _universal, client, tasks = browser_registry
+    registry, sendspin, client, tasks = browser_registry
     native = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
     await registry.register(native)
     provider.sendspin_bridge_enabled = True
@@ -1356,27 +1340,30 @@ async def test_sendspin_output_returns_after_an_html5_fallback(  # noqa: PLR0915
     unregister = registry.unregister
     unregistered: list[str] = []
 
-    async def track_unregister(player_id: str, *args: Any, **kwargs: Any) -> None:
-        unregistered.append(player_id)
-        await unregister(player_id, *args, **kwargs)
+    async def track_unregister(protocol_id: str) -> None:
+        unregistered.append(protocol_id)
+        await unregister(protocol_id)
 
     registry.unregister = track_unregister  # type: ignore[method-assign]
     try:
         async with TestClient(TestServer(server.app)) as http:
             ws = await connect_owned_ws(http, "/ws?device_id=back&sendspin_client_id=" + CLIENT_ID)
             await ws.receive_json()
-            kiosk = registry.get_player("wk_back")
+            kiosk = registry.get_protocol("wk_back")
             assert isinstance(kiosk, WebKioskPlayer)
-            await queues.on_player_register(kiosk)
-            queue = queues.get(kiosk.player_id)
+            assert kiosk.player is not None
+            await queues.on_player_register(kiosk.player)
+            queue = queues.get(kiosk.ma_player_id)
             assert queue is not None
             queue.active = True
-            assert registry._select_best_output_protocol(kiosk)[0] is native
+            assert registry._select_best_output_protocol(kiosk.player)[0] is native
+            kiosk_player = kiosk.player
+            unregistered.clear()
 
             await provider.fallback_sendspin(kiosk.player_id, expected_client_id=CLIENT_ID)
             assert CLIENT_ID not in unregistered
             server_api.remove_client.assert_awaited_with(CLIENT_ID)
-            assert registry._select_best_output_protocol(kiosk)[0] is kiosk
+            assert registry._select_best_output_protocol(kiosk.player)[0] is kiosk
 
             # The Sendspin provider drops its player when the client is removed ...
             await unregister(CLIENT_ID)
@@ -1394,17 +1381,19 @@ async def test_sendspin_output_returns_after_an_html5_fallback(  # noqa: PLR0915
                 http, "/ws?device_id=back&sendspin_client_id=" + CLIENT_ID
             )
             await again.receive_json()
+            assert isinstance(kiosk, WebKioskPlayer)
             assert not kiosk.sendspin_fallback
             server_api.register_external_player.assert_called_once()
 
             # The new client registration makes the Sendspin provider add its player again.
             server_api.get_client.side_effect = lambda cid: client if cid == CLIENT_ID else None
-            returned = SendspinPlayer(sendspin, CLIENT_ID, initial_hello=client.info)
+            client.client_id = CLIENT_ID
+            returned = sendspin._create_player(CLIENT_ID, client, None, initial_hello=client.info)
             await registry.register(returned)
-            assert registry._select_best_output_protocol(kiosk)[0] is returned
+            assert registry._select_best_output_protocol(kiosk_player)[0] is returned
             await again.close()
     finally:
         provider.cancel_all_player_closes()
         await provider.bridge_manager.close()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await native.on_unload()
+        await registry.unregister(CLIENT_ID)

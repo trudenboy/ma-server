@@ -234,7 +234,7 @@ async def test_player_page_receives_the_queue_over_the_socket(
 ) -> None:
     """A player page with queue=1 gets a push snapshot instead of polling the API."""
     provider.display_mode_enabled = True
-    mass_mock.players.get_player = Mock(
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda player_id, **_kwargs: player if player_id == "wk_test" else None
     )
     mass_mock.player_queues.get_active_queue = Mock(return_value=_queue("wk_test"))

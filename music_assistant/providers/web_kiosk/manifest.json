@@ -12,6 +12,5 @@
   "documentation": "https://music-assistant.io/player-support/web-kiosk",
   "multi_instance": false,
   "stage": "beta",
-  "tier": "community",
   "icon": "md:monitor"
 }

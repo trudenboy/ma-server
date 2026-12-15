@@ -247,7 +247,7 @@ async def test_pause_during_a_reconnect_seek_is_kept(
     await player.play_media(
         PlayerMedia(uri="song", duration=180, source_id="wk_test", queue_item_id="item")
     )
-    mass_mock.players.get_player.return_value = player
+    mass_mock.players.get_protocol.return_value = player
 
     async def seek_with_a_pause(_player_id: str, _position: int) -> None:
         # Queue pause takes no playback lock; it lands while the seek prepares.

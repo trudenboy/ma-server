@@ -99,6 +99,27 @@ def player_config_mock() -> Mock:
     return player_config
 
 
+def _configure_player_controller_mock(mass: Mock) -> None:
+    """Configure mock player controller methods on a mock MusicAssistant instance."""
+    mass.players.cmd_pause = _playback_command()
+    mass.players.cmd_play = _playback_command()
+    mass.players.cmd_stop = _playback_command()
+    mass.players.cmd_seek = _playback_command()
+    mass.players.get_group_and_player_lock = _playback_locks()
+    mass.players.get = Mock(return_value=None)
+    mass.players.get_player = Mock(return_value=None)
+    mass.players.get_protocol = Mock(return_value=None)
+    mass.players.wants_protocol = Mock(return_value=True)
+    mass.players.register = AsyncMock()
+    mass.players.unregister = AsyncMock()
+    mass.players.remove_protocol = AsyncMock()
+    mass.players.subscribe_player_state_update = Mock(return_value=lambda: None)
+    mass.players.all = Mock(return_value=[])
+    mass.players.all_players = Mock(return_value=[])
+    mass.players.iter_players = Mock(return_value=[])
+    mass.players.iter_protocols = Mock(return_value=[])
+
+
 @pytest.fixture
 def mass_mock(player_config_mock: Mock) -> Mock:
     """Return a mock MusicAssistant instance."""
@@ -114,6 +135,7 @@ def mass_mock(player_config_mock: Mock) -> Mock:
     # Player.__init__ deps
     mass.config.create_default_player_config = Mock()
     mass.config.get_base_player_config = Mock(return_value=player_config_mock)
+    mass.config.get_base_protocol_config = Mock(return_value=player_config_mock)
     mass.config.get_raw_player_config_value = Mock(return_value="stereo")
     mass.config.get_player_dsp_config = Mock()
     mass.config.get = Mock(return_value={})
@@ -139,18 +161,7 @@ def mass_mock(player_config_mock: Mock) -> Mock:
     # MA playback commands take the playback lock; the mocks count as taking it.
     mass.player_queues.resume = _playback_command()
     mass.player_queues.play_index = _playback_command()
-    mass.players.cmd_pause = _playback_command()
-    mass.players.cmd_play = _playback_command()
-    mass.players.cmd_stop = _playback_command()
-    mass.players.cmd_seek = _playback_command()
-    mass.players.get_group_and_player_lock = _playback_locks()
-    mass.players.get = Mock(return_value=None)
-    mass.players.get_player = Mock(return_value=None)
-    mass.players.register = AsyncMock()
-    mass.players.unregister = AsyncMock()
-    mass.players.all = Mock(return_value=[])
-    mass.players.all_players = Mock(return_value=[])
-    mass.players.iter_players = Mock(return_value=[])
+    _configure_player_controller_mock(mass)
 
     # Stream URL resolution
     mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma.local:8095/stream/1")
@@ -331,9 +342,8 @@ def lock_order(monkeypatch: pytest.MonkeyPatch) -> Iterator[LockOrder]:
         self: PlayerController,
         player_id: str,
         purpose: PlayerLockPurpose = PlayerLockPurpose.PLAYBACK,
-        strict: bool = False,
     ) -> AbstractAsyncContextManager[None]:
-        lock = core_lock(self, player_id, purpose, strict=strict)
+        lock = core_lock(self, player_id, purpose)
         return (
             LOCK_ORDER.hold(PLAYBACK_LOCK, lock) if purpose == PlayerLockPurpose.PLAYBACK else lock
         )

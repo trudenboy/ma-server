@@ -41,8 +41,8 @@ def test_bridge_client_id_is_the_browser_identity(provider: WebKioskProvider) ->
     player = WebKioskPlayer(provider, "wk_test", name="Test Kiosk")
     player.sendspin_client_id = BROWSER_CLIENT_ID
 
-    assert manager._bridge_client_id(player) == BROWSER_CLIENT_ID
-    assert manager._bridge_client_id(object()) is None  # type: ignore[arg-type]
+    assert manager._own_client_id(player) == BROWSER_CLIENT_ID
+    assert manager._own_client_id(object()) is None  # type: ignore[arg-type]
 
 
 def test_should_have_bridge_only_for_enabled_kiosk_with_identity(
@@ -52,13 +52,13 @@ def test_should_have_bridge_only_for_enabled_kiosk_with_identity(
     manager = WebKioskSendspinBridgeManager(player.provider)
     player.provider.sendspin_bridge_enabled = True  # type: ignore[attr-defined]
 
-    assert manager._should_have_bridge(player) is False
+    assert manager.qualifies(player) is False
 
     player.sendspin_client_id = BROWSER_CLIENT_ID
-    assert manager._should_have_bridge(player) is True
+    assert manager.qualifies(player) is True
 
     player.provider.sendspin_bridge_enabled = False  # type: ignore[attr-defined]
-    assert manager._should_have_bridge(player) is False
+    assert manager.qualifies(player) is False
 
 
 async def test_stream_start_opens_kiosk_in_sendspin_mode(
@@ -207,9 +207,27 @@ def _timeout_fallback_setup(
     mass_mock.create_task.side_effect = spawn
     player.sendspin_client_id = BROWSER_CLIENT_ID
     player.sendspin_claim = VerifiedSendspinClaim(player.player_id, BROWSER_CLIENT_ID)
-    mass_mock.players.get_player = Mock(
+    mass_mock.players.get_protocol = Mock(
         side_effect=lambda player_id, **_: player if player_id == player.player_id else None
     )
+    ma_cfg = Mock()
+    ma_cfg.name = None
+    ma_player = Mock(
+        player_id=player.player_id,
+        active_output_protocol=None,
+        config=ma_cfg,
+        state=Mock(
+            current_media=None,
+            playback_state=PlaybackState.PLAYING,
+            elapsed_time=0.0,
+            elapsed_time_last_updated=0.0,
+        ),
+    )
+    ma_player.name = "Test Kiosk"
+    ma_player.set_active_output_protocol.side_effect = lambda pid: setattr(
+        ma_player, "active_output_protocol", pid
+    )
+    player._player = ma_player
     queue = PlayerQueue(
         queue_id=player.player_id,
         active=True,
@@ -250,7 +268,8 @@ async def test_connect_timeout_fallback_survives_removing_its_own_bridge(
     assert manager.get_bridge(player.player_id) is None
     server.remove_client.assert_awaited_once_with(BROWSER_CLIENT_ID)
     assert player.sendspin_fallback
-    assert player.active_output_protocol == "native"
+    assert player.player is not None
+    assert player.player.active_output_protocol == "native"
     mass_mock.player_queues.resume.assert_awaited_once_with(player.player_id)
 
 
