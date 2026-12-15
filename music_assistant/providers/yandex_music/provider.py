@@ -10,7 +10,7 @@ import random
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from io import BytesIO
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
 import aiohttp
