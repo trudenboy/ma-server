@@ -31,7 +31,7 @@ from ya_passport_auth.ma import list_yandex_music_instances
 
 from music_assistant.helpers.plugin_engines import (
     create_ai_engine_config_entries,
-    select_ai_engine,
+    resolve_ai_engine_setting,
 )
 from music_assistant.models.plugin import PluginProvider
 
@@ -103,8 +103,9 @@ class YandexAlicePlugin(PluginProvider):
         if self.config.get_value(CONF_AI_FALLBACK):
             # An engine whose plugin is not loaded yet resolves to None here but
             # stays configured; the webhook resolves it again on every question.
-            engine = await select_ai_engine(self, CONF_AI_ENGINE)
-            configured = str(self.config.get_value(CONF_AI_ENGINE) or "")
+            configured_value = self.config.get_value(CONF_AI_ENGINE)
+            engine = await resolve_ai_engine_setting(self.mass, configured_value)
+            configured = str(configured_value or "")
             self._ai_engine_uid = engine.uid if engine is not None else configured or None
 
     async def loaded_in_mass(self) -> None:
@@ -310,11 +311,11 @@ class YandexAlicePlugin(PluginProvider):
         try:
             return [
                 ConfigValueOption(
-                    title=player.display_name or player.name or player.player_id,
+                    title=player.name or player.player_id,
                     value=player.player_id,
                 )
                 for player in self.mass.players.all_players()
             ]
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - defensive UI option listing
             self.logger.debug("could not enumerate players: %s", err)
             return []

@@ -388,7 +388,7 @@ class DialogsWebhookHandler:
         for cb in self._unregister_callbacks:
             try:
                 cb()
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort route cleanup on unload
                 self._logger.debug("Error unregistering dialog route", exc_info=True)
         self._unregister_callbacks.clear()
 
@@ -475,7 +475,7 @@ class DialogsWebhookHandler:
             body = await request.json()
         except asyncio.CancelledError:
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - treat any malformed request body as invalid JSON
             self._logger.debug("Failed to parse Dialogs webhook body: %s", err)
             return self._yandex_response(
                 incoming_session={},
@@ -1001,7 +1001,7 @@ class DialogsWebhookHandler:
         try:
             async with asyncio.timeout(AI_QUERY_TIMEOUT):
                 answer = str(await engine.provider.ai_query(prompt, engine_id=engine.id) or "")
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate third-party AI engine failures
             self._logger.warning(
                 "AI query via %s failed after %.1fs: %s",
                 engine.name,
@@ -1078,7 +1078,7 @@ class DialogsWebhookHandler:
             return None
         try:
             queue = self._mass.player_queues.get(target.player_id)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort queue lookup for AI context
             self._logger.debug("player_queues.get failed", exc_info=True)
             return None
         current = getattr(queue, "current_item", None)
@@ -1276,7 +1276,7 @@ class DialogsWebhookHandler:
             queue = None
             try:
                 queue = self._mass.player_queues.get(target_player.player_id)
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort queue lookup for now-playing
                 self._logger.debug("player_queues.get failed", exc_info=True)
             current = getattr(queue, "current_item", None) if queue is not None else None
             current_name = getattr(current, "name", None) if current is not None else None

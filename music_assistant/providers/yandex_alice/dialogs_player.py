@@ -95,7 +95,7 @@ async def resolve_query(mass: MusicAssistant, parsed: ParsedCommand) -> MediaIte
         )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - return None on search failure so dialog stays responsive
         _LOGGER.warning("mass.music.search failed for %r: %s", parsed.query, exc)
         return None
 
@@ -121,7 +121,7 @@ async def resolve_query(mass: MusicAssistant, parsed: ParsedCommand) -> MediaIte
         )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - return None on stemmed retry failure
         _LOGGER.warning("stemmed-retry search failed for %r: %s", stemmed, exc)
         return None
     return _pick_from_results(results2, parsed.kind)
@@ -174,7 +174,7 @@ def _find_yandex_music_provider(mass: MusicAssistant) -> Any:
                     prov, "available", True
                 ):
                     return prov
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - defensive provider enumeration
             _LOGGER.debug("Failed to enumerate mass.%s: %s", attr, err)
     return None
 
@@ -198,7 +198,7 @@ async def _resolve_my_wave(mass: MusicAssistant) -> str | None:
         tracks, _batch_id = await client.get_rotor_station_tracks("user:onyourwave")
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - best-effort My Wave rotor lookup
         _LOGGER.warning("My Wave rotor fetch failed: %s", exc)
         return None
     if not tracks:
@@ -237,7 +237,7 @@ async def _resolve_genre(mass: MusicAssistant, query: str) -> MediaItemType | st
                         return f"{instance_id}://track/{track_id}"
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fall back to generic search on rotor error
             _LOGGER.debug("Genre rotor fallback for %r: %s", query, exc)
 
     # Generic fallback: search across artists+tracks; caller will use radio_mode.
@@ -249,7 +249,7 @@ async def _resolve_genre(mass: MusicAssistant, query: str) -> MediaItemType | st
         )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - return None when fallback search fails
         _LOGGER.warning("Genre fallback search failed for %r: %s", query, exc)
         return None
     return _first(getattr(results, "artists", None) or []) or _first(  # type: ignore[no-any-return]
@@ -303,7 +303,7 @@ async def play_for_alice(
                 await mass.players.cmd_power(player_id, True)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - still attempt play_media if wake fails
                 _LOGGER.warning("cmd_power(True) on %s failed: %s", player_id, exc)
 
     play_kwargs: dict[str, Any] = {

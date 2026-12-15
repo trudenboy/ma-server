@@ -112,7 +112,7 @@ async def fetch_skill_publication_status(
             creator = DialogsSkillCreator(session, channel=DIALOG_CHANNEL)
             csrf = await creator.fetch_csrf()
             skills = await creator.list_existing_skills(csrf)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - best-effort status probe
         _LOGGER.debug(
             "publication-status: snapshot fetch failed (skill_id=%s): %r",
             skill_id,

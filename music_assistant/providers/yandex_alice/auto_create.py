@@ -136,7 +136,7 @@ async def _pre_check_duplicate(
             creator = DialogsSkillCreator(session, channel=DIALOG_CHANNEL)
             csrf = await creator.fetch_csrf()
             skills = await creator.list_existing_skills(csrf)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - best-effort duplicate pre-check
         _LOGGER.debug("auto-create: duplicate pre-check failed: %r", exc)
         return None
     for entry in skills:

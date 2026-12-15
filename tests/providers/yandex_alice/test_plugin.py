@@ -94,6 +94,10 @@ class _FakeConfigController:
         """Return a stored provider config value."""
         return self.get(f"providers/{instance}/values/{key}", default)
 
+    def get_raw_core_config_value(self, domain: str, key: str, default: Any = None) -> Any:
+        """Return a stored core controller config value."""
+        return self.get(f"core/{domain}/values/{key}", default)
+
     def set_raw_provider_config_value(
         self, instance: str, key: str, value: Any, encrypted: bool = False, immediate: bool = False
     ) -> None:
@@ -254,20 +258,20 @@ async def test_ai_answers_use_selected_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the AI toggle on, the selected (or adopted) engine reaches the handler."""
-    selected: list[str] = []
+    selected: list[object] = []
 
-    async def _select(_provider: object, key: str, **_kwargs: object) -> MagicMock:
-        selected.append(key)
+    async def _resolve(_mass: object, value: object) -> MagicMock:
+        selected.append(value)
         engine = MagicMock()
         engine.uid = "openai--gpt"
         return engine
 
-    monkeypatch.setattr(plugin_module, "select_ai_engine", _select)
-    plugin, _mass = _plugin(tmp_path, values={CONF_AI_FALLBACK: True})
+    monkeypatch.setattr(plugin_module, "resolve_ai_engine_setting", _resolve)
+    plugin, _mass = _plugin(tmp_path, values={CONF_AI_FALLBACK: True, CONF_AI_ENGINE: "global"})
     await plugin.handle_async_init()
     await plugin.loaded_in_mass()
 
-    assert selected == [CONF_AI_ENGINE]
+    assert selected == ["global"]
     assert plugin._dialogs_handler is not None
     assert plugin._dialogs_handler._ai_engine_uid == "openai--gpt"
 
