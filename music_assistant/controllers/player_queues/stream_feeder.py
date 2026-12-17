@@ -185,7 +185,7 @@ class StreamFeederMixin(_PlayerQueuesBase):
             return
 
         async def _hand_over_to_player(next_item: QueueItem) -> None:
-            player = self.mass.players.get_player(queue_id)
+            player = self.mass.players.get_player(self.player_id_for(queue_id))
             hands_over = self._hands_over_next_item(queue)
             if (
                 player is None
@@ -224,12 +224,9 @@ class StreamFeederMixin(_PlayerQueuesBase):
                 # a repeat plays the item over from the start, not from where this pass started
                 await self._load_item(next_item)
 
-            media = await self.player_media_from_queue_item(next_item)
-            # Media resolution yields: a protocol/session/item may have changed meanwhile.
-            current_player = self.mass.players.get_player(queue_id)
-            current_item = queue.current_item
-            current_next = (
-                self.get_next_item(queue_id, current_item.queue_item_id) if current_item else None
+            await self.mass.players.enqueue_next_media(
+                player_id=self.player_id_for(queue_id),
+                media=await self.player_media_from_queue_item(next_item),
             )
             if (
                 current_player is not player
@@ -274,7 +271,7 @@ class StreamFeederMixin(_PlayerQueuesBase):
         async def _enqueue_next_item_on_player(next_item: QueueItem) -> None:
             # Player state updates can lag behind queue loading, so wait before validating.
             async with self.mass.players.wait_for_player_update(
-                queue_id,
+                self.player_id_for(queue_id),
                 attribute_name="playback_state",
                 attribute_value=PlaybackState.PLAYING,
             ):
@@ -284,7 +281,9 @@ class StreamFeederMixin(_PlayerQueuesBase):
             # so they only run once this holds the lock too. A handover that cannot get it
             # in time is dropped: a changed queue schedules a fresh one, replacing this one.
             try:
-                async with self.mass.players.get_player_lock(queue_id, PlayerLockPurpose.PLAYBACK):
+                async with self.mass.players.get_player_lock(
+                    self.player_id_for(queue_id), PlayerLockPurpose.PLAYBACK
+                ):
                     await _hand_over_to_player(next_item)
             except ResourceBusyError:
                 self.logger.debug(

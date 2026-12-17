@@ -202,7 +202,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             # mechanical clear: the shuffle state for this batch was already settled by the caller.
             # Replace is exempt: it swaps the whole queue below without ever emptying it.
             self._clear(queue_id, skip_stop=True)
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         # a player that stopped for its pause holds nothing of the queue anymore: the queue
         # plays on from its current item
         if queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED) and not (
@@ -1027,7 +1027,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             raise PlayerUnavailableError(f"Queue {queue_id} is not available")
         queue_data = self._queue_data[queue_id]
         # always fetch the underlying player so we can raise early if its not available
-        queue_player = self.mass.players.get_player(queue_id, True)
+        queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         assert queue_player is not None  # for type checking
         if queue_player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             self.logger.warning("Ignore queue command: An announcement is in progress")
@@ -1322,7 +1322,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             queue_data.retired_source_items = []
             self.store_sources(queue, source_items)
         else:
-            self.store_sources(queue, self._queue_data[queue_id].source_items + source_items)
+            # a used-up source that is added again counts as added more than once
+            added_uris = {item.uri for item in source_items}
+            revived = [item for item in queue_data.retired_source_items if item.uri in added_uris]
+            queue_data.retired_source_items = [
+                item for item in queue_data.retired_source_items if item not in revived
+            ]
+            self.store_sources(queue, queue_data.source_items + revived + source_items)
         source_items = self._queue_data[queue_id].source_items
         queue.is_dynamic = has_dynamic_source(source_items)
         # a queue that just gained or lost its dynamic source resolves smart shuffle differently
