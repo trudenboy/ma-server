@@ -6,18 +6,18 @@ media item into the queue, resumes from the play-log when the queue is empty, co
 index, and refills the queue (dynamic managed-pool fill and autoplay fill). Owns no per-queue state;
 it is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
-# ruff: noqa: PLR0915
 
 from __future__ import annotations
 
 import random
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import (
     ArtistType,
     MediaType,
     PlaybackState,
+    ProviderType,
     QueueOption,
     RepeatMode,
     SleepTimerMode,
@@ -45,7 +45,11 @@ from music_assistant_models.media_items import (
     media_from_dict,
 )
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, EXTERNAL_ID_PROVIDER
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    ATTR_MIXED_IN,
+    EXTERNAL_ID_PROVIDER,
+)
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.music.recency import song_keys
 from music_assistant.controllers.player_queues.autoplay import (
@@ -56,6 +60,7 @@ from music_assistant.controllers.player_queues.autoplay import (
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES,
+    ENQUEUE_OPTION_AUTO,
     MANAGED_POOL_MAX,
     ORDERED_MEDIA_TYPES,
     PROBED_DURATION_MEDIA_TYPES,
@@ -91,6 +96,7 @@ from music_assistant.helpers.throttle_retry import (
     request_priority,
     set_request_priority,
     with_request_priority,
+    without_rate_limit_waits,
 )
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import guard_single_request
@@ -106,6 +112,7 @@ if TYPE_CHECKING:
         ResolvedItem,
     )
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.models.plugin import PluginProvider
     from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
 
@@ -156,7 +163,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 enqueued_items[index] = track
         self.signal_update(queue_id, items_changed=True)
 
-    async def _enqueue_with_option(
+    async def _enqueue_with_option(  # noqa: PLR0915
         self,
         queue_id: str,
         queue_items: list[QueueItem],
@@ -183,7 +190,6 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # onto the first of them below so pressing play starts there instead of replaying the last
         # item. ADD never starts playback by itself.
         continues_ended_queue = queue.ended and option == QueueOption.ADD
-        items_before_add = len(self._queue_data[queue_id].items)
         if queue.ended and not continues_ended_queue and option != QueueOption.REPLACE:
             # mechanical clear: the shuffle state for this batch was already settled by the caller.
             # Replace is exempt: it swaps the whole queue below without ever emptying it.
@@ -238,7 +244,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         keep_played=False,
                         shuffle=shuffle,
                     )
-                await self.play_index(queue_id, 0)
+                await self._start_queue(queue_id, 0)
             return
         # handle next: add item(s) in the index next to the playing/loaded/buffered index
         if option == QueueOption.NEXT:
@@ -291,16 +297,18 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     shuffle=shuffle,
                 )
             next_index = min(play_at_index, len(self._queue_data[queue_id].items) - 1)
-            await self.play_index(queue_id, next_index)
+            await self._start_queue(queue_id, next_index)
             return
         # handle add: add/append item(s) to the remaining queue items
         if option == QueueOption.ADD:
+            # what the user adds plays before what Autoplay picked, so it goes in front of that
+            autoplay_index = first_autoplay_index(self._queue_data[queue_id].items, insert_at_index)
             # When shuffling, mix the new items into the not-yet-played tail. While playing,
             # keep the item right after the buffered one in place: it has already been enqueued
             # to the player (and prepared for crossfade), so reshuffling it would swap the
             # upcoming track underneath the player and cause an abrupt, non-crossfaded switch.
             if not queue.shuffle_enabled:
-                add_at_index = len(self._queue_data[queue_id].items) + 1
+                add_at_index = autoplay_index
             elif queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
                 add_at_index = insert_at_index + 1
             else:
@@ -311,15 +319,19 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 # what was picked to play next keeps playing next, so the mix starts behind it
                 last_pick_index = self._queue_data[queue_id].items.index(picks[-1], insert_at_index)
                 add_at_index = max(add_at_index, last_pick_index + 1)
+            # also in front of an Autoplay item lined up next, as a play next would go
+            add_at_index = min(add_at_index, autoplay_index)
             await self.load(
                 queue_id=queue_id,
-                queue_items=[*queue_items, *self._queue_data[queue_id].items[add_at_index:]],
+                queue_items=[
+                    *queue_items,
+                    *self._queue_data[queue_id].items[add_at_index:autoplay_index],
+                ],
                 insert_at_index=add_at_index,
-                keep_remaining=False,
                 shuffle=queue.shuffle_enabled,
             )
             if continues_ended_queue:
-                self._continue_ended_queue(queue_id, items_before_add)
+                self._continue_ended_queue(queue_id, add_at_index)
                 return
             self._ensure_current_index(queue_id)
 
@@ -518,7 +530,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # a track repeating on its own is its own playback, whatever seeded the queue around it
         if queue_data.queue.repeat_mode == RepeatMode.ONE:
             return False
-        return played_from_album(queue_item) is not None
+        return played_as_part_of_album(queue_item) is not None
 
     def _reset_enqueued_media_items(self, queue_data: PlayerQueueData) -> None:
         """
@@ -708,11 +720,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         played = 0 if queue.current_index is None else queue.current_index + 1
         unplayed = max(len(queue_data.items) - played, 0)
         headroom = max(MANAGED_POOL_MAX - unplayed, 0)
-        queue_items = [
-            build_queue_item(queue_id, x, userid=queue_data.userid)
-            for x in pool_tracks[:headroom]
-            if can_be_enqueued(x)
-        ]
+        queue_items = _mixed_in_items(queue_id, pool_tracks[:headroom], queue_data.userid)
         if not queue_items:
             return
         await self.load(
@@ -923,10 +931,23 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return
         if not queue.autoplay_enabled:
             return
-        await self.load(queue_id, queue_items, insert_at_index=len(queue_data.items) + 1)
+        await self._append_autoplay_items(queue_id, queue_items)
+
+    async def _append_autoplay_items(self, queue_id: str, queue_items: list[QueueItem]) -> None:
+        """
+        Append the items Autoplay picked to the end of the queue, marked as Autoplay's.
+
+        :param queue_id: The queue to append to.
+        :param queue_items: The items Autoplay picked.
+        """
+        for queue_item in queue_items:
+            queue_item.added_by_autoplay = True
+        await self.load(
+            queue_id, queue_items, insert_at_index=len(self._queue_data[queue_id].items)
+        )
 
     @handle_play_action(switched_off=SwitchedOffAction.RUN)
-    async def _handle_play_media(  # noqa: C901, PLR0912
+    async def _handle_play_media(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
@@ -938,7 +959,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         shuffle: bool | None = None,
         start_position: float | None = None,
     ) -> None:
-        """Handle play media without acquiring the queue lock."""
+        """
+        Play media under the player's playback lock, without checking the caller's permissions.
+
+        :param queue_id: queue_id of the queue to play the media on.
+        :param media: Media that should be played (MediaItem(s) and/or uri's).
+        :param option: Which enqueue mode to use; None takes the default for the media type of
+            the first item that resolves.
+        :param radio_mode: Deprecated: play each item as a radio playlist seeded with it.
+        :param start_item: Optional item to start the playlist or album from.
+        :param sort_field: Play an album or playlist in the order of this sort field.
+        :param sort_direction: Sort direction of sort_field.
+        :param shuffle: Turn the queue's shuffle on or off along with this command; None follows
+            the queue's own shuffle setting, as play_media describes.
+        :param start_position: Position in seconds to start an audiobook or episode at, instead
+            of its resume position.
+        """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)
@@ -1172,6 +1208,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # overwrite or append the queue's source items
         replace_sources = option not in (QueueOption.ADD, QueueOption.NEXT)
         if replace_sources:
+            # the used-up sources go with the sources they were mixed with
+            queue_data.retired_source_items = []
             self.store_sources(queue, source_items)
         else:
             self.store_sources(queue, self._queue_data[queue_id].source_items + source_items)
@@ -1330,11 +1368,15 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return None
         return (instance.instance_id, item_id)
 
-    def _default_enqueue_option(self, media_type: MediaType) -> QueueOption:
+    def _default_enqueue_option(self, media_type: MediaType, queue_id: str) -> QueueOption:
         """
         Return the enqueue option a play request of the given media type uses when it names none.
 
+        An automatic default plays the media without replacing the queue while that queue is
+        playing or paused, and replaces it otherwise.
+
         :param media_type: The media type of the (first) requested item.
+        :param queue_id: The queue that plays the request.
         """
         # Radio uses the "live_sources" enqueue default — a live infinite
         # stream where REPLACE is almost always the right semantic. Other
@@ -1343,7 +1385,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             config_key = CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES
         else:
             config_key = f"default_enqueue_option_{media_type.value}"
-        return QueueOption(self.get_config_value(config_key, return_type=str))
+        default = self.get_config_value(config_key, return_type=str)
+        if default != ENQUEUE_OPTION_AUTO:
+            return QueueOption(default)
+        queue = self.get(queue_id)
+        if queue is not None and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            return QueueOption.PLAY
+        return QueueOption.REPLACE
 
     @staticmethod
     def _starts_afresh(queue_data: PlayerQueueData, option: QueueOption | None) -> bool:
@@ -1398,8 +1446,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self._set_transitioning(queue_id, True)
         play_action = ExitStack()
         try:
-            pool_tracks = await self._managed_pool.fill(
-                queue_id, is_initial=False, preceding_items=queue_data.items[:insert_at] + picks
+            pool_tracks = await self._fill_rebuilt_pool(
+                queue_id, queue_data.items[:insert_at] + picks, start_playing
             )
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
@@ -1414,15 +1462,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     key for media_item in held if media_item for key in song_keys(media_item)
                 }
                 pool_tracks = [
-                    track
-                    for track in pool_tracks
-                    if track not in held and held_songs.isdisjoint(song_keys(track))
+                    resolved
+                    for resolved in pool_tracks
+                    if resolved.item not in held and held_songs.isdisjoint(song_keys(resolved.item))
                 ]
-            queue_items = [
-                build_queue_item(queue_id, track, userid=queue_data.userid)
-                for track in pool_tracks
-                if can_be_enqueued(track)
-            ]
+            queue_items = _mixed_in_items(queue_id, pool_tracks, queue_data.userid)
             # kept picks that already fill the pool target leave the mix to the next top-up
             if not queue_items and not picks:
                 raise MediaNotFoundError(
@@ -1459,13 +1503,16 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 keep_played=option != QueueOption.REPLACE,
             )
             if start_playing:
-                await self.play_index(queue_id, insert_at)
+                await self._start_queue(queue_id, insert_at)
             else:
                 # give an idle/empty queue a current item without starting playback
                 self._ensure_current_index(queue_id)
         finally:
             play_action.close()
             self._set_transitioning(queue_id, False)
+            if queue_data.retired_source_items:
+                # the used-up sources wait for the items and the position the queue ended up with
+                self.signal_update(queue_id)
         # the rebuild published its items while the queue was still transitioning, so the player
         # was not told about the upcoming track it replaced
         self.update_next_item_on_player(queue_id)
@@ -1624,6 +1671,45 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the cancelled buffer stays attached: it marks the source as aborted for
         # the flow stream's accounting and fails is_valid() for any later reuse
         await audio_buffer.clear()
+
+    async def _start_queue(self, queue_id: str, start_index: int) -> None:
+        """Let every plugin prepare the newly enqueued media, then start playing it."""
+        for plugin in cast("list[PluginProvider]", self.mass.get_providers(ProviderType.PLUGIN)):
+            try:
+                await plugin.on_queue_start(queue_id, start_index)
+            except Exception:
+                # plugin code: a failing plugin must never block playback
+                self.logger.exception(
+                    "Plugin %s failed to prepare the start of queue %s", plugin.name, queue_id
+                )
+        await self.play_index(queue_id, start_index)
+
+
+def _mixed_in_items(
+    queue_id: str, tracks: list[ResolvedItem], userid: str | None
+) -> list[QueueItem]:
+    """
+    Build the queue items of the tracks the managed pool picked, leaving out unplayable ones.
+
+    Each item comes from the source its track was picked from and is marked as mixed in.
+
+    :param queue_id: The queue the tracks were picked for.
+    :param tracks: The picked tracks, each with the source it came from.
+    :param userid: The user the queue plays for.
+    """
+    queue_items: list[QueueItem] = []
+    for resolved in tracks:
+        if not can_be_enqueued(resolved.item):
+            continue
+        queue_item = build_queue_item(
+            queue_id,
+            cast("PlayableMediaItemType", resolved.item),
+            userid=userid,
+            origin=resolved.origin,
+        )
+        queue_item.extra_attributes[ATTR_MIXED_IN] = True
+        queue_items.append(queue_item)
+    return queue_items
 
 
 def _track_keys(track: Track) -> set[tuple[str, str]]:

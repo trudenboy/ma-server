@@ -99,7 +99,7 @@ into accounts, the private things of other members or the server itself (`users.
 `users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
 `system.manage`) stay with the builtin admin role. The live sessions of a user are closed
 when its role, or the scopes of its custom role, change, so its clients reconnect with the
-new scopes. The last enabled admin can not lose the admin role.
+new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -224,7 +224,8 @@ Manages individual WebSocket connections:
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
 - Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
-- Users are auto-created on first access
+- Users are linked by username or created on first access, with the same refusals as the OAuth
+  flow (step 5 above); a refused request is not signed in
 - A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
@@ -597,6 +598,23 @@ caller needs one of them.
 
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
+
+**Starting work that outlives a command:**
+The calling user is held in ContextVars, and every task, timer and server connection handler
+keeps the context it is created in. A listener, reconnect or server started inside a user's
+command would act as that user for as long as it runs: the commands it later sends for a device
+would be logged as that user, checked against their player access, and playback it starts would
+be theirs. Start such work inside `system_auth_context()`, so it runs as the server:
+```python
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+with system_auth_context():
+    self._listen_task = self.mass.create_task(self._listen())
+```
+
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
 
 ### Database Migrations
 

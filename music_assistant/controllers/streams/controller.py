@@ -2757,6 +2757,8 @@ class StreamsController(CoreController):
                 frames,
                 FILE_HEAD_START[profile],
                 lambda: _source_read_out(queue_item, mix),
+                queue_item.name,
+                self.logger,
                 realtime=profile == PacingProfile.REALTIME,
             )
             hls.mix = mix
@@ -2778,9 +2780,10 @@ class StreamsController(CoreController):
             await resp.prepare(request)
             return resp
         else:
-            body = await self._hls_segment(
+            segment = await self._hls_segment(
                 request, hls, queue, queue_item, player, int(part.removesuffix(SEGMENT_SUFFIX))
             )
+            return await self._send_segment(request, headers, segment)
         return web.Response(body=body, headers=headers)
 
     async def _hls_segment(
@@ -2824,12 +2827,40 @@ class StreamsController(CoreController):
             self._log_item_stream_error(queue_item, player, err)
             raise web.HTTPNotFound(reason=f"No audio for segment {index}") from err
         if segment is None:
+            if not is_connected(request):
+                raise web.HTTPNotFound(reason=f"The player left before it got segment {index}")
             raise web.HTTPNotFound(reason=f"The audio broke off before segment {index}")
         if index == hls.segment_count - 1 and not queue_item.streamdetails.stream_error:
             self._queue_stream_requests.mark_served_to_end(
                 queue.queue_id, session_id, queue_item.queue_item_id
             )
         return segment
+
+    async def _send_segment(
+        self, request: web.Request, headers: dict[str, str], segment: bytes
+    ) -> web.Response:
+        """
+        Send a segment of an HLS stream to the player that asked for it.
+
+        :param request: The request of the player.
+        :param headers: The headers of the answer.
+        :param segment: The segment.
+        """
+        resp = web.Response(body=segment, headers=headers)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            await resp.prepare(request)
+            await resp.write_eof()
+        except ConnectionError as err:
+            self.logger.debug(
+                "The answer to %s (%s bytes) broke off after %.1f seconds: %s",
+                request.path,
+                len(segment),
+                loop.time() - started,
+                err or type(err).__name__,
+            )
+        return resp
 
     async def _encode_hls(
         self,
@@ -2906,7 +2937,7 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _queue_item_key(request, queue_item)
+        key = _live_item_key(request, queue_item)
         live = self._live_hls_streams.get(url_player_id, key)
         starts = request.method == "GET" and request.match_info["hls_part"] == PLAYLIST_NAME
         if starts and (live is None or live.played_out):

@@ -177,6 +177,16 @@ class AirPlayStreamSession:
             for p in self.sync_clients
         )
 
+    def feeds_only(self, airplay_player: AirPlayPlayer) -> bool:
+        """
+        Return whether this session plays for the given player and for no other.
+
+        :param airplay_player: The player, which counts with the devices of its set.
+        """
+        return bool(self.sync_clients) and all(
+            (client.owner or client) is airplay_player for client in self.sync_clients
+        )
+
     async def replace(self, audio_source: AsyncGenerator[bytes], media: PlayerMedia) -> bool:
         """
         Warm-replace the playing media with a new source (seek/next-track).
@@ -685,17 +695,24 @@ class AirPlayStreamSession:
                 # the instant it acks, so the anchor is commanded first and the
                 # content mapped onto the ack afterwards. It sits just past the
                 # instant the receiver's clock becomes usable; the floor is only a
-                # lower bound, and carries the whole anchor when no projection came.
-                min_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+                # lower bound, and a deeper one carries the whole anchor when no
+                # projection came.
+                min_headroom = (
+                    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS
+                    if ready_at_unix_ms
+                    else AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+                ) / 1000
                 anchor_at = now + min_headroom
                 if ready_at_unix_ms:
                     anchor_at = max(
                         anchor_at,
                         (ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS) / 1000,
                     )
+                adjust_ms = airplay_player.sync_offset_ms
+                # a negative sync offset commands the joiner that much earlier than its anchor
+                anchor_at -= min(0, adjust_ms) / 1000
                 requested_at, fed_pos_due = map_to(anchor_at, committed=False)[:2]
                 start_unix_ms = int(requested_at * 1000)
-                adjust_ms = airplay_player.sync_offset_ms
                 position_ms = int(((self.media.elapsed_time or 0) + fed_pos_due) * 1000)
             # Anchor the joiner BEFORE feeding the prime: pre-START the binary
             # only buffers stdin into its bounded ring and sends nothing, so a
@@ -1023,8 +1040,8 @@ class AirPlayStreamSession:
         try:
             # the loop below leaves early once the clients are gone; closing the source
             # from here releases its decoders instead of waiting on the garbage collector
-            async with aclosing(audio_source):
-                async for chunk in audio_source:
+            async with aclosing(audio_source), aclosing(feed):
+                async for chunk in feed:
                     if not self.sync_clients:
                         break
 
@@ -1210,14 +1227,12 @@ class AirPlayStreamSession:
             return anchor
         # Splice-timeline members honor the commanded instant only when that
         # instant (plus their sync offset) lands beyond their queued audio.
-        # A NEGATIVE sync offset moves a member's commanded instant earlier,
+        # A NEGATIVE sync offset moves any member's commanded instant earlier,
         # eating into the lead, so it must be added to that member's
         # requirement — otherwise the first round can never succeed for that
         # member and every group start pays a corrective round.
-        member_requirement = 0
         for player in audible:
-            stream = player.stream
-            if stream is None or stream.warm_lead_ms <= 0:
+            if (stream := player.stream) is None:
                 continue
             adjust_ms = player.sync_offset_ms
             member_requirement = max(member_requirement, stream.warm_lead_ms - min(0, adjust_ms))
@@ -1812,6 +1827,9 @@ class AirPlayStreamSession:
             output_format=handoff_format,
             filter_params=filter_params,
             audio_output=audio_output,
+            # without a write buffer a write waits until its slice reached the pipe, so a
+            # feed round holds the session lock for about one slice
+            buffer_stdin=False,
         )
         await ffmpeg.start()
         self._player_ffmpeg[player.protocol_id] = ffmpeg

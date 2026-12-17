@@ -120,8 +120,10 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_PROPAGATE_GENRES,
     CONF_ENTRY_REREAD_ALL_FILES,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
     CONF_FILE_NAMES_REREAD_DUE,
     CONF_FOLDER_NAMES_REREAD_DUE,
+    CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
     CONF_REREAD_ALL_FILES,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
@@ -162,7 +164,9 @@ from .helpers import (
     get_valid_isrcs,
     is_disc_dir,
     is_image_file,
+    is_later_chapter_file,
     is_metadata_file,
+    natural_sort_key,
     open_real_path,
     recursive_iter,
     sorted_scandir,
@@ -261,6 +265,12 @@ class LocalFileSystemProvider(MusicProvider):
     # set for the single sync that has to reparse the multi-file audiobooks that were
     # indexed before they stored the signature of their folder
     _reparse_chapter_folders: bool = False
+    # set for the single sync that has to remove the extra books an earlier version stored
+    # for the files of one multi-file audiobook
+    _reparse_multi_book_folders: bool = False
+    # set for the single sync that has to reorder the chapters of the books an earlier
+    # version ordered by the plain names of their files (Part 10 before Part 2)
+    _reparse_file_name_order_folders: bool = False
 
     def __init__(
         self,
@@ -296,6 +306,9 @@ class LocalFileSystemProvider(MusicProvider):
         # artist folders whose registered artist.nfo changed, refreshed once a sync's
         # tracks are processed
         self._changed_artist_paths: set[str] = set()
+        # albums as parsed from a sync's changed files, written to the library once its
+        # tracks are processed
+        self._changed_albums: dict[str, Album] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -624,6 +637,14 @@ class LocalFileSystemProvider(MusicProvider):
             self._reparse_chapter_folders = not self.mass.config.get_raw_provider_config_value(
                 self.instance_id, CONF_CHAPTER_FOLDER_REPARSE_DONE, False
             )
+            self._reparse_multi_book_folders = not self.mass.config.get_raw_provider_config_value(
+                self.instance_id, CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, False
+            )
+            self._reparse_file_name_order_folders = (
+                not self.mass.config.get_raw_provider_config_value(
+                    self.instance_id, CONF_FILE_NAME_ORDER_REPARSE_DONE, False
+                )
+            )
 
         elif self.media_content_type == "podcasts":
             if not self.config.get_value(CONF_ENTRY_LIBRARY_SYNC_PODCASTS.key):
@@ -704,6 +725,7 @@ class LocalFileSystemProvider(MusicProvider):
         self._sync_nfo_index_ready = False
         self._missing_album_artist_warned = set()
         self._changed_artist_paths = set()
+        self._changed_albums = {}
         try:
             await self._enumerate_files_for_sync(
                 file_checksums=file_checksums,
@@ -831,15 +853,12 @@ class LocalFileSystemProvider(MusicProvider):
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
                 # an album without album artist tags follows the files it has now: its other
-                # files are read again as changed (a first sync has none to read again)
-                if (
-                    self.media_content_type == "music"
-                    and prev_filenames
-                    and not self._reread_all_files
-                    and (
-                        files_to_read_again := await self._album_tracks.files_to_read_again(
-                            set() if scan_errors.incomplete else prev_filenames - cur_filenames
-                        )
+                # files are read again as changed (a first sync, and one that read all files,
+                # only read again the files of an album whose release changed)
+                if self.media_content_type == "music" and (
+                    files_to_read_again := await self._album_tracks.files_to_read_again(
+                        set() if scan_errors.incomplete else prev_filenames - cur_filenames,
+                        releases_only=not prev_filenames or self._reread_all_files,
                     )
                 ):
                     await self._drop_stale_album_artist_caches()
@@ -847,6 +866,9 @@ class LocalFileSystemProvider(MusicProvider):
                     async with TaskManager(self.mass, concurrency) as tm:
                         for item in files_to_read_again:
                             await tm.create_task_with_limit(_process(item, item.checksum))
+                if self.media_content_type == "music":
+                    await self._album_tracks.store_albums_to_ask()
+            await self._refresh_changed_albums()
             await self._refresh_changed_artists()
         finally:
             self._album_tracks.end_sync()
@@ -893,6 +915,12 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reparse_chapter_folders and not scan_errors.incomplete:
             self._reparse_chapter_folders = False
             self._update_config_value(CONF_CHAPTER_FOLDER_REPARSE_DONE, True, immediate=True)
+        if self._reparse_multi_book_folders and not scan_errors.incomplete:
+            self._reparse_multi_book_folders = False
+            self._update_config_value(CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, True, immediate=True)
+        if self._reparse_file_name_order_folders and not scan_errors.incomplete:
+            self._reparse_file_name_order_folders = False
+            self._update_config_value(CONF_FILE_NAME_ORDER_REPARSE_DONE, True, immediate=True)
         # also after an incomplete scan: a folder that can never be read must not make every
         # next sync read all files again
         if self._reread_all_files:
@@ -1830,6 +1858,7 @@ class LocalFileSystemProvider(MusicProvider):
             # a book stored with this signature saw the folder as it is now, so the files
             # that are no book of their own (its chapters) are unchanged too
             folder_unchanged = signature in prev_checksums.values()
+            file_names = [item.filename for item in folder_files]
             # a multi-file book stored before folder signatures existed only carries the
             # checksum of its own file, so a folder with chapter files is read once more
             reparse = (
@@ -1839,6 +1868,20 @@ class LocalFileSystemProvider(MusicProvider):
                     self._reparse_chapter_folders
                     and not folder_unchanged
                     and None in prev_checksums.values()
+                )
+                # an earlier version could store a book for several files of one multi-file
+                # book, so a folder with more than one stored book is read once more
+                or (
+                    self._reparse_multi_book_folders
+                    and sum(checksum is not None for checksum in prev_checksums.values()) > 1
+                )
+                # an earlier version ordered the chapter files of a book by their plain names,
+                # so a folder of chapter files whose names sort differently now is read once more
+                or (
+                    self._reparse_file_name_order_folders
+                    and folder_unchanged
+                    and sorted(file_names, key=str.lower)
+                    != sorted(file_names, key=natural_sort_key)
                 )
             )
             for item in folder_files:
@@ -1901,45 +1944,41 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _resolve_artist_representative_track(self, artist: Artist) -> str | None:
         """
-        Return one of this artist's own track paths, to register a metadata-file baseline.
+        Return the path of one available file of this artist, to register its metadata files.
 
-        Needed for a manual "Refresh item", which doesn't go through `_parse_track`/
-        `_parse_album` and would otherwise leave a freshly read artist.nfo/image
-        unregistered. Falls back to an album-only artist's own albums (e.g. credited only
-        as ALBUMARTIST, never as a track artist) - a bounded, first-success lookup; not
-        optimized further since this only runs for a one-off manual refresh.
+        Prefers a track the artist is credited on, else a track of an album of this provider the
+        artist is the album artist of. None when this provider has no such file.
 
-        :param artist: The library artist whose own tracks are searched.
+        :param artist: The library artist to find a file for.
         """
-        for track in await self.mass.music.artists.get_library_artist_tracks(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            if path := self._track_representative_path(track):
-                return path
-        for album in await self.mass.music.artists.get_library_artist_albums(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            for track in await self.mass.music.albums.get_library_album_tracks(
-                album.item_id, provider_filter=[self.instance_id]
-            ):
-                if path := self._track_representative_path(track):
-                    return path
-        return None
-
-    def _track_representative_path(self, track: Track) -> str | None:
-        """Return this instance's own resolvable path (or CUE sheet path) for one track."""
-        for prov_mapping in track.provider_mappings:
-            if prov_mapping.provider_instance != self.instance_id or not prov_mapping.available:
-                # an unavailable mapping is a stale library row, not a resolvable path: using
-                # it anyway could point the caller's next `_scandir`/`exists` at an already
-                # removed folder instead of trying another candidate track
-                continue
-            # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
-            # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
-            # already refreshes every track (and this artist) it describes
-            if parsed := parse_cue_track_id(prov_mapping.item_id):
-                return parsed[0]
-            return prov_mapping.item_id
+        assert self.mass.music.database
+        own_tracks = f"SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} WHERE artist_id = :artist_id"
+        own_albums = (
+            f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id "
+            f"AND album_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id AND in_library = 1)"
+        )
+        album_tracks = (
+            f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({own_albums})"
+        )
+        for track_ids in (own_tracks, album_tracks):
+            # an unavailable mapping is a stale library row, not a resolvable path: using it
+            # could point the caller's next `_scandir`/`exists` at an already removed folder
+            query = (
+                f"SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'track' AND provider_instance = :instance_id "
+                f"AND in_library = 1 AND available = 1 AND item_id IN ({track_ids})"
+            )
+            rows = await self.mass.music.database.get_rows_from_query(
+                query, {"instance_id": self.instance_id, "artist_id": int(artist.item_id)}, limit=1
+            )
+            if rows:
+                # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
+                # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
+                # already refreshes every track (and this artist) it describes
+                item_id = str(rows[0]["provider_item_id"])
+                parsed = parse_cue_track_id(item_id)
+                return parsed[0] if parsed else item_id
         return None
 
     async def _find_artist_by_folder_name(self, folder_name: str) -> Artist | None:
@@ -2066,6 +2105,35 @@ class LocalFileSystemProvider(MusicProvider):
             else:
                 prev_checksum = file_checksums.get(track_path)
             items_to_process.append((track_item, prev_checksum))
+
+    async def _refresh_changed_albums(self) -> None:
+        """Overwrite each library album of a changed file with the album as parsed from it."""
+        for album_id, album in sorted(self._changed_albums.items()):
+            db_album = await self.mass.music.albums.get_library_item_by_prov_id(
+                album_id, self.instance_id
+            )
+            if not db_album:
+                continue
+            # one library album can be linked to several folders of this source
+            # and the overwrite below would drop all but this one
+            album.provider_mappings.update(
+                mapping
+                for mapping in db_album.provider_mappings
+                if mapping.provider_instance == self.instance_id
+                and mapping not in album.provider_mappings
+            )
+            try:
+                await self.mass.music.albums.update_item_in_library(
+                    db_album.item_id, album, overwrite=True
+                )
+            except Exception as err:
+                # one album must not fail the whole sync
+                self.logger.error(
+                    "Error refreshing album %s - %s",
+                    album_id,
+                    err,
+                    exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                )
 
     async def _refresh_changed_artists(self) -> None:
         """Overwrite each library artist whose artist.nfo changed with its reparsed details."""
@@ -2772,7 +2840,7 @@ class LocalFileSystemProvider(MusicProvider):
                 await self.mass.music.podcasts.add_item_to_library(podcast)
                 return True
 
-            if prev_checksum is not None:
+            if prev_checksum not in (None, item.checksum):
                 # the file changed on disk: drop cached artwork derived from it
                 # (thumbnails, source bytes, palette) so re-read embedded art is
                 # served fresh, for both reference forms of the image path
@@ -2883,8 +2951,8 @@ class LocalFileSystemProvider(MusicProvider):
         if not changed:
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=False)
             return
-        # replacing a track rewrites the mappings of its album, which briefly hides the album
-        # another track of it checks to know which album to keep
+        if isinstance(track.album, Album) and track.album.provider == self.instance_id:
+            self._changed_albums[track.album.item_id] = track.album
         async with self._changed_tracks_lock:
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id
@@ -3420,11 +3488,12 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
-        if not tags.album and (
-            release := await self._album_tracks.folder_release(file_item.relative_parent_path)
-        ):
-            # parsed as if the file carried the release in its tags
-            tags, fields = release.fill(file_item.filename, tags, fields)
+        album_file = None if tags.album else await self._album_tracks.album_file(file_item)
+        has_album_artist_tag = bool(tags.album_artists)
+        # parsed as if the file carried the release of its album in its tags
+        tags, fields = await self._album_tracks.fill_from_release(
+            file_item, tags, fields, album_file[1].album if album_file else None
+        )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
         track = Track(
             item_id=file_item.relative_path,
@@ -3466,16 +3535,18 @@ class LocalFileSystemProvider(MusicProvider):
             track.external_ids.add((ExternalID.ACOUSTID, acoustid))
 
         # album, of the file itself or else that of another file of its folder
-        album = track.album = (
-            await self._parse_album(
+        album: Album | None = None
+        if tags.album:
+            album = await self._parse_album(
                 track_path=file_item.relative_path,
                 track_tags=tags,
                 track_created_at=file_item.created_at,
                 track_fields=fields,
+                album_artists_from_release=not has_album_artist_tag,
             )
-            if tags.album
-            else await self._album_from_folder(file_item)
-        )
+        elif album_file:
+            album = await self._album_from_folder(*album_file)
+        track.album = album
 
         # track artist(s)
         track_artists = fields.artists
@@ -3799,27 +3870,22 @@ class LocalFileSystemProvider(MusicProvider):
         Parse Audiobook details from file tags.
 
         Audiobooks can be single files with embedded chapters or multiple files per folder.
-        Only the first file (by track number or alphabetically) is processed as the audiobook.
+        A folder of chapter files is one audiobook, held by the first file of its chapters.
 
         :param file_item: The audio file to parse.
         :param tags: The tags of the audio file.
         :param folder_signature: Signature of the file's folder, stored as change marker of a
             book that takes its chapters from the files in its folder.
+        :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         # Skip files that aren't the first chapter.
-        # A file carrying its own embedded chapter markers is a standalone audiobook,
-        # so it should never be treated as a chapter file of another book.
-        track_tag = tags.tags.get("track")
-        if track_tag:
-            track_num = try_parse_int(str(track_tag).split("/")[0], None)
-            if track_num and track_num > 1 and not tags.chapters:
-                raise IsChapterFile
-        elif not tags.chapters:
+        if is_later_chapter_file(tags):
+            raise IsChapterFile
+        if not tags.tags.get("track") and not tags.chapters:
             # No track tag and no embedded chapters -
-            # assume part of a multi-file audiobook, only process the first file alphabetically
+            # assume part of a multi-file audiobook, only process the first file by name
             items = await self._scandir(file_item.relative_parent_path)
-            # Sort by filename for alphabetical ordering
-            items.sort(key=lambda x: x.filename.lower())
+            items.sort(key=lambda x: natural_sort_key(x.filename))
             for item in items:
                 if item.is_dir or item.ext not in AUDIOBOOK_EXTENSIONS:
                     continue
@@ -4162,6 +4228,7 @@ class LocalFileSystemProvider(MusicProvider):
         track_created_at: int | None = None,
         representative_track: str | None = None,
         track_fields: TrackFields | None = None,
+        album_artists_from_release: bool = False,
     ) -> Album:
         """
         Parse Album metadata from Track tags.
@@ -4176,6 +4243,8 @@ class LocalFileSystemProvider(MusicProvider):
             NFO or images change). Defaults to `track_path`.
         :param track_fields: The title, artists, disc and track of the track, when more than its
             tags hold them.
+        :param album_artists_from_release: Whether any album artists of the tags are those of
+            the MusicBrainz release of the album, as the file itself has none.
         """
         assert track_tags.album
         representative_track = representative_track or track_path
@@ -4230,7 +4299,15 @@ class LocalFileSystemProvider(MusicProvider):
         # resolved (e.g. no matching album.nfo), so the artist can still be found independently
         artist_lookup_dir = album_dir or track_dir
         album_artists: UniqueList[Artist | ItemMapping] = UniqueList()
-        if track_tags.album_artists:
+        album_nfo: tuple[FileSystemItem, dict[str, Any]] | None = None
+        nfo_artist_name: str | None = None
+        # what the album.nfo says beats the album artists of a MusicBrainz release
+        if album_dir and (album_artists_from_release or not track_tags.album_artists):
+            album_nfo = await self._album_nfo_for(
+                album_dir, nfo_item, nfo_root, rejected_nfo_folders, loaded_album_nfos
+            )
+            nfo_artist_name = nfo_album_artist(album_nfo[1]) if album_nfo else None
+        if track_tags.album_artists and not nfo_artist_name:
             resolved_album_artists = await self._resolve_artists_with_mbids(
                 track_tags.album_artists,
                 track_tags.musicbrainz_albumartistids,
@@ -4412,17 +4489,23 @@ class LocalFileSystemProvider(MusicProvider):
         )
         return album
 
-    async def _album_from_folder(self, file_item: FileSystemItem) -> Album | None:
-        """Return the album a file without an album tag takes from another file of its folder."""
-        if not (album_file := await self._album_tracks.album_file(file_item)):
-            return None
+    async def _album_from_folder(self, other_file: FileSystemItem, tags: AudioTags) -> Album | None:
+        """
+        Return the album a file without an album tag takes from another file of its folder.
+
+        :param other_file: The file of its folder it takes the album from.
+        :param tags: The tags of that file.
+        """
         # the album as that file itself gives it, so both files land on the very same album
-        other_file, tags = album_file
+        fields = await self._album_tracks.track_fields(other_file, tags)
+        has_album_artist_tag = bool(tags.album_artists)
+        tags, fields = await self._album_tracks.fill_from_release(other_file, tags, fields)
         album = await self._parse_album(
             track_path=other_file.relative_path,
             track_tags=tags,
             track_created_at=other_file.created_at,
-            track_fields=await self._album_tracks.track_fields(other_file, tags),
+            track_fields=fields,
+            album_artists_from_release=not has_album_artist_tag,
         )
         # the folder is the second witness, so only an album tied to a folder counts
         return album if any(mapping.url for mapping in album.provider_mappings) else None
@@ -4704,9 +4787,14 @@ class LocalFileSystemProvider(MusicProvider):
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
         Chapter sources in order of preference:
-        1. Multiple files with track tags - sorted by track number
+        1. Multiple files with track tags - sorted by disc and track number, or by file name
+           when those numbers repeat
         2. Single file with embedded chapters - use embedded chapter markers
-        3. Multiple files without track tags - sorted alphabetically (fallback)
+        3. Multiple files without track tags - sorted by file name (fallback)
+
+        File names sort with their numbers in numeric order (Part 2 before Part 10).
+
+        :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         chapters: list[MediaItemChapter] = []
         all_chapter_files: list[tuple[str, float]] = []
@@ -4717,8 +4805,8 @@ class LocalFileSystemProvider(MusicProvider):
         untagged_file_items: list[tuple[FileSystemItem, AudioTags]] = []
 
         items = await self._scandir(audiobook_file_item.relative_parent_path)
-        # Sort by filename for consistent alphabetical ordering
-        items.sort(key=lambda x: x.filename.lower())
+        # not every source lists its files in this order
+        items.sort(key=lambda x: natural_sort_key(x.filename))
 
         for item in items:
             if "." not in item.relative_path or item.is_dir:
@@ -4738,7 +4826,27 @@ class LocalFileSystemProvider(MusicProvider):
         use_alphabetical = False
 
         if len(chapter_file_items) > 1:
-            chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
+            disc_track_numbers = {
+                (item_tags.disc or 0, item_tags.track or 0) for _, item_tags in chapter_file_items
+            }
+            # numbers that repeat (e.g. tracks restarting per part without disc tags) cannot
+            # order the book, so the files keep their file name order then
+            if len(disc_track_numbers) == len(chapter_file_items):
+                chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
+            # the first file that its own tags do not mark as a later chapter holds the book
+            book_file_item = next(
+                (
+                    item
+                    for item, item_tags in chapter_file_items
+                    if not is_later_chapter_file(item_tags)
+                ),
+                None,
+            )
+            if (
+                book_file_item is not None
+                and book_file_item.absolute_path != audiobook_file_item.absolute_path
+            ):
+                raise IsChapterFile
         elif len(chapter_file_items) <= 1 and tags.chapters:
             use_embedded = True
         elif len(untagged_file_items) > 1:

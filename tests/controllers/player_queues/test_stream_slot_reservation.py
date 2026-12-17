@@ -27,6 +27,7 @@ from music_assistant_models.media_items import ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.models.music_provider as music_provider_mod
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.music_provider import (
@@ -61,13 +62,6 @@ LONG_WAIT = 30.0
 ELSEWHERE = "elsewhere--account_y"
 SIBLING = "single--account_z"
 THIRD_QUEUE_ID = "queue_c"
-
-
-@pytest.fixture
-def rig(rig: SlotRig) -> SlotRig:
-    """Return the shared rig with its provider listed among the server's providers."""
-    rig.mass.providers = [rig.provider]
-    return rig
 
 
 async def _turns() -> None:
@@ -511,7 +505,7 @@ async def test_a_paused_queue_that_replaces_its_tracks_keeps_the_stream(
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
@@ -560,7 +554,7 @@ async def test_a_paused_queue_that_plays_now_keeps_the_stream_its_next_track_hel
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
@@ -915,6 +909,33 @@ async def test_a_stream_kept_for_a_queue_is_free_at_once_when_its_playback_ends(
     buffer = await rig.ask(other, wait=0)
     assert buffer is not None
     assert rig.fills(buffer)
+
+
+async def test_a_stream_kept_for_a_queue_is_free_at_once_when_a_start_has_its_track(
+    rig: SlotRig,
+) -> None:
+    """A skip back to a track whose audio is in hand no longer holds anyone back."""
+    ended = await _play_through(rig, "track 0", "track 1")
+    await _source_ends(rig, ended)
+    preview = asyncio.create_task(_preview(rig, SOON))
+    await _turns()
+    assert not preview.done()
+    allow_starts(rig)
+
+    async def _load(queue_item: QueueItem, **_kwargs: object) -> None:
+        await rig.audio.get_audio_buffer(queue_item, reason="prepare", capacity_wait_timeout=0)
+
+    rig.queues._load_item = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
+
+    await rig.queues.play_index(QUEUE_ID, 0)
+
+    # the start played the audio in hand, without a source of its own
+    assert rig.opened["track 0"] == 1
+    assert QUEUE_ID not in rig.provider.stream_slot_reservations, (
+        "a start that loaded its track ends the slot kept for its queue (usage policy: "
+        "max_concurrent_streams)"
+    )
+    assert await asyncio.wait_for(preview, SOON)
 
 
 async def test_a_session_that_is_no_longer_the_playing_one_ends_no_reservation(

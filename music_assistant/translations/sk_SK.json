@@ -2988,7 +2988,6 @@
   "provider.plex_connect.config_entries.complete_link.action_label": "Kód som zadal",
   "provider.plex_connect.config_entries.complete_link.description": "Kliknite po zadaní kódu na plex.tv\/link, aby sa registrácia tohto prehrávača dokončila.",
   "provider.plex_connect.config_entries.complete_link.label": "Dokončiť prepojenie",
-  "provider.plex_connect.config_entries.plextv_divider.label": "Prázdne",
   "provider.plex_connect.config_entries.plextv_link_code.label": "Otvorte https:\/\/plex.tv\/link (prihlásení do svojho účtu Plex) a zadajte kód: {0}",
   "provider.plex_connect.config_entries.plextv_link_intro.label": "Ak sa tento prehrávač nezobrazuje v mobilných aplikáciách Plexamp (iOS\/Android), prepojte ho so svojím účtom Plex, aby sa zaregistroval na plex.tv. V niektorých sieťach mobilné aplikácie zobrazujú len prehrávače registrované na plex.tv, kým desktopové a webové aplikácie nájdu tento prehrávač v lokálnej sieti aj bez prepojenia.",
   "provider.plex_connect.config_entries.plextv_link_status.label": "Stav prepojenia s plex.tv",
@@ -3725,5 +3724,7 @@
   "core.streams.config_entries.volume_normalization_tracks.option_descriptions.fallback_fixed_gain": "Použiť nameranú hlasitosť položky a nižšie uvedené fixné zosilnenie aj pre položku, ktorá ešte nebola nameraná.",
   "core.streams.config_entries.volume_normalization_tracks.option_descriptions.fixed_gain": "Použiť fixné zosilnenie uvedené nižšie na všetko, bez ohľadu na hlasitosť.",
   "core.player_queues.config_entries.default_click_action_podcast_episode.options.browse": "Otvoriť",
-  "core.player_queues.config_entries.default_click_action_podcast_episode.options.play": "Prehrať"
+  "core.player_queues.config_entries.default_click_action_podcast_episode.options.play": "Prehrať",
+  "core.player_queues.config_entries.default_enqueue_option_track.options.auto": "Automaticky",
+  "common.errors.home_assistant_link_refused": "Tento účet Home Assistant nie je možné prepojiť s účtom Music Assistant, pretože má rovnaké používateľské meno. Obráťte sa, prosím, na správcu."
 }

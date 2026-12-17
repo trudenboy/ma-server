@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
@@ -55,7 +55,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    NON_HTTP_PROVIDERS,
+    MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -177,12 +177,18 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
 
-# values of a Sendspin output that the migration to one output per player reads and writes
+# the provider domains that did not stream over HTTP when the migrations below were written
+LEGACY_NON_HTTP_PROVIDERS: Final[tuple[str, ...]] = ("airplay", "sendspin", "snapcast")
+
+# values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 _SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 _SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 # value of a Cast protocol whose bridge had yet to switch its new output off
 _LEGACY_SENDSPIN_OPT_OUT_PENDING = "sendspin_opt_out_pending"
+# how much later the Sendspin Cast receiver used to play than the one that replaced it, at the
+# same static delay
+_LEGACY_CAST_RECEIVER_LATENESS_MS = 200
 
 # values of a Sendspin output that describe that output only, which no other one inherits
 _SENDSPIN_OUTPUT_OWN_KEYS = frozenset(
@@ -1372,7 +1378,7 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
             if not isinstance(values, dict):
                 continue
             # the protocols of these providers never used their own output codec value
-            skip_own_value = _provider_domain(data, record) in NON_HTTP_PROVIDERS
+            skip_own_value = _provider_domain(data, record) in LEGACY_NON_HTTP_PROVIDERS
             for key in [
                 key
                 for key in values
@@ -1478,7 +1484,7 @@ def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
                     protocol_id = key.removesuffix(protocol_key_suffix)
                     owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
                 domain = _provider_domain(data, owner)
-                if domain in NON_HTTP_PROVIDERS:
+                if domain in LEGACY_NON_HTTP_PROVIDERS:
                     # these do not offer the switch, so a value they still hold is not in use
                     continue
                 if flow_mode:

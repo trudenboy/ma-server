@@ -147,6 +147,7 @@ from .constants import (
     ABS_BROWSE_ITEMS_PODCAST_TO_PATH,
     ABS_SHELF_ID_ICONS,
     ABS_SHELF_ID_TRANSLATION_KEY,
+    ABS_SHELF_IDS_ENABLED_BY_DEFAULT,
     AIOHTTP_TIMEOUT,
     CACHE_CATEGORY_LIBRARIES,
     CACHE_KEY_LIBRARIES,
@@ -2222,6 +2223,7 @@ for more details.
                     translation_key=ABS_SHELF_ID_TRANSLATION_KEY.get(shelf_id),
                     items=UniqueList(recommendation_items),
                     provider=self.instance_id,
+                    enabled_by_default=shelf_id in ABS_SHELF_IDS_ENABLED_BY_DEFAULT,
                 )
             )
 
@@ -2236,6 +2238,7 @@ for more details.
             icon="mdi-bookshelf",
             translation_key="library" if single_library else "libraries",
             provider=self.instance_id,
+            enabled_by_default=False,
         )
 
     def _browse_recommendation_items(

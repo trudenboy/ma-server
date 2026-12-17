@@ -71,6 +71,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
 from music_assistant.models.player import PlayerSource
@@ -1363,13 +1364,16 @@ class SonosPlayer(Player):
                 self._woken_from_sleep = True
             self.logger.debug("Connected to player API")
             init_ready = asyncio.Event()
-            self._listen_task = self.mass.create_task(
-                self._listen(init_ready),
-                task_name=f"sonos_listener_{self.protocol_id}",
-                # the listener logs its own errors, so only an expected NotAPlayer ends it
-                # with one
-                log_exceptions=False,
-            )
+            # a task keeps the context it is created in: what the speaker reports is handled
+            # as the server, not as the user whose command connected it
+            with system_auth_context():
+                self._listen_task = self.mass.create_task(
+                    self._listen(init_ready),
+                    task_name=f"sonos_listener_{self.protocol_id}",
+                    # the listener logs its own errors, so only an expected NotAPlayer ends it
+                    # with one
+                    log_exceptions=False,
+                )
             listen_task = self._listen_task
         # wait for the initial state fetch outside the lock: a listener that dies mid-init
         # never sets init_ready, and the reconnect it schedules needs the lock again
@@ -1520,6 +1524,7 @@ class SonosPlayer(Player):
                 error.get("itemId"),
             )
             return
+        self.logger.debug("Speaker %s sent playbackError %s", self.display_name, error)
         reason = error.get("reason")
         self.logger.log(
             logging.DEBUG
@@ -2097,7 +2102,7 @@ class SonosPlayer(Player):
         :param player_id: The player the source is selected on.
         :param playback_session_id: The playback session of the selection our load played.
         """
-        session = self.mass.players.get_audio_source_session(player_id)
+        session = self.mass.players.audio_sources.get(player_id)
         if session is None or session.playback_session_id != playback_session_id:
             # given up already, or selected again since our load
             return
@@ -2356,7 +2361,7 @@ class SonosPlayer(Player):
         if media.media_type == MediaType.FLOW_STREAM:
             group_protocol = self._universal_group_protocol(media)
             return group_protocol is not None and group_protocol.plays_shared_stream(media)
-        session = self.mass.players.get_audio_source_session(media.source_id)
+        session = self.mass.players.audio_sources.get(media.source_id)
         return (
             session is not None
             and session.playback_session_id == media.queue_session_id
@@ -2536,7 +2541,7 @@ class SonosPlayer(Player):
         if (output := self.player.get_linked_protocol(output_id)) is None:
             return None
         airplay_id = output_id if output.protocol_domain == "airplay" else output.derived_from
-        if not airplay_id or airplay_id == "native":
+        if not airplay_id or airplay_id == OUTPUT_PROTOCOL_NATIVE:
             return None
         airplay = self.mass.players.get_protocol(airplay_id)
         return airplay if airplay is not None and airplay.provider.domain == "airplay" else None

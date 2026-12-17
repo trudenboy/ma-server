@@ -141,7 +141,7 @@
       }
     },
     "default_enqueue_select_album": {
-      "label": "Tracks to play for an album",
+      "label": "Tracks to play for an in-library album",
       "options": {
         "library_tracks": "Only tracks in your library",
         "all_tracks": "All tracks of the album"
@@ -163,7 +163,9 @@
     },
     "default_enqueue_option_track": {
       "label": "Pressing play on a track",
+      "description": "Automatic keeps the queue while something is playing or paused, and replaces it otherwise.",
       "options": {
+        "auto": "Automatic",
         "play": "Keep the queue",
         "replace": "Replace the queue"
       }
@@ -187,34 +189,6 @@
       "options": {
         "play": "Keep the queue",
         "replace": "Replace the queue"
-      }
-    },
-    "default_enqueue_option_audiobook": {
-      "label": "Default enqueue option for Audiobook item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast": {
-      "label": "Default enqueue option for Podcast item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast_episode": {
-      "label": "Default enqueue option for Podcast-episode item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_folder": {
-      "label": "Default enqueue option for Folder item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
       }
     },
     "default_play_action_album_track": {

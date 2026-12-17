@@ -27,6 +27,7 @@ from music_assistant.providers.sendspin.bridge_manager import (
     store_static_delay,
     stored_carrier_of,
 )
+from music_assistant.providers.sendspin.bridge_receiver_pair import BridgeReceiverAutoPairer
 from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BIT_DEPTH,
     BRIDGE_CHANNELS,
@@ -278,6 +279,7 @@ def _manual_client_url(address: str) -> str:
 class SendspinProvider(AudioSourceMixin, PlayerProvider):
     """Player Provider for Sendspin, which also delivers the line-ins of its clients."""
 
+    protocol_priority: ClassVar[int | None] = 40
     reload_on_streams_network_change = True
     server_api: SendspinServer
     unregister_cbs: list[Callable[[], None]]
@@ -356,6 +358,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
     async def handle_async_init(self) -> None:
         """Load the persistent server identity and pairing store, then create the server."""
         self._set_aiosendspin_log_level()
+        self._bridge_receiver_keys = self._read_bridge_receiver_keys()
         await self.calibration.setup()
         storage_dir = Path(self.mass.storage_path) / "sendspin"
         identity_path = storage_dir / IDENTITY_FILENAME
@@ -429,7 +432,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_aiosendspin_log_level()
 
-    def event_cb(self, server: SendspinServer, event: SendspinEvent) -> None:
+    def event_cb(self, server: SendspinServer, event: SendspinEvent) -> None:  # noqa: PLR0915
         """Event callback registered to the sendspin server."""
         match event:
             case ClientAddedEvent(client_id):
@@ -623,7 +626,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             token = decode_psk_token(token_value)
         except ValueError as err:
             raise SecurityActionError("pairing_error_token_invalid") from err
-        if token.client_id != client_id:
+        if token.client_id != self.pairing_id(client_id):
             raise SecurityActionError("pairing_error_token_mismatch")
         try:
             await self.server_api.initiate_pairing(
@@ -675,6 +678,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     async def on_protocol_removed(self, protocol_id: str) -> None:
         """Drop the pairing and guest approval of a removed player's device."""
+        # also reached for a bridge whose underlying protocol was never set up again
+        await self.forget_bridge_receiver(protocol_id)
         if await self.server_api.pairing_store.record_by_client_id(protocol_id) is not None:
             await self._drop_pairing(protocol_id)
             self.logger.info(

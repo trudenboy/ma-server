@@ -363,7 +363,7 @@ class TestGetAnnouncementVolume:
         assert controller.get_announcement_volume("p1", None) == 74
 
 
-class TestNativeRouteIgnoresWantedVolume:
+class TestLeavesNativeRouteForVolume:
     """Test the decision to leave the native announce route for the builtin path."""
 
     def _controller(self, mock_mass: MagicMock) -> PlayerController:
@@ -391,7 +391,7 @@ class TestNativeRouteIgnoresWantedVolume:
         self, controller: PlayerController, player: SimpleNamespace, output: SimpleNamespace
     ) -> bool:
         """Run the divert decision with the fakes cast to the expected type."""
-        return controller._native_route_ignores_wanted_volume(
+        return controller._leaves_native_route_for_volume(
             cast("Player", player), cast("PlayerProtocol", output), None
         )
 
@@ -448,6 +448,17 @@ def _announcing_player(
     )
     _refresh(player)
     return controller, player, render
+
+
+# the last line of the error ffmpeg gives up with on a source that answers 404
+NOT_FOUND = "Error opening input files: Server returned 404 Not Found"
+
+
+def _without_audio(render: MagicMock, url: str, error: str | None = NOT_FOUND) -> None:
+    """Let a mocked render report no announcement audio, with the error (if any) of its source."""
+    render.announcement_url = url
+    render.failure = (url, error) if error else None
+    render.wait_ready = AsyncMock(return_value=False)
 
 
 class TestPlayAnnouncementCleanup:
@@ -570,6 +581,29 @@ class TestPlayAnnouncementCleanup:
         # nothing renders the clip natively, so the announcement is not tagged for it
         registered = mock_mass.streams.announcement_renderer.register.call_args.args[1]
         assert registered["announce_player_id"] is None
+
+    async def test_announcement_without_audio_is_not_handed_to_the_player(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """An announcement whose source delivered no audio fails instead of playing natively."""
+        announcements: dict[str, object] = {}
+        controller, player, render = _announcing_player(mock_mass, announcements)
+        _without_audio(render, "http://test/announcement.mp3")
+        announce = AsyncMock()
+        _own(player).play_announcement = announce  # type: ignore[method-assign]
+
+        with (
+            patch.object(controller, "_play_announcement") as fallback,
+            pytest.raises(PlayerCommandFailed) as err,
+        ):
+            await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        assert str(err.value) == (
+            f"Could not load the announcement from http://test/announcement.mp3: {NOT_FOUND}"
+        )
+        announce.assert_not_awaited()
+        fallback.assert_not_awaited()
+        assert announcements == {}
 
     async def test_native_route_without_volume_support_falls_back_when_a_level_is_wanted(
         self, mock_mass: MagicMock
@@ -1111,6 +1145,44 @@ class TestPlayAnnouncementMessage:
             await controller.play_announcement(
                 "player_1", url="http://test/clip.mp3", message="hello"
             )
+
+    @pytest.mark.parametrize("pre_announce", [None, False, True])
+    async def test_a_chime_url_that_is_not_an_http_audio_url_is_rejected(
+        self, mock_mass: MagicMock, pre_announce: bool | None
+    ) -> None:
+        """A chime url must be an http(s) audio url, whether or not pre_announce is given."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+
+        with pytest.raises(PlayerCommandFailed, match="Invalid pre-announce chime URL"):
+            await controller.play_announcement(
+                "player_1",
+                url="http://test/tts/clip.mp3",
+                pre_announce=pre_announce,
+                pre_announce_url="/config/chime.mp3",
+            )
+        mock_mass.streams.announcement_renderer.register.assert_not_called()
+
+    @pytest.mark.parametrize("chime_url", ["https://test/chime.mp3", ANNOUNCE_ALERT_FILE])
+    async def test_an_http_audio_url_or_the_builtin_chime_is_accepted(
+        self, mock_mass: MagicMock, chime_url: str
+    ) -> None:
+        """An http(s) audio url or the built-in chime plays as the chime."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=lambda _player_id, key, default=None: (
+                True if key == CONF_ENTRY_TTS_PRE_ANNOUNCE.key else default
+            )
+        )
+
+        await controller.play_announcement(
+            "player_1", url="http://test/tts/clip.mp3", pre_announce_url=chime_url
+        )
+
+        registered = mock_mass.streams.announcement_renderer.register.call_args.args[1]
+        assert registered["pre_announce"] is True
+        assert registered["pre_announce_url"] == chime_url
 
     async def test_unknown_engine_is_rejected(self, mock_mass: MagicMock) -> None:
         """A message naming an engine that does not exist fails instead of using another."""
@@ -2102,6 +2174,33 @@ class TestPlayAnnouncementRestore:
         with pytest.raises(PlayerCommandFailed, match="player went away"):
             await controller._play_announcement(player, _announcement())
 
+    async def test_announcement_without_audio_is_not_played_and_playback_is_restored(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """An announcement whose source delivered no audio fails once the player was prepared."""
+        controller, player, resume_mock = self._make_player(
+            mock_mass, PlayerMedia(uri="http://test/track.mp3", media_type=MediaType.TRACK)
+        )
+        render = MagicMock()
+        _without_audio(render, "http://test/announcement.mp3")
+        render.wait_finished = AsyncMock(return_value=0.0)
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.register = MagicMock(return_value=render)
+        renderer.get = MagicMock(return_value=render)
+        renderer.unregister = AsyncMock()
+        mock_mass.streams.get_announcement_url = MagicMock(
+            return_value="http://ma/announcement/player_1.mp3"
+        )
+
+        with pytest.raises(PlayerCommandFailed, match="Could not load the announcement from"):
+            await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        # the music was stopped for the clip, which never reached the player
+        cast("AsyncMock", controller._handle_cmd_stop).assert_awaited_once_with(player.player_id)
+        cast("AsyncMock", controller._handle_play_media).assert_not_awaited()
+        resume_mock.assert_awaited_once()
+        renderer.unregister.assert_awaited_once_with(player.player_id, render)
+
     async def test_group_without_set_members_is_the_one_powered_off(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2946,3 +3045,76 @@ class TestAnnouncementInPlace:
         played.assert_awaited_once()
         default_path.assert_not_awaited()
         assert "its playback ended, skipping it" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("error", "message", "translation_key", "translation_args"),
+        [
+            (
+                NOT_FOUND,
+                f"Could not load the announcement from http://test/clip.mp3: {NOT_FOUND}",
+                "announcement_source_failed",
+                ["http://test/clip.mp3", NOT_FOUND],
+            ),
+            (
+                None,
+                "No audio was received from http://test/clip.mp3 for the announcement",
+                "announcement_no_audio",
+                ["http://test/clip.mp3"],
+            ),
+        ],
+        ids=["source failed", "source too slow"],
+    )
+    async def test_announcement_in_place_without_audio_fails(
+        self,
+        mock_mass: MagicMock,
+        error: str | None,
+        message: str,
+        translation_key: str,
+        translation_args: list[str],
+    ) -> None:
+        """An announcement whose source delivered no audio fails instead of playing in place."""
+        controller, _group, m1, _m2 = self._setup(mock_mass)
+        renderer = mock_mass.streams.announcement_renderer
+        render = renderer.register.return_value
+        _without_audio(render, "http://test/clip.mp3", error)
+        native = AsyncMock()
+        _own(m1).play_announcement = native  # type: ignore[method-assign]
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        with pytest.raises(PlayerCommandFailed) as err:
+            await controller.play_announcement("m1", "http://test/clip.mp3")
+
+        assert str(err.value) == message
+        assert err.value.translation_key == translation_key
+        assert err.value.translation_args == translation_args
+        native.assert_not_awaited()
+        default_path.assert_not_awaited()
+        renderer.unregister.assert_awaited_once_with("m1", render)
+        renderer.release.assert_awaited_once_with(render)
+
+    async def test_group_announcement_without_audio_reaches_no_member(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A group announcement whose source delivered no audio fails before its members play."""
+        controller, _group, m1, m2 = self._setup(mock_mass)
+        renderer = mock_mass.streams.announcement_renderer
+        render = renderer.register.return_value
+        _without_audio(render, "http://test/clip.mp3")
+        natives = []
+        for member in (m1, m2):
+            native = AsyncMock()
+            _own(member).play_announcement = native  # type: ignore[method-assign]
+            natives.append(native)
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        with pytest.raises(PlayerCommandFailed, match="Could not load the announcement from"):
+            await controller.play_announcement("g1", "http://test/clip.mp3")
+
+        for native in natives:
+            native.assert_not_awaited()
+        default_path.assert_not_awaited()
+        # only the group registered the announcement, none of its members
+        assert [c.args[0] for c in renderer.register.call_args_list] == ["g1"]
+        renderer.unregister.assert_awaited_once_with("g1", render)

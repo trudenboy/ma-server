@@ -104,10 +104,13 @@ the track. It also seeks in a file by itself (`can_seek_in_file`), so a seek in 
 to the device instead of starting a new stream. When it asks for its file again after a seek of its
 own, the position is read back after one second, as the device sends no event for that seek.
 
-Pause, resume and stop go to the device through the SDK, and the position is read back after
-pause and resume. The default playback quality is lossless uncompressed, with sample rates up to
-192 kHz and 24 bit. There is no native announcement support; the player controller's default
-announcement path is used.
+Pause, resume and stop go to the device through the SDK, and the position is read back after pause
+and resume. While the device loads a stream of our queue it refuses a pause but takes a stop, so the
+player reports `stops_on_pause` for that time and the player controller stops it instead. A pause the
+device refuses raises, so the queue keeps showing what the device does. Next and previous go to the device only for a session it plays by itself, such as
+Spotify Connect; the queue controller skips in a Music Assistant queue. The default playback
+quality is lossless uncompressed, with sample rates up to 192 kHz and 24 bit. There is no native
+announcement support; the player controller's default announcement path is used.
 
 Volume and mute go to the device on both kinds. The firmware lifts the mute on any volume command,
 so a level set while muted is held and sent just before the unmute. A device unmuted on its own
@@ -126,8 +129,13 @@ of the app behind a session the device runs itself:
 - anything else the device plays: the service of its vendor (`tidal`, `qobuz`, `amazon`, `deezer`,
   `youtube`, `soundcloud`), because a session started in the vendor app (Tidal Connect, Qobuz) or
   pushed over DLNA reports no URI at all and only names its vendor;
+- a stream on the device's Squeezelite client (URI `SQUEEZELITE` as it starts, then vendor
+  `squeezelite` and no URI): `squeezelite`, the protocol it plays on, as for AirPlay. Music
+  Assistant streams there over its Squeezelite output or Sendspin over Squeezelite; a sync group
+  reads its leader's own report, where `external` would count as a takeover and stop the group;
 - any other playback: `external`, or the service whose host the stream URL is on;
-- nothing loaded and no vendor: the queue id while the queue has an item, else `unknown`.
+- nothing loaded (no URI, or the device's placeholder `unknown`) and no vendor: the queue id while
+  the queue has an item, else `unknown`.
 
 `sources.py` holds that resolution as a pure function. The play mode and the URI come from the SDK;
 the vendor and the track of an external session come from the player status the SDK polls
@@ -160,6 +168,10 @@ to TV over HDMI ARC, or a Tidal Connect session started in the Tidal app, ends t
 Assistant source at once. A live audio source Music Assistant plays on the player, an app playing
 on one of its audio protocols, and a group or sync leader still decide the active source first.
 While an audio protocol is the active output, the device's own report is overruled.
+
+A session without a URI is one an app runs on the device, such as a Cast session. Once it stopped,
+the device's events report it as `paused` while its polled status says stopped. A pause that an
+event reports for such a session therefore starts a poll at once, which corrects the state.
 
 The device reports a source the app released as plain `paused`, the same as a real pause. The
 player therefore sets `_attr_external_pause_idle_timeout`: an external source that stays paused

@@ -15,11 +15,18 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import handle_play_action
+from music_assistant.controllers.player_queues.helpers import (
+    handle_play_action,
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import bare_player_controller, virtual_loop_clock
+
+from .test_queue_snapshot import QUEUE_ID, _mix_in_a_used_up_album, _track
+from .test_queue_snapshot import _controller as _content_controller
 
 
 class _DummyACM:
@@ -51,15 +58,14 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake._resolve_queue_id = lambda queue_id: queue_id
     fake.get = MagicMock(side_effect=lambda qid: source_queue if qid == source_id else target_queue)
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake.clear = MagicMock()
     fake.update_items = MagicMock()
-    fake._notify_audio_source_transferred = AsyncMock()
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.players.cmd_ungroup = AsyncMock()
     fake.mass.players.wait_for_player_update = MagicMock(return_value=_DummyACM())
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 
@@ -100,7 +106,7 @@ async def test_transfer_queue_refuses_non_audio_target() -> None:
 
     fake.stop.assert_not_awaited()
     fake._clear.assert_not_called()
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
     fake.mass.players.cmd_ungroup.assert_not_awaited()
 
 
@@ -173,6 +179,12 @@ def _shuffle_controller(
     fake._queue_data = {
         "src": PlayerQueueData(
             queue=source_queue,
+            items=[
+                QueueItem.from_media_item(
+                    "src",
+                    Track(item_id="t0", provider="library", name="T0", provider_mappings=set()),
+                )
+            ],
             crossfade_override=source_crossfade_override,
             autoplay_override=source_autoplay_override,
         ),
@@ -183,11 +195,9 @@ def _shuffle_controller(
         ),
     }
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake._clear = MagicMock()
     fake.update_items = MagicMock()
-    fake._notify_audio_source_transferred = AsyncMock()
     fake.is_smart_shuffle_active = MagicMock(side_effect=lambda queue: queue.is_dynamic)
     # bind the real toggle resolver (with stubbed globals) so the handover under test
     # exercises actual logic
@@ -204,6 +214,7 @@ def _shuffle_controller(
     target_player.state.active_group = None
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 

@@ -4,7 +4,8 @@ Rate limiting and retries for calls to external services.
 Holds the request priorities, the Throttler that rate limits by priority, the
 ThrottlerManager that adds a server-imposed cooldown and retry settings to it, the
 throttle_with_retries decorator that runs a method through a ThrottlerManager and retries
-it, and helpers for Retry-After headers and rate limit messages.
+it, a context in which calls do not wait out a rate limit, and helpers for Retry-After
+headers and rate limit messages.
 """
 
 import asyncio
@@ -56,6 +57,9 @@ REQUEST_PRIORITY: ContextVar[RequestPriority] = ContextVar(
     "REQUEST_PRIORITY", default=RequestPriority.NORMAL
 )
 
+# set by without_rate_limit_waits
+_SKIP_RATE_LIMIT_WAITS: ContextVar[bool] = ContextVar("SKIP_RATE_LIMIT_WAITS", default=False)
+
 # share of the rate limit low priority requests may use,
 # the rest is headroom for user actions and playback
 LOW_PRIORITY_SHARE = 0.5
@@ -65,6 +69,21 @@ _WAIT_EPSILON = 1e-9
 
 # Cap exponential backoff to prevent absurd wait times
 MAX_BACKOFF = 120
+
+
+@contextmanager
+def without_rate_limit_waits() -> Generator[None]:
+    """
+    Fail the calls of the block on a server rate limit instead of waiting it out.
+
+    For work a listener waits on, such as the start of a play. A rate limit a call runs into
+    still holds back the other callers, and background work (low priority) waits as usual.
+    """
+    token = _SKIP_RATE_LIMIT_WAITS.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_RATE_LIMIT_WAITS.reset(token)
 
 
 def parse_retry_after(value: str | None) -> int:
@@ -206,7 +225,8 @@ class ThrottlerManager:
 
     Take a slot with acquire(), or decorate a method with throttle_with_retries to also
     retry it. A cooldown, set when the server rate limits a call, makes the calls that
-    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME.
+    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME, and a
+    call within without_rate_limit_waits fails on any.
     """
 
     def __init__(
@@ -370,6 +390,35 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                 raise RetriesExhausted(msg)
 
     return wrapper
+
+
+def _skips_rate_limit_waits() -> bool:
+    """Return whether a call of the current context fails on a rate limit instead of waiting."""
+    return _SKIP_RATE_LIMIT_WAITS.get() and current_priority() is not RequestPriority.LOW
+
+
+def _give_up_unretried(
+    throttler: ThrottlerManager,
+    err: ResourceTemporarilyUnavailable,
+    server_wait: float,
+    backoff: float,
+) -> RetriesExhausted:
+    """
+    Return the error of a rate limited call that is not retried.
+
+    A RateLimited holds back the other callers of the throttler for as long as a retry
+    would have waited.
+
+    :param throttler: The throttler the call went through.
+    :param err: The rate limit the call ran into.
+    :param server_wait: Seconds the server asked to wait, 0 when it named no wait.
+    :param backoff: Seconds a retry would have backed off at least.
+    """
+    wait = server_wait
+    if isinstance(err, RateLimited):
+        wait = max(server_wait, min(backoff, MAX_BACKOFF))
+        throttler.set_cooldown(wait)
+    return _give_up(err, wait)
 
 
 def _give_up(err: ResourceTemporarilyUnavailable, wait: float) -> RetriesExhausted:

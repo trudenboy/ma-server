@@ -296,6 +296,11 @@ class MusicDatabaseSetupMixin:
                 self.logger.debug("Compacting database done")
         except sqlite3.Error as err:
             self.logger.warning("Database vacuum failed: %s", str(err))
+        # a crash or a killed shutdown leaves the query planner statistics missing or stale
+        try:
+            await self._database.optimize()
+        except sqlite3.Error as err:
+            self.logger.warning("Updating the database statistics failed: %s", str(err))
 
     async def _reset_database(self) -> None:
         """Reset the database."""

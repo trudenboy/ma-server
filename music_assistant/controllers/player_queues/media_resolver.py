@@ -3,7 +3,7 @@ Media resolution for the Player Queues controller.
 
 Resolves source media items (artist, album, genre, playlist, audiobook, podcast, browse folder)
 into the concrete tracks / playable items that enqueueing them produces, honoring the user's
-per-type selection preferences. Pure media->tracks logic dispatched out of the controller; it reads
+per-type selection preferences, and picks what follows a podcast episode or an audiobook. It reads
 config and the music controller via its owning controller, and holds no per-queue state.
 """
 
@@ -218,7 +218,7 @@ class MediaResolver:
 
         Limits results to avoid loading thousands of tracks for broad genres.
         Directly mapped tracks are fetched with random ordering, then supplemented
-        with tracks from a limited set of mapped albums and artists.
+        with tracks from a limited set of mapped albums and artists. Each track is listed once.
         """
         result: list[Track] = []
         start_item_found = False
@@ -277,7 +277,8 @@ class MediaResolver:
         if provider_error is not None and not result:
             # nothing could be played at all, so surface the reason instead of an empty list
             raise provider_error
-        return result
+        # a mapped track can also sit on a mapped album or be sampled for a mapped artist
+        return list(dict.fromkeys(result))
 
     async def get_dynamic_source_tracks(self, item: MediaItemType) -> list[Track]:
         """
@@ -765,21 +766,33 @@ class MediaResolver:
             for album_track in await self.mass.music.albums.tracks(
                 item_id=album.item_id,
                 provider_instance_id_or_domain=album.provider,
-                in_library_only=self._album_library_tracks_only(),
+                in_library_only=await self._album_library_tracks_only(album),
                 limit=None,
             )
             if album_track.available
         ]
 
-    def _album_library_tracks_only(self) -> bool:
-        """Return whether an album plays only its tracks that are in the library."""
-        return (
+    async def _album_library_tracks_only(self, album: Album) -> bool:
+        """Return whether the given album plays only its tracks that are in the library."""
+        if (
             self.mass.config.get_raw_core_config_value(
                 self.queues.domain,
                 CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
                 ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
             )
-            == "library_tracks"
+            != "library_tracks"
+        ):
+            return False
+        # an album stored without being added to the library plays all of its tracks
+        library_album = (
+            album
+            if album.provider == "library"
+            else await self.mass.music.albums.get_library_item_by_prov_id(
+                album.item_id, album.provider
+            )
+        )
+        return library_album is not None and any(
+            mapping.in_library for mapping in library_album.provider_mappings
         )
 
     async def _shuffled_artist_tracks(self, artist: Artist, artist_items_conf: str) -> list[Track]:
@@ -819,8 +832,8 @@ class MediaResolver:
         """
         Return the tracks of the given albums, one album after the other.
 
-        Each album plays as it does on its own. An album whose tracks can't be fetched is left
-        out.
+        Each track plays from its best copy, rather than from the one source an album played on
+        its own picks. An album whose tracks can't be fetched is left out.
 
         :param albums: The albums to play, in order.
         """
@@ -872,7 +885,8 @@ class MediaResolver:
         """
         Return the tracks of the artist's library albums.
 
-        Each album plays as it does on its own; empty if the artist is not saved.
+        Each track plays from its best copy, as in `_album_tracks_in_turn`; empty if the artist
+        is not saved.
 
         :param artist: The artist to resolve the library album tracks for.
         """
@@ -1143,12 +1157,14 @@ class MediaResolver:
             of dropping them, so the full album is returned with start_item first.
         :param find_copy: Link an album its own sources give as unplayable to the same album on
             another streaming service, and play it from there.
+        :raises MediaNotFoundError: When the album plays only its library tracks and none of its
+            tracks are in the library.
         """
         self.logger.info(
             "Fetching tracks to play for album %s",
             album.name,
         )
-        library_tracks_only = self._album_library_tracks_only()
+        library_tracks_only = await self._album_library_tracks_only(album)
         listing = await self.mass.music.albums.playback_listing(
             album.item_id,
             album.provider,
@@ -1156,6 +1172,12 @@ class MediaResolver:
             sort_field=sort_field,
             sort_direction=sort_direction,
         )
+        if library_tracks_only and not listing.tracks:
+            raise MediaNotFoundError(
+                f"None of the tracks of album {album.name} are in the library",
+                translation_key="no_library_tracks_in_album",
+                translation_owner=self.queues.translation_owner,
+            )
         tracks = [track for track in listing.tracks if track.available]
         if (
             find_copy
@@ -1572,3 +1594,19 @@ class MediaResolver:
             if ranked:
                 best[uri] = served_by[ranked[0].provider.instance_id][uri]
         return best
+
+
+def _start_item_matches(start_item: str, item: Any) -> bool:
+    """
+    Return whether `item` satisfies a `start_item` directive.
+
+    :param start_item: Exact `item_id` / `uri`, or a case-insensitive
+        substring of the item's name.
+    :param item: Candidate media item.
+    """
+    if start_item in (getattr(item, "item_id", None), getattr(item, "uri", None)):
+        return True
+    if len(start_item) < _START_ITEM_SUBSTRING_MIN_LEN:
+        return False
+    name = getattr(item, "name", None)
+    return bool(name and start_item.lower() in name.lower())

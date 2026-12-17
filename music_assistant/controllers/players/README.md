@@ -263,6 +263,10 @@ comparison, to hand it on. It:
 - Marks one of those protocols `active`, its current playback path: the protocol of an app from
   outside that the player shows, else the one of its active output (the own protocol for
   `"native"`), none without either; `active_output_protocol` only names Music Assistant's own output
+- Takes the playback state and position of a synced player from its leader, and those of a member
+  without an active output from the group that holds it when that group is a device of its own (a
+  Cast group); the members of a group Music Assistant forms (`VIRTUAL`) keep their own, as that
+  group takes its state from them
 - Contains only serializable data suitable for API consumers
 
 A player is available while it is enabled and one of its protocols that can render audio reaches
@@ -293,13 +297,16 @@ The modules, by concern:
 - [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does.
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
-  renders), [audio_sources.py](audio_sources.py) (selecting a source, and live source sessions),
-  [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py) (the entries
-  of a group change, and the API commands of group and multi-channel players),
+  renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live
+  source), [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py)
+  (the entries of a group change, and the API commands of group players),
+  [multi_channel.py](multi_channel.py) (the API commands of multi-channel players),
   [sleep_timer.py](sleep_timer.py) and [announcements.py](announcements.py).
 - [grouping_plan.py](grouping_plan.py) and [grouping.py](grouping.py): the plan of a group change
   and the executor that carries it out.
 - [matching.py](matching.py): whether a protocol stands for the device of a player.
+- [audio_source_sessions.py](audio_source_sessions.py): `AudioSourceSessions`, the live source
+  session on each player, reached as `mass.players.audio_sources`.
 - [helpers.py](helpers.py): the `handle_player_command` decorator, `AnnounceData` and
   `wait_for_power_on`. [constants.py](constants.py): the lock timeouts and purposes, the power
   timeouts, `SwitchedOffAction`, the cache category of the power state and the player types a
@@ -310,8 +317,10 @@ Dependencies point one way:
   `__init__.py` imports `controller.py`.
 - A mixin reaches another concern through `self`, as the base declares it, not through its
   module. `merging.py` is the one exception: it uses a few module-level names of `lifecycle.py`
-  and `protocol_linking.py`. `base.py` imports three types of mixin modules for type checking only.
-- `matching.py`, `grouping_plan.py` and `constants.py` import nothing of the controller.
+  and `protocol_linking.py`. `base.py` imports two types of mixin modules and
+  `AudioSourceSessions` for type checking only.
+- `matching.py`, `grouping_plan.py`, `audio_source_sessions.py` and `constants.py` import nothing
+  of the controller.
   `grouping.py` builds the snapshot from the controller and runs the plan through it; the mixins
   that start a group change call it.
 
@@ -699,6 +708,12 @@ output changes and another protocol becomes the control, it gets the level and m
 before it is made the active output and before the stream starts. So does the output a group
 member kept while its group played nothing, before the group starts again.
 
+Which control handles the audio of one given output is asked separately
+(`volume_control_for_output`, `mute_control_for_output`), so the answer does not depend on whether
+that output is marked active yet. `output_owns_volume` and `output_owns_mute` tell whether that
+control is the output itself or a bridge that rides on it: only then does AirPlay set the volume of
+its receiver, and does a protocol that plays its own announcement clip get a level.
+
 While its own protocol is attached but can not be reached, a player keeps the level and mute it had
 when that began: what any of its protocols reports may be stale then. It is shown as the quieter of
 that and what the protocol in control reports, nothing is sent when the control moves, and the
@@ -905,6 +920,11 @@ announcement as media instead, and restores what the player did before:
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media from the audio that is rendered already, by the group when none of its members played it.
 
+A player is handed an announcement only once its source delivered audio; the pre-announce chime
+alone does not count. When the source (or the chime before it) fails or delivers nothing in time,
+the command fails with the url and the error of that source, and a player that was already
+prepared to play the announcement as media is restored.
+
 A protocol that plays its own clip, such as Sonos, applies the announcement volume itself when it
 handles the volume of the player, and the volume control of the player is not changed for it: that
 control (a receiver behind a Home Assistant entity, say) may serve other sources as well. On a
@@ -943,9 +963,12 @@ their normal handling.
 An audio source ([audio_sources.py](audio_sources.py)) is a live source of a provider (an
 `AudioSource`, such as Spotify Connect) that plays on a player independently of its queue. Any
 provider type can deliver them by mixing in `AudioSourceMixin`
-(`music_assistant/models/media_capabilities.py`). The controller keeps the session per player and
-passes the transport commands for it to the provider that owns it; the queue keeps its items and
-goes inactive meanwhile.
+(`music_assistant/models/media_capabilities.py`). The session per player lives in
+`AudioSourceSessions` ([audio_source_sessions.py](audio_source_sessions.py)), reached as
+`mass.players.audio_sources`: it alone keeps which session is on which player, and a provider
+reports what its source plays to it. The controller starts and ends a session as it selects and
+releases the source, and passes the transport commands for it to the provider that owns it; the
+queue keeps its items and goes inactive meanwhile.
 
 #### A Fake Pause
 

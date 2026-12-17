@@ -310,26 +310,27 @@ volume command is ignored, a seek is refused, and nothing is sent to the device.
 The user has the Bathroom player on a smart plug that is set to cut its power, and switches the
 plug off, after which the device drops off the network. The player shows as available and
 powered off. Power on switches the plug on and returns once the start-up time of the player (30 s)
-is over; the player is then powered on and plays. Play media on the switched-off player does the
-same: it switches the plug on, waits for the start-up time and plays, instead of failing as
-unavailable.
+is over; the player is then powered on and plays. A play on the switched-off player switches it
+on as well (AWAY-25).
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
-- Proven by:
-  - `test_availability.py::test_offline_device_is_powered_on_through_its_power_control`
-  - `test_availability.py::test_play_on_a_switched_off_player_powers_it_on`
+- Proven by: `test_availability.py::test_offline_device_is_powered_on_through_its_power_control`
 
 ### AWAY-25 · A play switches the plug on and waits for the start-up time
 
 Den's plug, which cuts its power, is off. Play switches the plug on, and Den shows as available,
 powered on and idle. Its device is back on the network within seconds, but nothing is sent to it
 until the start-up time of the player is over, counted from the moment the plug was switched on:
-30 s, or the time the user set. Then Den plays, once, through its Sonos protocol.
+30 s, or the time the user set. Then Den plays, once, through its Sonos protocol. Play media on
+the Bathroom player of AWAY-4, whose device has dropped off the network, also switches the plug
+on, waits for the start-up time and plays, instead of failing as unavailable.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
-- Proven by: `test_power_control.py::test_a_play_switches_the_plug_on_and_waits_for_the_startup_time`
+- Proven by:
+  - `test_power_control.py::test_a_play_switches_the_plug_on_and_waits_for_the_startup_time`
+  - `test_availability.py::test_play_on_a_switched_off_player_powers_it_on`
 
 ### AWAY-34 · The play button shows the play while the speaker starts up
 
@@ -1605,10 +1606,14 @@ and Kitchen lists no members.
 
 Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen: Kitchen's queue
 moves to Office, which plays it as its own queue and leads Den. Kitchen's queue is empty, and
-Kitchen is no longer part of the group.
+Kitchen is no longer part of the group. Den follows Office the same way when it is an AirPlay
+speaker that plays through a Sendspin bridge.
 
-- End-to-end: **possible with** a third player of one kind.
-- Proven by: `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+- End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
+  with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
+- Proven by:
+  - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+  - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
 
 ### GROUP-9 · Speakers of two makes group over an audio protocol they share
 
@@ -1680,6 +1685,17 @@ only use Office ungroups it: Kitchen lets Office go, and Office is synced to not
 - End-to-end: **possible with** two Squeezelite players and a user limited to one of them.
 - Proven by: `test_grouping.py::test_a_member_is_controlled_through_its_leader_and_leaves_on_its_own_access`
 
+### GROUP-77 · A member of a speaker group of its own shows what the group plays
+
+Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Downstairs, a
+speaker group the Cast devices form themselves, plays on Den's Cast receiver. Den shows that it
+plays, and later that it is paused, at the position of Downstairs, as clients and Home Assistant
+read it. A group Music Assistant forms of the same member, which takes its state from its
+members, leaves Den with its own state.
+
+- End-to-end: **possible with** a Cast group that holds a Cast receiver of another brand.
+- Proven by: `test_grouping.py::test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays`
+
 ## Sync groups and their leaders
 
 A sync group is a player of its own whose members are grouped on one of them, its leader, while
@@ -1717,6 +1733,85 @@ no member of Downstairs any more, and Downstairs keeps playing.
 - End-to-end: **possible with** a third player of one kind.
 - Proven by: `test_grouping.py::test_ungrouping_a_member_of_a_playing_sync_group_takes_only_that_member_out`
 
+### GROUP-78 · A member that leaves the leader of a dynamic sync group by itself leaves the group
+
+Downstairs is a dynamic sync group of Kitchen, Office and Den, and plays with Kitchen leading. A
+member leaves Kitchen outside Music Assistant: Den, a soundbar, switches to its TV input, or Office
+is taken out of Kitchen's group in the vendor's app, or leaves it by itself as a Sendspin speaker
+does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more. Playing
+Downstairs again leaves it where it is, and Den keeps playing its TV. Once the other members are
+ungrouped, Kitchen last, Downstairs ends without it; it does not lead the group, and ungrouping
+it then changes nothing on it. The user adds it to Downstairs to bring it back.
+
+- End-to-end: **possible with** a speaker the lab can take out of its group outside Music
+  Assistant.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_soundbar_that_left_for_its_tv_stays_on_it_when_the_group_plays_again`
+  - `test_member_left_by_itself.py::test_a_group_whose_other_members_are_ungrouped_ends_without_the_soundbar`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_is_not_taken_back_on_a_new_play`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_does_not_lead_once_the_leader_leaves`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_joins_again_once_the_user_adds_it`
+
+### GROUP-79 · A member the group lets go of itself, or that comes back by itself, stays a member
+
+Downstairs is a dynamic sync group and plays with Kitchen leading. Kitchen lets members go while
+the group itself works on them, and that costs them nothing. The user takes Kitchen out:
+Downstairs plays on with Office leading and Den following Office. A member that only has AirPlay
+joins: Kitchen moves its members from its own group to AirPlay, and they stay members. An AirPlay
+member that lost its stream and is on its way back stays a member as well, and playing Downstairs
+again takes it back. So does a member that drops off the network right after Kitchen let it go,
+once it is back.
+
+- End-to-end: **possible with** three speakers of one kind and a fourth with AirPlay only.
+- Proven by:
+  - `test_member_left_by_itself.py::test_the_members_follow_the_member_that_leads_once_the_leader_is_taken_out`
+  - `test_member_left_by_itself.py::test_a_member_that_follows_its_leader_onto_airplay_stays_in_the_group`
+  - `test_member_left_by_itself.py::test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play`
+  - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+
+### GROUP-80 · A member that leaves the leader of a fixed sync group by itself stays out until the group plays again
+
+Downstairs is a sync group with a fixed member list of Kitchen, Office and Den, and plays with
+Kitchen leading. Office is taken out of Kitchen's group in the vendor's app, or leaves it by itself
+as a Sendspin speaker does. It stays a member, but Downstairs plays on without it: neither the
+leader's next reports, nor a next item (also one its queue starts once Kitchen went idle for a
+moment), nor its return after it dropped off the network, nor Den taking over the session from
+Kitchen take it back.
+Den, a soundbar, switches to its TV input and leaves Kitchen; once its TV turns off, Downstairs
+still plays on without it. The same holds for Kitchen when it is taken out of its own group in the
+vendor's app and Den holds the session: Downstairs plays on led by Den, without Kitchen. Playing
+Downstairs again after a stop takes the member back. A member that drops off the network instead
+joins the playing group once it is back.
+
+- End-to-end: **possible with** a speaker the lab can take out of its group outside Music
+  Assistant.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_at_the_device_stays_out_until_it_plays_again`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_it_plays_another_item`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_its_queue_plays_on_after_idle`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network`
+  - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
+  - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
+  - `test_member_left_by_itself.py::test_the_leader_that_leaves_a_fixed_group_by_itself_stays_out_until_it_plays_again`
+
+### GROUP-81 · A play of a sync group leaves a soundbar on its TV
+
+Downstairs, a dynamic sync group or one with a fixed member list, has Kitchen, Office and Den, a
+soundbar that plays its TV. The user plays Downstairs: Kitchen and Office play, and Den keeps
+playing its TV. A dynamic Downstairs drops Den as a member, so neither a change of leader nor its
+next play takes Den in. With a fixed member list Den stays a member and is not taken in when its TV
+turns off; playing Downstairs again after a stop takes it in. When Kitchen, which leads Downstairs,
+is the soundbar on its TV, Office leads instead and Kitchen keeps playing its TV. When all of them
+play their TV, Kitchen leads after all.
+
+- End-to-end: **possible with** a soundbar with a TV input.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays`
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
+  - `test_member_left_by_itself.py::test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv`
+  - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
+
 ### GROUP-17 · A member of a fixed group can not leave it alone
 
 Downstairs is a sync group with a fixed member list, playing on Kitchen and Office. The user
@@ -1753,20 +1848,20 @@ announcement plays on it, Downstairs plays on, and takes it back once it is back
 
 ### GROUP-72 · A member of a fixed group that plays something of its own is left alone
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office is
-taken out at the device and plays something of its own: Downstairs plays on without it and leaves it
-alone until that ends.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, it plays something of its own: Downstairs plays on
+without it, leaves it alone until that ends and then takes it back.
 
 - End-to-end: **possible with** a device that plays by itself, such as one with a vendor's own app.
 - Proven by: `test_grouping.py::test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left_alone`
 
 ### GROUP-75 · A fixed group does not take back a member while its leader plays an input of its own
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Kitchen, a
-soundbar, switches to its TV input, and its device lets Office go: Downstairs leaves Office out
-while Kitchen plays that input. When the user plays Downstairs again, Office joins it. A leader that
-names one of its passive sources while it plays the group's stream, as a WiiM does, still plays
-Downstairs, so Office is taken back.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, Kitchen, a soundbar, switches to its TV input:
+Downstairs leaves Office out while Kitchen plays that input. When the user plays Downstairs again,
+Office joins it. A leader that names one of its passive sources while it plays the group's stream,
+as a WiiM does, still plays Downstairs, so Office is taken back.
 
 - End-to-end: **possible with** a Sonos soundbar that leads the group and switches to its TV input.
 - Proven by:
@@ -1824,15 +1919,16 @@ leader outside the group when Downstairs plays are released and play in it, with
 member leading as it would have. A member that plays as the leader of a group of its own does
 not take Downstairs over: the first member leads, and that member is left out and keeps playing
 with its own group. That also holds when the first member can group with none of the others: it
-plays Downstairs alone then. A first member that plays an input of its own, which narrows what
-it can group with for as long as that plays, keeps leading as well.
+plays Downstairs alone then. A first member that plays something of its own that it does not
+list as an input, which narrows what it can group with for as long as that plays, keeps leading as
+well. One that plays an input of its own, such as a soundbar its TV, is left to it (GROUP-81).
 
 - End-to-end: **possible with** three Squeezelite players and a fourth player outside the group.
 - Proven by:
   - `test_grouping.py::test_members_that_follow_a_leader_outside_a_sync_group_are_not_passed_over`
   - `test_grouping.py::test_a_member_that_leads_another_playing_group_does_not_take_a_sync_group`
   - `test_grouping.py::test_a_member_that_leads_players_of_its_own_does_not_replace_the_first_member`
-  - `test_grouping.py::test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group`
+  - `test_grouping.py::test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group`
 ### GROUP-66 · A sync group plays on once its silent old leader lets a member go
 
 Downstairs plays with Kitchen leading over AirPlay, and Office following Kitchen on their own
@@ -1931,6 +2027,7 @@ it switches Den's plug on and waits, and Downstairs starts on all three once Den
 |---|---|---|
 | holds music in its queue, and Den's plug is switched off | a play, a resume or a play of an item of its queue, sent to the queue or to the player, or a queue that is transferred to it from Bedroom | after a transfer, Bedroom plays on until Downstairs starts |
 | plays on Kitchen and Office: Den's plug refused to switch on when it started, and works again by now | a play of other music on it, a play or a resume of its queue or a play of another item of it, or a transfer of the queue of Bedroom to it | Kitchen and Office play on until Downstairs starts again |
+| started without Den as in the row above and still reads as playing while its queue does not play: Kitchen plays something of its own instead, or, for a sync group, Kitchen and Office play the track out | a resume of its queue | — |
 
 A power on of Downstairs when it has a power control of its own switches the plug on as well, and
 Downstairs is on once Den has started up. A sync group whose members can change let Den go when
@@ -1946,6 +2043,7 @@ once it has stopped (GROUP-24).
   - `test_group_power_on.py::test_a_queue_that_is_transferred_to_a_group_waits_for_its_members`
   - `test_group_power_on.py::test_a_start_of_a_group_that_plays_waits_for_its_members`
   - `test_group_power_on.py::test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_members`
+  - `test_group_power_on.py::test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members`
 
 ### GROUP-33 · A group that is played again waits for what is left of a start-up
 
@@ -1958,16 +2056,6 @@ switched on, is over. The plug is not switched a second time.
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
 - Proven by: `test_group_power_on.py::test_a_new_start_after_a_stop_waits_for_what_is_left_of_the_startup`
-
-### GROUP-38 · A group that only reads as playing is started on all its members
-
-Downstairs plays on Kitchen and Office, without Den, whose plug works again. Kitchen plays
-something of its own instead, or, for a sync group, Kitchen and Office play the track out:
-Downstairs still reads as playing while its queue does not play. A resume of its queue switches
-Den's plug on, and Downstairs plays on all three once Den has started up.
-
-- End-to-end: **possible with** a power control the lab can switch and can make refuse.
-- Proven by: `test_group_power_on.py::test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members`
 
 ### GROUP-39 · A play on a member that goes to its group waits for the members of the group
 
@@ -2586,6 +2674,18 @@ sleep timer that stops the speaker at the end of the last track ends the queue a
   - `test_stopped_queue.py::test_a_queue_that_played_out_is_refilled_from_its_dynamic_source`
   - `test_stopped_queue.py::test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended`
 
+### PAUSE-24 · A sleep timer to the end of a track stops a speaker before the next track it holds
+
+The Kitchen speaker, which takes its next track ahead of time, plays a track of its queue and
+holds the track after it. A sleep timer to the end of the track is set 5 s in. The speaker is
+stopped just before the end of the track, so it never starts the next one. The queue waits on
+that next track at its start and the sleep timer is ended.
+
+- End-to-end: **possible with** a check of the lab on a player that takes its next track ahead of
+  time (a DLNA renderer) that sets the timer and reads the queue after the track end.
+- Proven by:
+  `test_stopped_queue.py::test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds`
+
 ### PAUSE-6 · A stop is not the end of a queue
 
 The Kitchen speaker is stopped 5 s into the last track of its queue, or paused there and stopped
@@ -2754,27 +2854,22 @@ A player that is stopped for a pause shows as paused until the pause timeout of 
 from then on. In the examples the Kitchen speaker is a Sendspin speaker without a pause of its
 own, so a pause stops it.
 
-### PAUSE-1 · A pause on a player that can not pause is not the end of its queue
+### PAUSE-1 · A pause on a player that can not pause is not the end of its queue, which shows as paused until the pause timeout
 
-The Kitchen speaker is paused 5 s into the last track of its queue. The speaker stops and the
-queue is paused on that track at 5 s. It still is 5 s later. After the pause timeout of 30 s it is
-idle there, and it still is a minute later.
+The Kitchen speaker is paused 5 s into a track of its queue, also into its last track. The speaker
+is stopped once, and clients see the player and its queue go from playing to paused, never idle in
+between. The queue is paused on that track at 5 s, and it still is 5 s later. A sleep timer to the
+end of the track still waits for the queue to play on. After the pause timeout of 30 s the player
+and its queue are idle there and the sleep timer is ended; the queue still is idle a minute later,
+and play still plays the track on from 5 s. A second pause meanwhile sends the speaker nothing,
+and the pause timeout still counts from the first.
 
-- End-to-end: **yes**. The `elapsed_tracks_pause` check of the lab on its Sendspin player.
-- Proven by: `test_paused_queue.py::test_a_pause_on_a_player_that_can_not_pause_is_not_the_end_of_its_queue`
-
-### PAUSE-16 · A queue paused on a player that can not pause shows as paused until the pause timeout
-
-The Kitchen speaker is paused 5 s into a track of its queue. The speaker is stopped once, and
-clients see the player and its queue go from playing to paused, never idle in between. A sleep
-timer to the end of the track still waits for the queue to play on. After the pause timeout of
-30 s the player and its queue are idle and the sleep timer is ended, and play still plays the
-track on from 5 s. A second pause meanwhile sends the speaker nothing, and the pause timeout still
-counts from the first.
-
-- End-to-end: **possible with** a check of the lab that follows its Sendspin player and its queue
-  through a pause that lasts longer than the pause timeout.
+- End-to-end: **yes** for the first seconds of a pause on the last track of its queue: the
+  `elapsed_tracks_pause` check of the lab on its Sendspin player, which resumes 5 s after the
+  pause; **possible with** a check of the lab that follows its Sendspin player and its queue
+  through a pause that lasts longer than the pause timeout, for the rest.
 - Proven by:
+  - `test_paused_queue.py::test_a_pause_on_a_player_that_can_not_pause_is_not_the_end_of_its_queue`
   - `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_shows_as_paused_until_the_pause_timeout`
   - `test_queue_paused_by_a_stop.py::test_a_second_pause_does_not_lengthen_the_pause`
 

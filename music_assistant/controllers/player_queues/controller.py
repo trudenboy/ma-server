@@ -1,14 +1,8 @@
 """
 MusicAssistant Player Queues Controller.
 
-Handles all logic to PLAY Media Items, provided by Music Providers to supported players.
-
-It is loosely coupled to the MusicAssistant Music Controller and Player Controller.
-A Music Assistant Player always has a PlayerQueue associated with it
-which holds the queue items and state.
-
-The PlayerQueue is in that case the active source of the player,
-but it can also be something else, hence the loose coupling.
+The controller class of the player queues package; the package docstring describes how the
+queues relate to the players.
 """
 
 from __future__ import annotations
@@ -32,7 +26,6 @@ from music_assistant_models.enums import (
     ProtocolRole,
     QueueOption,
     RepeatMode,
-    SleepTimerMode,
     SortDirection,
     SortField,
 )
@@ -65,6 +58,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     MASS_LOGO_ONLINE,
     PLAYLIST_MEDIA_TYPES,
@@ -87,38 +81,41 @@ from music_assistant.controllers.player_queues.constants import (
     LOST_FLOW_RESTART_LIMIT,
     LOST_FLOW_RESTART_WINDOW,
     PLAYBACK_START_TIMEOUT,
-    PLAYED_OUT_MARGIN,
+    QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
+    REFILL_DELAY,
     SKIP_END_MARGIN,
-    SOURCE_FAILURE_LIMIT,
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
+    first_autoplay_index,
     get_current_playback_speed,
-    get_sleep_timer_stop_position,
+    get_playback_speed,
     handle_play_action,
     is_dynamic_source,
     is_finite_radio,
+    is_running_low,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
+from music_assistant.controllers.player_queues.sleep_timer import QueueSleepTimerMixin
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import (
     PlayerQueueData,
     QueueSnapshot,
-    SleepTimerTarget,
 )
+from music_assistant.controllers.player_queues.stream_end import StreamEndMixin
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
 from music_assistant.controllers.players.helpers import is_own_client_player
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.uri import parse_uri
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
 
 if TYPE_CHECKING:
@@ -136,7 +133,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.constants import PlaylistPlayableItem
     from music_assistant.controllers.music.recency import RecencyWindows
-    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.helpers.json import SerializableType
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -279,12 +275,26 @@ async def _resolve_audio_source_request(
     return item if isinstance(item, str) else item.uri
 
 
-class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin):
+class PlayerQueuesController(
+    QueueLoaderMixin,
+    PlaybackTrackerMixin,
+    StreamFeederMixin,
+    StreamEndMixin,
+    QueueSleepTimerMixin,
+    StreamSlotsMixin,
+):
     """
     Controller holding all logic to enqueue music for players.
 
-    The loading, playback-tracking and stream-feeding logic lives in mixins (over the shared base);
-    this class owns the public API surface, the per-queue records and the stateful helper services.
+    It is composed of one mixin per concern, over the shared base in base.py:
+    - queue_loader.py: applying play requests to the queue and refilling it
+    - playback_tracker.py: following what the player plays, up to the end of the queue
+    - stream_feeder.py: handing the next item to the player and preparing its audio
+    - stream_end.py: the end or loss of a queue's stream, as the streams controller reports it
+    - sleep_timer.py: stopping the queue at the end of the item or chapter a sleep timer waits for
+    - stream_slots.py: the audio a queue holds and the provider stream slots that come with it
+    The class itself keeps the per-queue records, the stateful helper services, the commands, and
+    the callbacks of the streams controller about the items it streams.
     """
 
     # removes the listener for saved player configs, set while the controller runs
@@ -404,7 +414,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         return queue_config_entries(self.mass, playlist_options)
 
     def __iter__(self) -> Iterator[PlayerQueue]:
-        """Iterate over (available) players."""
+        """Iterate over all registered queues."""
         return iter(queue_data.queue for queue_data in self._queue_data.values())
 
     @api_command("player_queues/all", required_scope=Scope.QUEUES_READ, allow_impersonation=True)
@@ -419,13 +429,23 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
     @api_command("player_queues/get", required_scope=Scope.QUEUES_READ, allow_impersonation=True)
     def get_queue(self, queue_id: str) -> PlayerQueue | None:
-        """Return the queue, if the calling user may use its player or one playing it."""
+        """
+        Return the queue, if the calling user may use its player or one playing it.
+
+        :param queue_id: queue_id of the queue to return.
+        """
         self._check_queue_read_permission(queue_id)
         return self.get(queue_id)
 
     @api_command("player_queues/items", required_scope=Scope.QUEUES_READ, allow_impersonation=True)
     def get_queue_items(self, queue_id: str, limit: int = 500, offset: int = 0) -> list[QueueItem]:
-        """Return the items of the queue, if the calling user may use its player or one playing it."""
+        """
+        Return the items of the queue, if the calling user may use its player or one playing it.
+
+        :param queue_id: queue_id of the queue to return the items of.
+        :param limit: The maximum number of items to return.
+        :param offset: The index of the first item to return.
+        """
         self._check_queue_read_permission(queue_id)
         return self.items(queue_id, limit, offset)
 
@@ -435,7 +455,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         allow_impersonation=True,
     )
     def get_player_active_queue(self, player_id: str) -> PlayerQueue | None:
-        """Return the active queue of the player, if the calling user may use it."""
+        """
+        Return the active queue of the player, if the calling user may use it.
+
+        :param player_id: player_id of the player to return the active queue of.
+        """
         self._check_player_permission(player_id)
         return self.get_active_queue(player_id)
 
@@ -456,8 +480,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Return the server-side record for a queue (raises if the queue is unknown).
 
-        Internal accessor for the stateful helper services so they reach per-queue state through
-        the controller rather than its private store.
+        For server code that needs the items or runtime state of a queue; not part of the API.
 
         :param queue_id: ID of the queue, or a legacy id of its player.
         """
@@ -498,7 +521,13 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         )
 
     def items(self, queue_id: str, limit: int = 500, offset: int = 0) -> list[QueueItem]:
-        """Return all QueueItems for given PlayerQueue."""
+        """
+        Return the QueueItems of the queue, at most limit of them starting at offset.
+
+        :param queue_id: ID of the queue, or a legacy id of its player.
+        :param limit: The maximum number of items to return.
+        :param offset: The index of the first item to return.
+        """
         if (queue_data := self.queue_data_or_none(queue_id)) is None:
             return []
         return queue_data.items[offset : offset + limit]
@@ -547,7 +576,15 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         allow_impersonation=True,
     )
     def set_autoplay(self, queue_id: str, autoplay_enabled: bool) -> None:
-        """Configure Autoplay setting on the queue."""
+        """
+        Configure Autoplay setting on the queue.
+
+        Autoplay can not be enabled while repeat is on. Disabling it removes the tracks it added
+        that are still to play.
+
+        :param queue_id: queue_id of the queue to configure.
+        :param autoplay_enabled: Enable or disable autoplay.
+        """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
         queue_data = self._queue_data[queue_id]
@@ -573,7 +610,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         alias=True,
     )
     def set_dont_stop_the_music(self, queue_id: str, dont_stop_the_music_enabled: bool) -> None:
-        """Backwards-compatible alias for the autoplay command, used by older clients."""
+        """
+        Backwards-compatible alias for the autoplay command, used by older clients.
+
+        :param queue_id: queue_id of the queue to configure.
+        :param dont_stop_the_music_enabled: Enable or disable autoplay.
+        """
         self.set_autoplay(queue_id, dont_stop_the_music_enabled)
 
     @api_command(
@@ -595,6 +637,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             self.mass.cancel_timer(f"fill_autoplay_tracks_{queue_id}")
         elif not autoplay_was_enabled:
             self._schedule_autoplay_fill(queue_id)
+        if repeat_mode != RepeatMode.OFF:
+            # repeat plays what the user picked, so what Autoplay added must not loop along
+            self._remove_upcoming_autoplay_items(queue_id)
         self.signal_update(queue_id)
         self.update_next_item_on_player(queue_id)
 
@@ -696,46 +741,6 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             with self.mass.players.without_member_power_on():
                 await self.resume(queue_id)
 
-    def set_sleep_timer_target(self, queue_id: str, mode: SleepTimerMode) -> float | None:
-        """
-        Stop the queue at the end of the item or chapter it plays now.
-
-        Returns the estimated unix (utc) timestamp of the stop, None while paused.
-
-        :param queue_id: The queue to stop.
-        :param mode: END_OF_ITEM or END_OF_CHAPTER.
-        """
-        queue = self.get(queue_id)
-        if (
-            queue is None
-            or not queue.active
-            or queue.ended
-            or queue.current_item is None
-            or queue.state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-        ):
-            msg = f"Sleep timer mode {mode} needs an item playing from the player's queue"
-            raise InvalidDataError(msg)
-        stop_position = get_sleep_timer_stop_position(
-            mode, queue.current_item, self._item_position(queue)
-        )
-        if stop_position is None:
-            msg = f"Sleep timer mode {mode} needs an item with a known duration"
-            raise InvalidDataError(msg)
-        self._queue_data[queue_id].sleep_timer_target = SleepTimerTarget(
-            mode, queue.current_item.queue_item_id, stop_position
-        )
-        self.release_unneeded_audio(queue_id)
-        return self._update_player_sleep_timer(queue)
-
-    def drop_sleep_timer_target(self, queue_id: str) -> None:
-        """
-        Forget the point a sleep timer stops the queue at, so it advances on its own again.
-
-        :param queue_id: The queue whose sleep timer target to drop.
-        """
-        if self._forget_sleep_timer_target(queue_id):
-            self.update_next_item_on_player(queue_id)
-
     # Two timebases are used in this controller when variable playback speed is in
     # effect (atempo applied server-side):
     #   "stream-time"  — seconds of audio the player has played (post-atempo).
@@ -761,6 +766,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
         :param queue_id: queue_id of the queue to configure.
         :param speed: playback speed multiplier (0.5 to 3.0). 1.0 = normal speed.
+        :param queue_item_id: queue_item_id of the item to set the speed for; the current item
+            when omitted.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
@@ -791,7 +798,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 translation_owner=self.translation_owner,
                 translation_args=[queue_item.name],
             )
-        current_speed = float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+        current_speed = get_playback_speed(queue_item)
         if abs(current_speed - speed) < 0.001:
             return  # no change
         # use extra_attributes of the queue item to store the playback speed
@@ -855,6 +862,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :raises InvalidDataError: When the sort key is unknown, an album or playlist does
             not offer the sort field, or a start position does not fit a single audiobook,
             podcast or episode, or comes with a chapter of an audiobook.
+        :raises PlayerCommandFailed: When the player the media would play on plays no audio,
+            such as a light or a screen.
         """
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
@@ -873,9 +882,15 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if (
             source_uri := await _resolve_audio_source_request(media, self.translation_owner)
         ) is not None:
+            # selecting a source takes the player out of its group, so a player that plays no
+            # audio is refused first
+            self._check_plays_audio(queue_id)
             await self.mass.players.select_source(queue_id, source_uri)
             return
         queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
+        # a player that plays no audio is refused before its queue is loaded or it is taken
+        # out of its group
+        self._check_plays_audio(queue_id)
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (
@@ -893,7 +908,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                         player.type == PlayerType.GROUP
                         and self.mass.players._members_to_power_on(player)
                     )
-                ) and not await self._only_enqueues_by_default(media, option, radio_mode):
+                ) and not await self._only_enqueues_by_default(queue_id, media, option, radio_mode):
                     showing.enter_context(self._show_play_action(queue_id))
                     if player.offline_by_power_control:
                         await self.mass.players._power_on_switched_off_player(queue_id)
@@ -921,15 +936,16 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Move queue item x up/down the queue.
 
-        - queue_id: id of the queue to process this request.
-        - queue_item_id: the item_id of the queueitem that needs to be moved.
-        - pos_shift: move item x positions down if positive value
-        - pos_shift: move item x positions up if negative value
-        - pos_shift: move item to the front of the upcoming items if 0
+        An item that was already played, is playing or is lined up next can not be moved; a move
+        that would land before such an item or past the end of the queue does nothing.
+
+        :param queue_id: queue_id of the queue to process this request.
+        :param queue_item_id: queue_item_id of the item to move.
+        :param pos_shift: Move the item this many positions down when positive, up when
+            negative, or to the front of the upcoming items when 0.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._queue_data[queue_id].queue
         item_index = self.index_by_id(queue_id, queue_item_id)
         if item_index is None:
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
@@ -937,25 +953,19 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # says, so it is out of bounds as both a source and a destination
         boundary_index = committed_index(queue) if queue.index_in_buffer is not None else None
         if boundary_index is not None and item_index <= boundary_index:
-            msg = f"{item_index} is already played/buffered"
-            raise IndexError(msg)
+            raise self._locked_item_error(queue_id)
 
         queue_items = self._queue_data[queue_id].items
         queue_items = queue_items.copy()
 
-        if pos_shift == 0 and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            new_index = (boundary_index if boundary_index is not None else 0) + 1
-        elif pos_shift == 0:
-            new_index = queue.current_index or 0
-        else:
-            new_index = item_index + pos_shift
-        lowest_index = (
-            boundary_index + 1 if boundary_index is not None else (queue.current_index or 0)
-        )
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = lowest_index if pos_shift == 0 else item_index + pos_shift
         if new_index < lowest_index or new_index > len(queue_items):
             return
-        # move the item in the list
-        queue_items.insert(new_index, queue_items.pop(item_index))
+        # move the item in the list; the user picked its place, so it is no longer Autoplay's
+        moved_item = queue_items.pop(item_index)
+        moved_item.added_by_autoplay = False
+        queue_items.insert(new_index, moved_item)
         self.update_items(queue_id, queue_items)
 
     @api_command(
@@ -965,31 +975,31 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
     )
     def move_item_end(self, queue_id: str, queue_item_id: str) -> None:
         """
-        Move queue item to the end the queue.
+        Move queue item to the end of the queue, in front of the tracks Autoplay added.
 
-        - queue_id: id of the queue to process this request.
-        - queue_item_id: the item_id of the queueitem that needs to be moved.
+        An item that was already played, is playing or is lined up next can not be moved.
+
+        :param queue_id: queue_id of the queue to process this request.
+        :param queue_item_id: queue_item_id of the item to move.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._queue_data[queue_id].queue
         item_index = self.index_by_id(queue_id, queue_item_id)
         if item_index is None:
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
         boundary_index = committed_index(queue) if queue.index_in_buffer is not None else None
         if boundary_index is not None and item_index <= boundary_index:
-            msg = f"{item_index} is already played/buffered"
-            raise IndexError(msg)
+            raise self._locked_item_error(queue_id)
 
-        queue_items = self._queue_data[queue_id].items
-        if item_index == (len(queue_items) - 1):
+        queue_items = self._queue_data[queue_id].items.copy()
+        moved_item = queue_items.pop(item_index)
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = first_autoplay_index(queue_items, lowest_index)
+        if new_index == item_index and not moved_item.added_by_autoplay:
             return
-        queue_items = queue_items.copy()
-
-        new_index = len(self._queue_data[queue_id].items) - 1
-
-        # move the item in the list
-        queue_items.insert(new_index, queue_items.pop(item_index))
+        # move the item in the list; the user picked its place, so it is no longer Autoplay's
+        moved_item.added_by_autoplay = False
+        queue_items.insert(new_index, moved_item)
         self.update_items(queue_id, queue_items)
 
     @api_command(
@@ -998,7 +1008,14 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         allow_impersonation=True,
     )
     def delete_item(self, queue_id: str, item_id_or_index: int | str) -> None:
-        """Delete item (by id or index) from the queue."""
+        """
+        Delete item (by id or index) from the queue.
+
+        An item that was already played, is playing or is lined up next can not be deleted.
+
+        :param queue_id: queue_id of the queue to delete the item from.
+        :param item_id_or_index: queue_item_id of the item, or its index in the queue.
+        """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
         if isinstance(item_id_or_index, str):
@@ -1010,10 +1027,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue = self._queue_data[queue_id].queue
         boundary_index = committed_index(queue) if queue.index_in_buffer is not None else None
         if boundary_index is not None and item_index <= boundary_index:
-            # ignore request if track already loaded in the buffer
-            # the frontend should guard so this is just in case
-            self.logger.warning("delete requested for item already loaded in buffer")
-            return
+            raise self._locked_item_error(queue_id)
         queue_items = self._queue_data[queue_id].items.copy()
         queue_items.pop(item_index)
         self.update_items(queue_id, queue_items)
@@ -1024,7 +1038,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         allow_impersonation=True,
     )
     def clear(self, queue_id: str, skip_stop: bool = False) -> None:
-        """Clear all items in the queue, switching shuffle off with them."""
+        """
+        Clear all items in the queue, switching shuffle off with them.
+
+        :param queue_id: queue_id of the queue to clear.
+        :param skip_stop: Leave the player alone instead of stopping its playback.
+        """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
         self._clear(queue_id, skip_stop)
@@ -1104,7 +1123,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Handle STOP command for given queue.
 
-        - queue_id: queue_id of the playerqueue to handle the command.
+        :param queue_id: queue_id of the playerqueue to handle the command.
         """
         self._check_player_permission(queue_id)
         await self._handle_stop(queue_id)
@@ -1134,7 +1153,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Handle PAUSE command for given queue.
 
-        - queue_id: queue_id of the playerqueue to handle the command.
+        :param queue_id: queue_id of the playerqueue to handle the command.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
@@ -1189,7 +1208,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Toggle play/pause on given playerqueue.
 
-        - queue_id: queue_id of the queue to handle the command.
+        :param queue_id: queue_id of the queue to handle the command.
         """
         if (queue := self.get(queue_id)) and queue.state == PlaybackState.PLAYING:
             await self.pause(queue_id)
@@ -1209,13 +1228,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         idx = self._queue_data[queue_id].queue.current_index
@@ -1227,25 +1240,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if next_index is None:
             self._set_transitioning(queue_id, False)
             return
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = next_index
-        queue.current_item = self.get_item(queue_id, next_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid next button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            next_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, next_index, starts_player)
 
     @api_command(
         "player_queues/previous",
@@ -1260,13 +1255,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         current_index = self._queue_data[queue_id].queue.current_index
@@ -1277,25 +1266,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # restart current track if elapsed > 5s, otherwise go to previous
         if queue.corrected_elapsed_time < 5:
             prev_index = max(current_index - 1, 0)
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = prev_index
-        queue.current_item = self.get_item(queue_id, prev_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid previous button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            prev_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, prev_index, starts_player)
 
     @api_command(
         "player_queues/skip",
@@ -1318,13 +1289,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param position: position in seconds to seek to in the current playing item.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         queue_player = self.mass.players.get_player(queue_id, True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
@@ -1371,7 +1336,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Handle RESUME command for given queue.
 
-        - queue_id: queue_id of the queue to handle the command.
+        The current item plays on from where it was left; a queue that played to its end starts
+        over from its first item.
+
+        :param queue_id: queue_id of the queue to handle the command.
+        :param fade_in: Fade the item in, unless the queue already plays; omit to fade in only
+            when the item resumes past its start on a player that has been idle for over a minute.
         """
         self._check_player_permission(queue_id)
         queue = self._queue_data[queue_id].queue
@@ -1444,7 +1414,18 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         seek_position: int = 0,
         fade_in: bool = False,
     ) -> None:
-        """Play item at index (or item_id) X in queue."""
+        """
+        Play item at index (or item_id) X in queue.
+
+        An item that can not be played is skipped for the first playable item after it.
+
+        :param queue_id: queue_id of the queue to play.
+        :param index: The index of the item in the queue, or its queue_item_id.
+        :param seek_position: The position in seconds to start the item at; 0 starts an
+            audiobook or episode at its resume position (unless the queue played to its end)
+            and any other item at its start.
+        :param fade_in: Fade the item in.
+        """
         self._check_player_permission(queue_id)
         await self._play_index(queue_id, index, seek_position or None, fade_in)
 
@@ -1455,7 +1436,18 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         target_queue_id: str,
         auto_play: bool | None = None,
     ) -> None:
-        """Transfer queue to another queue."""
+        """
+        Transfer queue to another queue.
+
+        The target takes over the items, position and play settings of the source, which is
+        stopped and cleared.
+
+        :param source_queue_id: queue_id of the queue to take the items from.
+        :param target_queue_id: queue_id of the queue to move them to.
+        :param auto_play: Start playback on the target; omit to play only when the source
+            was playing.
+        :raises QueueEmpty: When the source queue has no items.
+        """
         source_queue_id = self._resolve_queue_id(source_queue_id)
         target_queue_id = self._resolve_queue_id(target_queue_id)
         self._check_player_permission(source_queue_id)
@@ -1498,123 +1490,22 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 raise PlayerUnavailableError(f"Queue {source_queue_id} is not available")
             if not (target_queue := self.get(target_queue_id)):
                 raise PlayerUnavailableError(f"Queue {target_queue_id} is not available")
+            if not self._queue_data[source_queue_id].items:
+                # the target would lose its own items to an empty queue
+                raise QueueEmpty(
+                    f"Queue {source_queue.display_name} has no items to transfer",
+                    translation_key="player_queue_empty",
+                    translation_owner=self.translation_owner,
+                    translation_args=[source_queue.display_name],
+                )
             if auto_play is None:
                 auto_play = source_queue.state == PlaybackState.PLAYING
 
-            target_player = self.mass.players.get_player(target_queue_id)
-            if target_player is None:
-                raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
-            # refuse targets that can never render audio (display/visualizer/lighting clients)
-            # before anything is mutated, so a bad target does not destroy the source queue
-            if target_player.type not in PLAYBACK_TARGET_TYPES:
-                raise PlayerCommandFailed(
-                    f"Player {target_player.name} is not capable of playback",
-                    translation_key="player_cannot_play_audio",
-                    translation_owner=self.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if auto_play and target_player.offline_by_power_control:
-                # switched off again, or the source started to play while the locks were awaited
-                msg = f"Player {target_player.name} is switched off"
-                raise PlayerUnavailableError(
-                    msg,
-                    translation_key="player_switched_off",
-                    translation_owner=self.mass.players.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if target_player.active_group or target_player.synced_to:
-                # edge case: the user wants to move playback from the group as a whole, to a
-                # single player in the group or it is grouped and the command targeted at the
-                # single player. We need to dissolve the group/sync first, and wait for the state
-                # to actually propagate before we hand the queue over to the target player.
-                group_id = target_player.active_group or target_player.synced_to
-                assert group_id is not None  # checked in if condition above
-                # For an ad-hoc sync group (target is a sync member of a regular leader),
-                # ungroup the target itself so only it is freed - ungrouping the leader would
-                # transfer leadership to a remaining member and recurse back into this method.
-                # For a virtual group player (active_group), release the group so its static
-                # members are handled correctly.
-                ungroup_target = (
-                    target_queue_id
-                    if target_player.synced_to and not target_player.active_group
-                    else group_id
-                )
-                async with self.mass.players.wait_for_player_update(
-                    target_queue_id,
-                    attribute_name=("active_group" if target_player.active_group else "synced_to"),
-                    attribute_value=None,
-                    timeout=5,
-                ):
-                    await self.mass.players.cmd_ungroup(ungroup_target)
+            await self._prepare_transfer_target(target_queue_id, auto_play)
 
-            # capture source state before stopping (stop resets these)
-            source_items = self._queue_data[source_queue_id].items
-            if source_queue.state == PlaybackState.PLAYING:
-                # use the live playback clock while actively playing
-                source_resume_pos = int(source_queue.corrected_elapsed_time)
-            elif source_queue.ended:
-                # a queue that played to its end starts over, so it has no position to carry
-                source_resume_pos = 0
-            else:
-                # when not playing the live clock is stale, so use the stored resume position
-                source_resume_pos = int(
-                    source_queue.resume_pos or self._last_played_position(source_queue)
-                )
-            source_current_index = source_queue.current_index
-            source_current_item = source_queue.current_item
-
-            # stop the source player synchronously to prevent the async stop from
-            # clear() racing with the target's sync group formation/protocol switching
-            if source_queue.state != PlaybackState.IDLE:
-                await self.stop(source_queue_id)
-
-            target_queue.repeat_mode = source_queue.repeat_mode
-            target_queue.shuffle_enabled = source_queue.shuffle_enabled
-            # so playback keeps ordering Smart Fades batches behind the same item there
-            self._queue_data[target_queue_id].fade_ordered_until = self._queue_data[
-                source_queue_id
-            ].fade_ordered_until
-            # carry over the pinned overrides (or follow-global state) and re-resolve the target
-            self._queue_data[target_queue_id].crossfade_override = self._queue_data[
-                source_queue_id
-            ].crossfade_override
-            self._queue_data[target_queue_id].autoplay_override = self._queue_data[
-                source_queue_id
-            ].autoplay_override
-            self._resolve_default_toggles(self._queue_data[target_queue_id])
-            # refresh the derived smart-fades indicator for the target's own config/availability
-            target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
-            self._queue_data[target_queue_id].source_items = list(
-                self._queue_data[source_queue_id].source_items
+            source_current_item, source_resume_pos = await self._hand_over_queue(
+                source_queue_id, target_queue_id, source_queue, target_queue
             )
-            target_queue.sources = list(source_queue.sources)
-            target_queue.is_dynamic = source_queue.is_dynamic
-            target_queue.smart_shuffle_active = self.is_smart_shuffle_active(target_queue)
-            self._queue_data[target_queue_id].enqueued_media_items = list(
-                self._queue_data[source_queue_id].enqueued_media_items
-            )
-            self._queue_data[target_queue_id].credited_albums = set(
-                self._queue_data[source_queue_id].credited_albums
-            )
-            self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
-            # the items move with their ids, so the play-next picks stay picks on the target
-            self._queue_data[target_queue_id].play_next_item_ids = set(
-                self._queue_data[source_queue_id].play_next_item_ids
-            )
-            target_queue.resume_pos = source_resume_pos
-            target_queue.elapsed_time = source_resume_pos
-            target_queue.elapsed_time_last_updated = time.time()
-            target_queue.ended = source_queue.ended
-            target_queue.current_index = source_current_index
-            if source_current_item:
-                target_queue.current_item = source_current_item
-                target_queue.current_item.queue_id = target_queue_id
-            self._clear(source_queue_id, skip_stop=True)
-
-            await self.load(target_queue_id, source_items, keep_remaining=False, keep_played=False)
-            for item in source_items:
-                item.queue_id = target_queue_id
-            self.update_items(target_queue_id, source_items)
             start: Callable[[], Awaitable[None]] | None = None
             if (
                 auto_play
@@ -1696,7 +1587,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         elif auto_play:
             await self.resume(target_queue_id)
 
-    # Interaction with player
+    # Interaction with the players controller
 
     async def on_player_register(self, player: Player) -> None:
         """Register PlayerQueue for given player/queue id."""
@@ -1724,6 +1615,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             )
             # Reset to clean state on failure
             queue_data = None
+        restored = queue_data is not None
         if queue_data is None:
             queue_data = PlayerQueueData(
                 queue=PlayerQueue(
@@ -1738,6 +1630,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self._resolve_default_toggles(queue_data)
 
         self._queue_data[queue_id] = queue_data
+        if restored:
+            # write both rows again so their expiration restarts, also for a queue that never changes
+            queue_data.items_cache_dirty = True
+            self._schedule_queue_save(queue_id)
         # always call update to calculate state etc
         self.on_player_update(player, {})
         self.mass.signal_event(EventType.QUEUE_ADDED, object_id=queue_id, data=queue_data.queue)
@@ -1748,9 +1644,16 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         changed_values: dict[str, tuple[Any, Any]],
     ) -> None:
         """
-        Call when a PlayerQueue needs to be updated (e.g. when player updates).
+        Update the queue from the current state of its player.
 
-        NOTE: This is called every second if the player is playing.
+        The players controller calls this shortly after the player's state changed and after
+        each poll tick while the player plays; a burst of these runs it once. The queue
+        controller calls it directly where it recalculates a queue (registration, the end of an
+        announcement or a play action), and so does a provider whose state change the players
+        controller does not see.
+
+        :param player: The player whose queue to update.
+        :param changed_values: Not used.
         """
         queue_id = player.player_id
         if (queue := self.get(queue_id)) is None:
@@ -1866,13 +1769,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if queue.flow_mode and self._queue_data[queue_id].session_id is None:
             # without a session the queue has no flow stream the position could be in
             return
-        now = time.time()
         # queue.elapsed_time is stored in media-time so it can be displayed and
         # used as a resume position directly. The player reports stream-time
         # (post-atempo), so we scale by the current item's playback_speed.
-        speed = get_current_playback_speed(queue)
         if queue.flow_mode:
-            # _get_flow_queue_stream_index returns media-time in the current item
+            # _get_flow_position returns media-time in the current item
             # using each playlog entry's recorded speed.
             current_index, elapsed_time = self._get_flow_position(queue, player)
             if current_index != queue.current_index:
@@ -1884,15 +1785,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     if current_item and current_index is not None
                     else None
                 )
-                speed = get_current_playback_speed(queue)
         else:
-            elapsed_time = player_elapsed * speed
-            if queue.current_item and queue.current_item.streamdetails:
-                if seek_pos := queue.current_item.streamdetails.seek_position:
-                    elapsed_time += seek_pos
-        queue.elapsed_time = elapsed_time
-        queue.elapsed_time_last_updated = now
-        queue.playback_speed = speed
+            elapsed_time = player_elapsed
+        self._set_position_from_player(queue, elapsed_time)
         # In flow mode the position was mapped to its item above; a normal player can
         # report the next track's position before the queue moved to that track.
         position_in_current_item = queue.current_item is not None and (
@@ -1904,15 +1799,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # The corrected position is where the item really is, also when it is behind
             # positions saved from the clock estimate; resuming from those would skip
             # unheard audio. An unreliable paused position changes nothing here.
-            prev_state = self._queue_data[queue_id].prev_state
-            if (
-                prev_state
-                and queue.current_item
-                and prev_state["current_item_id"] == queue.current_item.queue_item_id
-            ):
-                prev_state["last_playing_elapsed_time"] = int(elapsed_time)
+            self._move_position_in_item(self._queue_data[queue_id], int(queue.elapsed_time))
             if queue.resume_pos:
-                queue.resume_pos = int(elapsed_time)
+                queue.resume_pos = int(queue.elapsed_time)
         self.mass.signal_event(
             EventType.QUEUE_TIME_UPDATED,
             object_id=queue_id,
@@ -1970,15 +1859,19 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 task_id=f"purge_saved_queue_{queue_id}_{category}",
             )
 
+    # Interaction with the streams controller
+
     async def load_next_queue_item(
         self,
         queue_id: str,
         current_item_id: str,
     ) -> QueueItem:
         """
-        Call when a player wants the next queue item to play.
+        Load the item that plays after the given one, skipping items that can not be played.
 
-        Raises QueueEmpty if there are no more tracks left.
+        :param queue_id: The queue to load the next item of.
+        :param current_item_id: queue_item_id of the item the next one follows.
+        :raises QueueEmpty: When no playable item follows it.
         """
         queue = self.get(queue_id)
         if not queue:
@@ -2386,24 +2279,48 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Load new items into the queue at the given index.
 
+        On a shuffled queue the new items also get their place in the order that switching
+        shuffle off restores: in front of the items kept behind them, or behind all items when
+        none are kept there.
+
         :param queue_id: The queue to load the items into.
         :param queue_items: The items to load.
         :param insert_at_index: The index to insert the items at.
-        :param keep_remaining: Keep the queue's items from the insert index onwards, in their
-            order, behind the new items.
+        :param keep_remaining: Keep the queue's items from the insert index onwards that are not
+            among the given items, in their order, behind the new items.
         :param keep_played: Keep the queue's items before the insert index.
         :param shuffle: Shuffle the new items; the kept items are not reordered.
         :param pin_first: Keep the first new item at the insert index instead of letting the
             shuffle move it; only meaningful together with shuffle.
         """
         prev_items = self._queue_data[queue_id].items[:insert_at_index] if keep_played else []
+        loaded_ids = {item.queue_item_id for item in queue_items}
         remaining_items = (
-            self._queue_data[queue_id].items[insert_at_index:] if keep_remaining else []
+            [
+                item
+                for item in self._queue_data[queue_id].items[insert_at_index:]
+                if item.queue_item_id not in loaded_ids
+            ]
+            if keep_remaining
+            else []
         )
 
-        # we set the original insert order as attribute so we can un-shuffle
-        for index, item in enumerate([*queue_items, *remaining_items]):
-            item.sort_index += insert_at_index + index
+        if self._queue_data[queue_id].queue.shuffle_enabled:
+            # sort_index holds the order to un-shuffle to. The items a shuffled queue already has
+            # keep their order in it; the ones that come in go where they would be without
+            # shuffle: in front of the items kept behind them, else behind all items
+            held_ids = {item.queue_item_id for item in self._queue_data[queue_id].items}
+            new_items = [item for item in queue_items if item.queue_item_id not in held_ids]
+            kept_items = [*prev_items, *remaining_items] + [
+                item for item in queue_items if item.queue_item_id in held_ids
+            ]
+            behind_all = max((item.sort_index for item in kept_items), default=-1) + 1
+            first = min((item.sort_index for item in remaining_items), default=behind_all)
+            for item in kept_items:
+                if item.sort_index >= first:
+                    item.sort_index += len(new_items)
+            for sort_index, item in enumerate(new_items, start=first):
+                item.sort_index = sort_index
         # shuffle the new items if needed: smart shuffle when enabled, else pure random
         if shuffle:
             queue = self._queue_data[queue_id].queue
@@ -2464,9 +2381,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # resolves to, so refresh the derived flag with every signaled update
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         # clients may only move or remove the items after this index
-        queue.last_locked_index = (
-            self.committed_index(queue_id) if queue.index_in_buffer is not None else None
-        )
+        queue.last_locked_index = self._locked_index(queue_id)
+        # mid-transition the items and the position do not match yet, so the used-up sources
+        # are settled by the first update after it
+        if queue_data.retired_source_items and not queue_data.transitioning:
+            self._drop_used_up_sources(queue_data)
         if items_changed:
             queue_data.items_cache_dirty = True
             self.mass.signal_event(EventType.QUEUE_ITEMS_UPDATED, object_id=queue_id, data=queue)
@@ -2477,12 +2396,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self.mass.players.trigger_player_update(queue_id)
         # persist the (settings-bearing) queue state, debounced so a burst of updates or the
         # per-track updates during playback collapse into a single cache write
-        self.mass.call_later(
-            QUEUE_CACHE_SAVE_DELAY,
-            self._save_queue_to_cache,
-            queue_id,
-            task_id=f"save_queue_cache_{queue_id}",
-        )
+        self._schedule_queue_save(queue_id)
 
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds, or None if it holds none."""
@@ -2583,7 +2497,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             },
         )
         if media_item := queue_item.media_item:
-            media.title = media_item.name
+            media.title = (
+                f"{media_item.name} ({media_item.version})"
+                if media_item.version
+                else media_item.name
+            )
             # a podcast episode has no artists, the podcast name takes the artist line
             podcast = getattr(media_item, "podcast", None)
             media.artist = getattr(media_item, "artist_str", "") or (
@@ -2663,33 +2581,18 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Hold the queue's full dynamic-source items server-side and project them onto `sources`.
 
+        The managed pool's used-up sources are listed behind them while their songs are still to
+        play.
+
         :param queue: The queue whose sources are being set.
-        :param items: The full source media items; an empty list clears the queue's sources.
+        :param items: The full source media items; an empty list clears the queue's sources,
+            the used-up ones included.
         """
-        self._queue_data[queue.queue_id].source_items = items
-        # keep every occurrence server-side (a source added more than once weights it up in the
-        # managed pool), but expose only the distinct container sources on the wire for clients to
-        # show. Individual items (tracks, live radio streams, podcast episodes, ...) are omitted; see
-        # `_WIRE_SOURCE_MEDIA_TYPES`. Autoplay/pool refill reads the full `source_items` above, not
-        # this projected list, so it is unaffected.
-        seen: set[str] = set()
-        sources: list[ItemMapping] = []
-        for item in items:
-            # a finite radio is a container too, unlike a live stream (dynamic stations
-            # pass is_dynamic_source); its uri is also how the AI Radio DJ finds its show
-            if (
-                item.media_type not in _WIRE_SOURCE_MEDIA_TYPES
-                and not is_dynamic_source(item)
-                and not is_finite_radio(item)
-            ):
-                continue
-            mapping = ItemMapping.from_item(item)
-            if mapping.uri and mapping.uri in seen:
-                continue
-            if mapping.uri:
-                seen.add(mapping.uri)
-            sources.append(mapping)
-        queue.sources = sources
+        queue_data = self._queue_data[queue.queue_id]
+        queue_data.source_items = items
+        if not items:
+            queue_data.retired_source_items = []
+        self._project_sources(queue_data)
         # release any materialized finite-source state whose source is no longer present
         self._managed_pool.retain(
             queue.queue_id, {item.uri for item in items if item.uri is not None}
@@ -2762,14 +2665,23 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             translation_args=[queue.display_name, protocol.display_name],
         )
 
+    def _schedule_queue_save(self, queue_id: str) -> None:
+        """Schedule the debounced write of the queue's state (and changed items) to the cache."""
+        self.mass.call_later(
+            QUEUE_CACHE_SAVE_DELAY,
+            self._save_queue_to_cache,
+            queue_id,
+            task_id=f"save_queue_cache_{queue_id}",
+        )
+
     async def _save_queue_to_cache(self, queue_id: str) -> None:
         """Persist the queue's state (and its items when changed) to the cache."""
         if (queue_data := self._queue_data.get(queue_id)) is None:
             return
         try:
-            # persistent so a cache clear/reset does not wipe the user's queues; the default
-            # expiration still applies but is refreshed on every write. Skip the state write when its
-            # persist-worthy content is unchanged (i.e. only playback progress advanced).
+            # persistent and kept for years, so neither a cache clear/reset nor the cache's clean-up
+            # wipes the user's queues. Skip the state write when its persist-worthy content is
+            # unchanged (i.e. only playback progress advanced).
             state = queue_data.to_cache()
             significant = queue_data.cache_significant(state)
             if significant != queue_data.last_saved_state:
@@ -2778,6 +2690,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     data=state,
                     provider=self.domain,
                     category=CACHE_CATEGORY_PLAYER_QUEUE_STATE,
+                    expiration=QUEUE_CACHE_EXPIRATION,
                     persistent=True,
                 )
                 queue_data.last_saved_state = significant
@@ -2788,6 +2701,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     data=queue_data.items_to_cache(),
                     provider=self.domain,
                     category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+                    expiration=QUEUE_CACHE_EXPIRATION,
                     persistent=True,
                 )
                 queue_data.items_cache_dirty = False
@@ -2902,7 +2816,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
     @handle_play_action
     async def _handle_play(self, queue_id: str) -> None:
-        """Handle play without acquiring the queue lock."""
+        """Handle play under the player's playback lock, skipping the caller's permission check."""
         queue_player = self.mass.players.get_player(queue_id, True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
@@ -3060,13 +2974,19 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # shuffle disabled, try to restore original sort order of the remaining items
             next_items.sort(key=lambda x: x.sort_index, reverse=False)
         else:
+            # the order the queue is in now is the one that switching shuffle off restores
+            for index, item in enumerate(queue_items):
+                item.sort_index = index
             # the reshuffle scatters what was picked to play next, so it no longer plays next
             self._queue_data[queue_id].play_next_item_ids.clear()
+            # only the user's own items are shuffled: Autoplay's stay behind them, in the order
+            # Autoplay picked them in
+            next_items = [item for item in next_items if not item.added_by_autoplay]
         await self.load(
             queue_id=queue_id,
             queue_items=next_items,
             insert_at_index=next_index,
-            keep_remaining=False,
+            keep_remaining=shuffle_enabled,
             shuffle=shuffle_enabled,
         )
 
@@ -3140,6 +3060,15 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         seek_position: int | None,
         fade_in: bool,
     ) -> None:
+        """
+        Start playback of the queue at an item, or at the first playable item after it.
+
+        :param queue_id: The id of the queue.
+        :param index: The index or the queue item id of the item to start at.
+        :param seek_position: The position in seconds to start the item at; None starts it at
+            its resume point, if it has one.
+        :param fade_in: Whether to fade in the item that was asked for.
+        """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         # we set a flag to notify the update logic that we're transitioning to a new track

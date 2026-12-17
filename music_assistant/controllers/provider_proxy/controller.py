@@ -36,6 +36,7 @@ from .aggregate import (
 from .breaker import CircuitBreaker
 from .client import ProxyClient, ProxyUnavailableError
 from .constants import (
+    AGGREGATE_REFUSALS_TO_STOP,
     AGGREGATE_TIMEOUT,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
@@ -111,6 +112,7 @@ class ProviderProxyController(CoreController):
         # by route key: until when the proxy does not serve it, and whether the proxy refused it
         self._not_served_until: dict[str, float] = {}
         self._refused_routes: set[str] = set()
+        self._aggregate_refusals_in_a_row = 0
         self._counters: defaultdict[str, Counter[str]] = defaultdict(Counter)
         self._invalid_aggregate_logged = False
 
@@ -162,7 +164,12 @@ class ProviderProxyController(CoreController):
         }
 
     async def aggregate(
-        self, kind: MediaType, evidence: AggregateEvidence, services: Collection[str] = ()
+        self,
+        kind: MediaType,
+        evidence: AggregateEvidence,
+        services: Collection[str] = (),
+        *,
+        group_listing: bool = True,
     ) -> AggregateAnswer | None:
         """
         Return what the provider proxy knows of one item, or None when MA has to look it up itself.
@@ -170,8 +177,12 @@ class ProviderProxyController(CoreController):
         :param kind: ARTIST, ALBUM or TRACK.
         :param evidence: The item's identifiers, in the order MA's own lookup uses them.
         :param services: Domains of the install's streaming providers, for the summary per service.
+        :param group_listing: Whether an album's aggregate includes the first page of its release
+            group's releases.
         """
-        if not self._base_url or not (query := aggregate_query(kind, evidence, services)):
+        if not self._base_url or not (
+            query := aggregate_query(kind, evidence, services, group_listing=group_listing)
+        ):
             return None
         if current_priority() is RequestPriority.LOW:
             query.append(("priority", "low"))
@@ -196,6 +207,7 @@ class ProviderProxyController(CoreController):
             # counted as budget_limited
             return None
         self._record_success(AGGREGATE_ROUTE)
+        self._aggregate_refusals_in_a_row = 0
         try:
             answer = parse_aggregate_answer(kind, json_loads(body))
         except (InvalidAggregateError, ValueError) as err:
@@ -441,6 +453,13 @@ class ProviderProxyController(CoreController):
         if status == 429:
             self._wait_for_budget(route, headers)
         if status == 400:
+            if route is AGGREGATE_ROUTE:
+                # an aggregate's query holds an item's own values, so a refusal is usually one
+                # item with a value the proxy does not take; only a row of them is a mistake
+                self._aggregate_refusals_in_a_row += 1
+                if self._aggregate_refusals_in_a_row < AGGREGATE_REFUSALS_TO_STOP:
+                    self.logger.debug("The provider proxy refused an aggregate query")
+                    raise ProxyUnavailableError("refused")
             # the request carries something the proxy refuses: a mistake in the routing table
             self._refused_routes.add(route.key)
             self.logger.warning(

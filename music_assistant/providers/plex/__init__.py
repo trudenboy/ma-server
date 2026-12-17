@@ -217,6 +217,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     _unsubscribe_sync_completed: Callable[[], None] | None = None
     _content_changed_at: str | None = None
     _recheck_after_sync: bool = False
+    _refresh_recommendations_after_sync: bool = False
     _verify_ssl: bool = True
 
     def __init__(
@@ -1440,6 +1441,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         changed_at = await self._get_content_changed_at()
         if changed_at is not None and changed_at == self._content_changed_at:
             return
+        self._refresh_recommendations_after_sync = True
         if any(
             task.metadata.get("provider_instance") == self.instance_id
             for task in self.mass.music.active_sync_tasks
@@ -1452,7 +1454,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         await self.mass.music.start_sync(providers=[self.instance_id])
 
     async def _on_music_sync_completed(self, _event: MassEvent) -> None:
-        """Check the library again if it changed while it was being synced."""
+        """Refresh the hub rows once a change is synced, and check again for a newer change."""
+        if self._refresh_recommendations_after_sync:
+            self._refresh_recommendations_after_sync = False
+            self._schedule_recommendation_refresh()
         if self._recheck_after_sync:
             self._recheck_after_sync = False
             await self._sync_if_library_changed()
@@ -2402,17 +2407,19 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         folders = []
         for hub in hubs:
+            is_mixes_hub = "music.mixes" in (hub.hubIdentifier or "")
             # Create a recommendation folder for each hub
             folder = RecommendationFolder(
                 name=hub.title,
                 item_id=f"{self.instance_id}_{hub.hubIdentifier}",
                 provider=self.instance_id,
                 icon="mdi-music",
+                enabled_by_default=is_mixes_hub,
             )
 
             # Mixes For You are synthetic smart playlists; build them from
             # their partial hub items (see _mix_playlist_fields).
-            if "music.mixes" in (hub.hubIdentifier or ""):
+            if is_mixes_hub:
                 folder.items.extend(
                     self._build_mix_playlist(*self._mix_playlist_fields(plex_mix))
                     for plex_mix in hub._partialItems

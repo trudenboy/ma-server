@@ -19,7 +19,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import ArtistType, MediaType, QueueOption
+from music_assistant_models.enums import ArtistType, MediaType, PlayerType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -166,7 +166,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
@@ -179,7 +179,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
     ctrl._managed_pool.fill = AsyncMock(
-        side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
+        side_effect=lambda *_args, **_kwargs: [
+            ResolvedItem(_track(item_id)) for item_id in ALBUM_TRACKS
+        ]
     )
     ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()

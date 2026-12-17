@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 class SqueezelitePlayerProvider(PlayerProvider):
     """Player provider for players using slimproto (like Squeezelite)."""
 
+    protocol_priority: ClassVar[int | None] = 20
     reload_on_streams_network_change = True
     slimproto: SlimServer | None = None
     # the clock every server time of slimproto is on: the one Sendspin runs on
@@ -291,7 +292,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         A stop from a protocol-only device stops only that device, which then leaves the
         Sendspin session of its bridge. A client that plays for its Sendspin bridge acts on
-        the player that leads its Sendspin group.
+        the player that leads its Sendspin group. A level a device that has its volume on
+        its own protocol tells itself is taken over, and nothing is sent back.
 
         output_format = await self.mass.streams.audio.get_output_format(
             output_format_str=fmt,

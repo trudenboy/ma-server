@@ -15,6 +15,7 @@ from music_assistant_models.enums import IdentifierType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -782,7 +783,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -804,7 +805,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -815,7 +816,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -1364,6 +1365,7 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
         **FLAGS,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+        CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: True,
         CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
         CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
         CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,

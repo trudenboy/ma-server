@@ -564,6 +564,7 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played on Spotify",
                 translation_key="recently_played",
                 icon="mdi-history",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="recently_played_collections",
@@ -571,6 +572,7 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played albums and playlists on Spotify",
                 translation_key="recently_played_collections",
                 icon="mdi-history",
+                enabled_by_default=False,
             ),
         ]
 

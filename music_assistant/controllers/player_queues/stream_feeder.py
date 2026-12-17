@@ -2,15 +2,14 @@
 Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
-item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, and releasing the audio of a queue that stops or is cleared. Owns no per-queue state; it
-is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
+item on the player, preloading its stream details and warming the next track's AudioBuffer ahead
+of playback. Owns no per-queue state; it is mixed into the controller and reads/mutates the
+controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import (
@@ -24,25 +23,19 @@ from music_assistant_models.errors import (
     ResourceBusyError,
 )
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, PlaybackMethod
+from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    from music_assistant_models.auth import User
-    from music_assistant_models.media_items import Album, Playlist, Track
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
-    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-
 
 class StreamFeederMixin(_PlayerQueuesBase):
-    """Feed the player's stream: enqueue the next item, preload/prepare its audio, clean up."""
+    """Feed the player's stream: enqueue the next item, preload/prepare its audio."""
 
     def prepare_next_audio_buffer(
         self, queue_id: str, queue_item_id: str

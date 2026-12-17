@@ -21,7 +21,8 @@ To add a new plugin provider to Music Assistant, you need to create a new folder
 in the providers folder with the name of your provider (e.g. 'my_plugin_provider').
 In that folder you should create (at least) a __init__.py file and a manifest.json file.
 
-Optional is an icon.svg file that will be used as the icon for the provider in the UI,
+Optional is an icon.svg file that will be used as the icon for the provider in the UI
+(plus icon_monochrome.svg, and icon_dark.svg when icon.svg does not read on a dark background),
 but we also support that you specify a material design icon in the manifest.json file.
 
 Optional is a strings.json file with the texts of the provider in English, which are
@@ -318,7 +319,7 @@ class MyDemoPluginprovider(PluginProvider):
         # an async generator (get_audio_stream below), or stream_type=NAMED_PIPE
         # plus a path when audio comes from a named pipe / file. stream_metadata
         # carries the initial track info; update it at runtime via
-        # mass.players.update_source_metadata(owner_player_id, ...), with the
+        # mass.players.audio_sources.update_metadata(owner_player_id, ...), with the
         # owner_player_id that on_source_selected received.
         #
         # Silence-during-pause contract:
@@ -505,6 +506,8 @@ class MyDemoPluginprovider(PluginProvider):
         # the row shells and the recommendations settings page.
         # Keep each row's item_id stable across calls and restarts: the user's
         # per-row preferences (enabled/hidden, order) are keyed on it.
+        # A row is off by default: turning a row on for every user needs the
+        # core team's agreement, so a new row stays off (enabled_by_default=False).
         return []
 
     async def get_recommendation_items(

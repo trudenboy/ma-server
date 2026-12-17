@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, over
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
-    InsufficientPermissions,
     MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,

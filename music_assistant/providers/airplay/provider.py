@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -105,6 +105,7 @@ ENV_PYATV_DEBUG: Final[str] = "MASS_PYATV_DEBUG"
 class AirPlayProvider(PlayerProvider):
     """Player provider for AirPlay based players."""
 
+    protocol_priority: ClassVar[int | None] = 10
     reload_on_streams_network_change = True
     _dacp_server: asyncio.Server
     _dacp_info: AsyncServiceInfo
@@ -487,6 +488,16 @@ class AirPlayProvider(PlayerProvider):
         else:
             return
         protocol_id = get_protocol_id(raw_id)
+        if (
+            state_change == ServiceStateChange.Removed
+            and (registered := self.get_player(protocol_id))
+            and await self.mass.discovery.async_confirm_mdns_service(
+                RAOP_DISCOVERY_TYPE, name, registered.address
+            )
+        ):
+            # its record ran out without a refresh, which happens when multicast gets lost
+            self.logger.debug("%s still answers on mDNS, keeping it", registered.display_name)
+            return
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
         if (membership := self._membership_of(protocol_id, info)) and membership.position == 0:
@@ -1088,8 +1099,15 @@ class AirPlayProvider(PlayerProvider):
         :param discovery_info: The mdns service info that triggered the discovery.
         """
         from music_assistant.providers.airplay_receiver import (  # noqa: PLC0415
+            airplay_receiver_mdns_host,
             airplay_receiver_ports,
         )
+
+        # Our receivers are announced under a host name of their own: recognise them by it
+        # first, as the address check below misses while this host's addresses change.
+        advertised_host = (discovery_info.server or "").lower()
+        if advertised_host == airplay_receiver_mdns_host(self.mass.server_id).lower():
+            return True
 
         # Collect the advertised names and ports of all configured AirPlay Receiver
         # instances from raw config storage: this works regardless of provider load

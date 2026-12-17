@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from music_assistant.providers.airplay_receiver.provider import (
     AirPlayReceiverProvider,
+    airplay_receiver_mdns_host,
     airplay_receiver_ports,
 )
 from music_assistant_models.errors import (
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AirPlayReceiverProvider",
+    "airplay_receiver_mdns_host",
     "airplay_receiver_ports",
     "setup",
 ]

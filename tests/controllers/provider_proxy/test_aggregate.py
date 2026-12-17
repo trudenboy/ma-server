@@ -20,7 +20,11 @@ from music_assistant.controllers.provider_proxy.aggregate import (
     ServiceLink,
     aggregate_query,
 )
-from music_assistant.controllers.provider_proxy.constants import AGGREGATE_TIMEOUT, PROXY_URL_ENV
+from music_assistant.controllers.provider_proxy.constants import (
+    AGGREGATE_REFUSALS_TO_STOP,
+    AGGREGATE_TIMEOUT,
+    PROXY_URL_ENV,
+)
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 
 from .conftest import BUDGET_429, PROXIED_BODY, Answer
@@ -82,6 +86,14 @@ def test_query_keeps_the_lookup_order_and_drops_what_the_proxy_refuses() -> None
     ]
 
 
+def test_query_drops_a_barcode_and_an_isrc_written_with_other_digits() -> None:
+    """Full-width digits, which a file tag can hold, are not digits to the proxy."""
+    barcode = "\uff14\uff10\uff10\uff16\uff13\uff18\uff11\uff13\uff13\uff13\uff19\uff13\uff11"
+    isrc = "USRC1\uff17607839"
+    assert aggregate_query(MediaType.ALBUM, AggregateEvidence(barcodes=(barcode,)), ()) == []
+    assert aggregate_query(MediaType.TRACK, AggregateEvidence(isrcs=(isrc,)), ()) == []
+
+
 def test_query_holds_at_most_three_values_and_only_those_of_its_kind() -> None:
     """Each kind sends only its own parameters, at most three values of each."""
     evidence = AggregateEvidence(
@@ -113,10 +125,24 @@ def test_query_drops_a_url_the_proxy_refuses(url: str, kept: bool) -> None:
     assert query == ([("url", url)] if kept else [])
 
 
+def test_query_leaves_out_the_release_group_listing_only_for_an_album_that_asks() -> None:
+    """An album asking without the listing gets listing=0; the other kinds never do."""
+    assert ("listing", "0") not in aggregate_query(MediaType.ALBUM, ALBUM_EVIDENCE, ())
+    assert ("listing", "0") in aggregate_query(
+        MediaType.ALBUM, ALBUM_EVIDENCE, (), group_listing=False
+    )
+    mbid = AggregateEvidence(mbid=ALBUM_EVIDENCE.mbid)
+    for kind in (MediaType.ARTIST, MediaType.TRACK):
+        assert aggregate_query(kind, mbid, (), group_listing=False) == aggregate_query(
+            kind, mbid, ()
+        )
+
+
 def test_query_without_evidence_is_empty() -> None:
     """Without evidence there is nothing to ask, whatever services are named."""
     assert aggregate_query(MediaType.ALBUM, AggregateEvidence(), ("spotify",)) == []
     assert aggregate_query(MediaType.PLAYLIST, ALBUM_EVIDENCE, ()) == []
+    assert aggregate_query(MediaType.ALBUM, AggregateEvidence(), (), group_listing=False) == []
 
 
 # an answer
@@ -183,6 +209,16 @@ async def test_background_and_refresh_are_marked(registered: Rig) -> None:
     assert _query(rig)[-2:] == [("priority", "low"), ("refresh", "1")]
 
 
+async def test_an_album_can_be_asked_for_without_its_release_group_listing(
+    registered: Rig,
+) -> None:
+    """An album asked for without the listing sends listing=0."""
+    rig = registered
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE, group_listing=False)
+    assert ("listing", "0") in _query(rig)
+
+
 async def test_without_evidence_nothing_is_asked(registered: Rig) -> None:
     """Without evidence the proxy is not asked."""
     rig = registered
@@ -232,23 +268,59 @@ async def test_an_unreadable_answer_is_no_answer(
 # a refusal of the proxy
 
 
-async def test_a_400_stops_aggregates_until_a_restart(
+async def test_a_400_only_fails_that_request(
     registered: Rig, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A refused query is a bug on one side: aggregates stop, with one warning."""
+    """A refused query is an item with a value the proxy does not take: the next one is asked."""
     rig = registered
     rig.proxy.answers.append(Answer(400, {}, {"message": "invalid parameter 'isrc'"}))
+    rig.proxy.answers.append(_answer("album-release-group.json"))
 
-    assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    with caplog.at_level(logging.DEBUG):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+
+    assert len(rig.proxy.requests) == 2
+    assert dict(rig.controller._counters["aggregate"]) == {"fallback_refused": 1, "complete": 1}
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    diagnostics = cast("dict[str, Any]", await rig.controller.get_diagnostics())
+    assert diagnostics["aggregate"]["refused"] is False
+
+
+async def test_refusals_in_a_row_stop_aggregates_until_a_restart(
+    registered: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Refusals in a row are a bug on one side: aggregates stop, with one warning."""
+    rig = registered
+    refusal = Answer(400, {}, {"message": "invalid parameter 'isrc'"})
+    rig.proxy.answers.extend([refusal] * AGGREGATE_REFUSALS_TO_STOP)
+
+    for _ in range(AGGREGATE_REFUSALS_TO_STOP):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    assert len(rig.proxy.requests) == AGGREGATE_REFUSALS_TO_STOP
     assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
 
-    assert len(rig.proxy.requests) == 1
-    assert dict(rig.controller._counters["aggregate"]) == {
-        "fallback_refused": 2,
-    }
-    assert "aggregate" in caplog.text
+    assert len(rig.proxy.requests) == AGGREGATE_REFUSALS_TO_STOP
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
     diagnostics = cast("dict[str, Any]", await rig.controller.get_diagnostics())
     assert diagnostics["aggregate"]["refused"] is True
+
+
+async def test_an_answer_starts_the_row_of_refusals_again(registered: Rig) -> None:
+    """A 200 in between means the refusals were items, not the routing."""
+    rig = registered
+    refusal = Answer(400, {}, {"message": "invalid parameter 'isrc'"})
+    rig.proxy.answers.extend([refusal] * (AGGREGATE_REFUSALS_TO_STOP - 1))
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    rig.proxy.answers.extend([refusal] * (AGGREGATE_REFUSALS_TO_STOP - 1))
+
+    for _ in range(2 * AGGREGATE_REFUSALS_TO_STOP - 1):
+        await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE)
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+
+    assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+    assert len(rig.proxy.requests) == 2 * AGGREGATE_REFUSALS_TO_STOP
 
 
 async def test_a_shared_404_stops_aggregates_for_an_hour(

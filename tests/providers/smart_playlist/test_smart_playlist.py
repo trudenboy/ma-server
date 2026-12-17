@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,6 +33,11 @@ from music_assistant_models.media_items.metadata import MediaItemMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
+from music_assistant.controllers.music.media.playlists import PlaylistController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.track_filter import track_filter
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider

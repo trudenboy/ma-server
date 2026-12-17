@@ -914,12 +914,13 @@ class AuthenticationManager:
                 "This role can not own a music source.",
                 translation_key="role_can_not_own_music_sources",
             )
-        await self._ensure_not_last_admin(user_row)
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"role": new_role},
-        )
+        async with self._last_admin_lock:
+            await self._ensure_not_last_admin(user_row)
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"role": new_role},
+            )
 
         # a session holds the User it authenticated with, so it must reconnect to get the new role
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -954,6 +955,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be disabled.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -963,17 +965,19 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot disable your own account")
 
-        # Look up the user before disabling (get_user hides disabled accounts)
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the user before disabling (get_user hides disabled accounts)
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"enabled": 0},
-        )
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"enabled": 0},
+            )
 
         # Disconnect all WebSocket connections for this user
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -1278,6 +1282,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be deleted.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -1287,21 +1292,23 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot delete your own account")
 
-        # Look up the username before deleting
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the username before deleting
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
-        # key enforcement is off on our connections, so remove those rows here.
-        for table in ("auth_tokens", "join_codes", "user_auth_providers"):
-            await self.database.delete(table, {"user_id": user_id})
-        await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
-        await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
-        await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
-        await self.database.delete("users", {"user_id": user_id})
-        await self.database.commit()
+            # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
+            # key enforcement is off on our connections, so remove those rows here.
+            for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+                await self.database.delete(table, {"user_id": user_id})
+            await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
+            await self.database.delete("users", {"user_id": user_id})
+            await self.database.commit()
 
         # the music sources this user owned or was given access to outlive it
         self.mass.config.release_user_sources(user_id)

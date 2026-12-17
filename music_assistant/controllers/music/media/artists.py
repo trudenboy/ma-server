@@ -8,6 +8,7 @@ import logging
 import weakref
 from dataclasses import dataclass, field
 from itertools import zip_longest
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
 
@@ -95,6 +96,7 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
+    from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -648,10 +650,13 @@ class ArtistsController(MediaControllerBase[Artist]):
         """
         Return a library artist's discography as MusicBrainz knows it, searched, sorted and paged.
 
-        Every album, EP and single credited to the artist is listed, newest first by default.
-        The ones in the library are the library albums themselves; the others are external
-        albums known by their MusicBrainz release group id, which resolve to the user's music
-        providers when opened or added to the library.
+        The albums, EPs and singles MusicBrainz lists for the artist are listed, newest first
+        by default. The ones in the library, or found on the user's music providers before, are
+        those albums themselves; the others are external albums known by their MusicBrainz
+        release group id, which resolve to the user's music providers when opened or added to
+        the library. The artist's other library albums are listed too, by their own type and year.
+        An external album carries the copies on the user's music providers that MusicBrainz links
+        it to.
 
         :param item_id: The library item id of the artist.
         :param provider_instance_id_or_domain: The provider of the artist, must be ``library``.
@@ -661,61 +666,27 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param limit: Maximum number of albums to return; 0 returns them all.
         :param offset: Number of albums to skip.
         :param random_seed: Keep random ordering stable across pages with the same seed.
-        :param album_types: Only list the releases MusicBrainz gives one of these types.
+        :param album_types: Only list the releases of these types: the type MusicBrainz gives
+            a release, or the album's own type for a library album MusicBrainz does not list.
         :raises InvalidDataError: When the artist is not a library artist, or the sort field
             is not offered for a discography.
         """
-        sort_field, sort_direction = resolve_listing_sort(
-            ListingType.ARTIST_DISCOGRAPHY, sort_field, sort_direction
-        )
-        data = await self._get_artist_discography_data(
-            item_id, provider_instance_id_or_domain, include_library_albums=True
-        )
-        if data is None:
-            return []
-        artist, musicbrainz, library_albums, release_groups = data
-        albums_by_release_group: dict[str, Album] = {}
-        unidentified_albums: list[Album] = []
-        for album in library_albums:
-            if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
-                albums_by_release_group[release_group_id] = album
-            else:
-                unidentified_albums.append(album)
-        for album in unidentified_albums:
-            if group := _release_group_of(
-                album,
-                release_groups,
-                albums_by_release_group,
-                musicbrainz.album_type_from_release_group,
-            ):
-                albums_by_release_group[group.id] = album
-        artist_mapping = ItemMapping.from_item(artist)
-        # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
-        # so the listing itself costs no lookups
-        cover_provider = "coverartarchive" if self.mass.get_provider("coverartarchive") else None
-        discography: list[Album] = []
-        for group in release_groups:
-            # filtered on the MusicBrainz type, also where a library album takes the group's
-            # place: its own type comes from a music provider and may differ or be unknown
-            album_type = musicbrainz.album_type_from_release_group(group)
-            if album_types and album_type not in album_types:
-                continue
-            if library_album := albums_by_release_group.get(group.id):
-                discography.append(library_album)
-                continue
-            discography.append(
-                _album_from_release_group(group, artist_mapping, album_type, cover_provider)
-            )
-        return apply_listing(
-            discography,
-            ListingType.ARTIST_DISCOGRAPHY,
+        listing = await self._discography_listing(
+            item_id,
+            provider_instance_id_or_domain,
             search=search,
             sort_field=sort_field,
             sort_direction=sort_direction,
             limit=limit,
             offset=offset,
+            album_types=album_types,
             random_seed=random_seed,
         )
+        if listing is None:
+            return []
+        albums, musicbrainz, artist_mbid = listing
+        await self._add_release_group_copies(albums, musicbrainz, artist_mbid)
+        return albums
 
     async def discography_count(
         self,
@@ -730,31 +701,13 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param item_id: The library artist ID.
         :param provider_instance_id_or_domain: Must be ``library``.
         :param search: Apply the discography search.
-        :param album_types: Only count the releases MusicBrainz gives one of these types.
+        :param album_types: Only count the releases of these types, as the listing filters them.
         """
-        # a search runs over the assembled listing, otherwise count release groups
-        if search:
-            return len(
-                await self.discography(
-                    item_id,
-                    provider_instance_id_or_domain,
-                    search=search,
-                    limit=0,
-                    album_types=album_types,
-                )
-            )
-        data = await self._get_artist_discography_data(
-            item_id, provider_instance_id_or_domain, include_library_albums=False
+        # only the number is needed, not the copies on the user's music providers
+        listing = await self._discography_listing(
+            item_id, provider_instance_id_or_domain, search=search, limit=0, album_types=album_types
         )
-        if not data:
-            return 0
-        if not album_types:
-            return len(data.release_groups)
-        return sum(
-            1
-            for group in data.release_groups
-            if data.musicbrainz.album_type_from_release_group(group) in album_types
-        )
+        return len(listing[0]) if listing else 0
 
     async def top_tracks(
         self,
@@ -1962,7 +1915,7 @@ class ArtistsController(MediaControllerBase[Artist]):
             return _same_mbid(db_item.mbid, found.item_mbid)
         if not (conflict := self._same_provider_other_ids(db_item, item)):
             return True
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             return True
         mapping, library_mappings = conflict
@@ -2208,8 +2161,11 @@ class ArtistsController(MediaControllerBase[Artist]):
                 f"{DB_TABLE_PROVIDER_MAPPINGS}.provider_instance IN :album_artist_providers"
             )
             query_params["album_artist_providers"] = provider_instances
+        # without (up to date) table statistics sqlite checks every album against each
+        # artist, so the index on the artist id is forced
         return (
             f"EXISTS(SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} "
+            f"INDEXED BY {DB_TABLE_ALBUM_ARTISTS}_artist_id_idx "
             f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} ON {' AND '.join(mapping_conditions)} "
             f"WHERE {DB_TABLE_ALBUM_ARTISTS}.artist_id = {DB_TABLE_ARTISTS}.item_id)"
         )

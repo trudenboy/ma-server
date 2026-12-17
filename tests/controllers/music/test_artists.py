@@ -19,6 +19,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import DB_TABLE_ALBUM_ARTISTS
 from music_assistant.controllers.music.media.artists import ArtistsController
 
 from .helpers import create_album, create_track

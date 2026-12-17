@@ -38,6 +38,7 @@ from music_assistant.providers.sendspin.bridge_role import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from aiosendspin.server.client import SendspinClient
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.helpers.dsp import ComplexFilter
@@ -94,12 +95,20 @@ _PRODUCER_BUFFER_LIMIT_US = 30_000_000
 _REALTIME_START_LEAD_US = 5_000_000
 _REALTIME_LEAD_HOLD_US = 300_000_000
 _REALTIME_LEAD_RAMP_US = 600_000_000
+# The session always reads such a source this much further ahead than the push stream schedules
+# new audio. A stall of the source, such as the cold start of its next track, may last this long
+# before the push stream moves the play timeline on, which every player hears as a gap.
+_REALTIME_LEAD_HEADROOM_US = 2_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
 _START_QUEUE_US = 500_000
-# Commits from the start of a stream in which a moved play timeline is logged.
+# Commits from the start of a stream in which a moved play timeline is a debug line. A later
+# move is a gap on every player, so it is a warning.
 _START_LOG_COMMITS = 20
+# The least time between two warnings about a moved play timeline, so a producer that lags all
+# the time does not fill the log. A warning counts the moves since the one before it.
+_MOVE_WARNING_INTERVAL_US = 60_000_000
 # How long the session waits, after its audio played out, for a next item the queue still names.
 _LATE_HANDOVER_TIMEOUT_S = 10
 # How long before its audio plays out a session stops waiting for an item added after its last
@@ -366,6 +375,53 @@ class _MemberPipeline:
     push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
+class _TimelineMoveWarnings:
+    """Warn about the moves of a stream's play timeline, at most once a minute."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """
+        Initialize the warnings for one stream.
+
+        :param logger: The logger of the player that plays the stream.
+        """
+        self._logger = logger
+        self._moves = 0
+        self._moved_us = 0
+        self._lead_us = 0
+        self._last_warning_us: int | None = None
+
+    def add(self, moved_us: int, lead_us: int, now_us: int) -> None:
+        """
+        Count a move, and warn about the moves since the last warning once that is long enough ago.
+
+        :param moved_us: How far the play timeline moved.
+        :param lead_us: How far ahead of now the audio after the move is scheduled.
+        :param now_us: The time of the move on the clock of the push stream.
+        """
+        self._moves += 1
+        self._moved_us += moved_us
+        self._lead_us = lead_us
+        if (
+            self._last_warning_us is None
+            or now_us - self._last_warning_us >= _MOVE_WARNING_INTERVAL_US
+        ):
+            self.flush()
+            self._last_warning_us = now_us
+
+    def flush(self) -> None:
+        """Warn about the moves that no warning reported yet."""
+        if not self._moves:
+            return
+        self._logger.warning(
+            "Play timeline moved %d time(s), %+.1f ms in all: the audio came later than the "
+            "%.1f ms ahead the players need it, so they all played a gap",
+            self._moves,
+            self._moved_us / 1000,
+            self._lead_us / 1000,
+        )
+        self._moves = self._moved_us = 0
+
+
 class SendspinPlaybackSession:
     """
     Coordinates playback for a Sendspin player group leader.
@@ -621,8 +677,8 @@ class SendspinPlaybackSession:
 
         :param reason: Why the task is being cancelled, for logging and the cancel message.
         :param keep_stream: Keep the stream active for a track change and only have clients
-            clear their buffers. Ignored while legacy clients are allowed, since they might
-            mishandle stream/clear.
+            clear their buffers. Unencrypted clients and clients on a wire from before Sendspin
+            spec #177 get their stream ended instead.
         """
         task = self.playback_task
         if task is None:
@@ -631,9 +687,6 @@ class SendspinPlaybackSession:
             if self.playback_task is task:
                 self.playback_task = None
             return
-        provider = cast("SendspinProvider", self.player.provider)
-        if provider.server_api.allow_noncompliant_clients:
-            keep_stream = False
         self.player.logger.debug("Cancelling playback task (%s)", reason)
         self._cancel_requested = True
         task.cancel(msg=reason)
@@ -1275,6 +1328,7 @@ class SendspinPlaybackSession:
                             max(
                                 _realtime_send_ahead_us(push_stream.now_us() - realtime_since_us),
                                 self._announcement_lead_us(),
+                                self._scheduled_lead_us() + _REALTIME_LEAD_HEADROOM_US,
                             )
                         )
                 completed = True
@@ -1649,23 +1703,25 @@ class SendspinPlaybackSession:
                 if commit_count == 1:
                     first_lead_us = lead_us
                 elif (
-                    commit_count <= _START_LOG_COMMITS
-                    and previous_timeline_start_us is not None
+                    previous_timeline_start_us is not None
                     # anything smaller is rounding
-                    and abs(timeline_start_us - previous_timeline_start_us) >= 1_000
+                    and abs(moved_us := timeline_start_us - previous_timeline_start_us) >= 1_000
                 ):
-                    self.player.logger.debug(
-                        "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
-                        "before it and what follows it took %.1f ms, then getting the audio "
-                        "of this one ready %.1f ms; scheduled %.1f ms ahead, the first commit "
-                        "%.1f ms",
-                        (timeline_start_us - previous_timeline_start_us) / 1000,
-                        commit_count,
-                        (waiting_since_us - previous_commit_called_us) / 1000,
-                        (commit_called_us - waiting_since_us) / 1000,
-                        lead_us / 1000,
-                        first_lead_us / 1000,
-                    )
+                    if commit_count <= _START_LOG_COMMITS:
+                        self.player.logger.debug(
+                            "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
+                            "before it and what follows it took %.1f ms, then getting the audio "
+                            "of this one ready %.1f ms; scheduled %.1f ms ahead, the first "
+                            "commit %.1f ms",
+                            moved_us / 1000,
+                            commit_count,
+                            (waiting_since_us - previous_commit_called_us) / 1000,
+                            (commit_called_us - waiting_since_us) / 1000,
+                            lead_us / 1000,
+                            first_lead_us / 1000,
+                        )
+                    else:
+                        timeline_moves.add(moved_us, lead_us, commit_now_us)
                 previous_timeline_start_us = timeline_start_us
                 previous_commit_called_us = commit_called_us
                 await _report_timeline(anchor_us, commit_now_us)
@@ -1681,8 +1737,11 @@ class SendspinPlaybackSession:
                         self.player._attr_elapsed_time_last_updated = time.time()
                         self.player.update_state()
 
+        timeline_moves = _TimelineMoveWarnings(self.player.logger)
         commit_task = asyncio.create_task(_commit_pending_chunks())
         self._attach_task_exception_logger(commit_task, "commit_pending_chunks")
+        # however the stream ends, the moves since the last warning are reported too
+        commit_task.add_done_callback(lambda _task: timeline_moves.flush())
         producer_stopped_cleanly = False
         try:
             item_media: PlayerMedia | None = media
@@ -2530,21 +2589,12 @@ class SendspinPlaybackSession:
 
     def _announcement_lead_us(self) -> int:
         """Return how far ahead of now the players need audio that replaces what they were sent."""
-        return max(
-            (
-                max(
-                    role.get_min_buffer_us(),
-                    role.get_required_lead_time_us(),
-                    # closer than this, a bridged player plays on what it was handed
-                    role.get_replace_lead_us() if isinstance(role, BridgePlayerRole) else 0,
-                )
-                + role.get_output_delay_us()
-                for client in self.player.api.group.clients
-                for role in client.active_roles
-                if role.get_audio_requirements() is not None
-            ),
-            default=0,
-        )
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=True)
+
+    def _scheduled_lead_us(self) -> int:
+        """Return how far ahead of now the push stream schedules new audio of a buffered source."""
+        # PushStream moves the play timeline on when audio comes later than this
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=False)
 
     # -- Push stream -----------------------------------------------------------
 
@@ -2554,30 +2604,29 @@ class SendspinPlaybackSession:
 
     async def _wait_for_buffer_drain(self) -> None:
         """
-        Wait for clients to finish playing buffered audio.
+        Wait until every player of the group has handed the committed audio to its output.
 
         Called before stopping the push stream on natural EOF to prevent
         stream/end from clearing client buffers while audio is still playing.
-
-        Uses the push stream's public backpressure API with a zero buffer
-        target to sleep until the clock catches up with all committed audio.
-        Each internal sleep is capped at 1 second, so we loop until drained.
 
         Raises asyncio.CancelledError if a new playback request interrupts.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
             return
+        async with self._state_lock:
+            if not self._history:
+                return
+            committed_end_us = self._history[-1].start_time_us + self._history[-1].duration_us
         self.player.logger.debug("Waiting for client buffer drain before stream/end")
-        # Safety timeout: never wait longer than the max buffer depth.
-        deadline = time.monotonic() + (_PRODUCER_BUFFER_LIMIT_US / 1_000_000)
-        while time.monotonic() < deadline:
-            t0 = time.monotonic()
-            await ps.sleep_to_limit_buffer(0)
-            # sleep_to_limit_buffer returns immediately when the clock has
-            # caught up with all committed audio (nothing left to drain).
-            if time.monotonic() - t0 < 0.05:
+        # A player hands each chunk to its output early by its output delay,
+        # so the player with the smallest delay is the last to finish.
+        while output_delays_us := _players_output_delays_us(self.player.api.group.clients):
+            remaining_us = committed_end_us - min(output_delays_us) - ps.now_us()
+            if remaining_us <= 0:
                 break
+            # Wake every second to read the delays again, since players can leave or change them.
+            await asyncio.sleep(min(remaining_us, 1_000_000) / 1_000_000)
         self.player.logger.debug("Client buffer drain complete")
 
     def _stop_push_stream(
@@ -2588,7 +2637,8 @@ class SendspinPlaybackSession:
 
         :param snapshot_progress: Freeze the group's playback progress first. Pass this
             only for a natural end of stream, never for one being superseded.
-        :param keep_stream: Clear buffered audio without ending the client stream.
+        :param keep_stream: Clear buffered audio without ending the client stream, apart from
+            unencrypted clients and clients on a wire from before Sendspin spec #177.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
@@ -2598,7 +2648,19 @@ class SendspinPlaybackSession:
             # it is down the freeze can just re-emit the last anchor that was pushed.
             metadata_role.freeze_progress()
         if keep_stream:
-            ps.clear()
+            server_api = cast("SendspinProvider", self.player.provider).server_api
+            # Unencrypted and pre-spec-#177 clients predate reliable stream/clear handling.
+            # All server clients are checked, since the stream stays with its group when its
+            # leader leaves.
+            ps.clear(
+                end_roles={
+                    role
+                    for client in server_api.clients
+                    if (connection := client.connection) is not None
+                    and connection.uses_pre_spec_177_wire
+                    for role in client.active_roles
+                }
+            )
         ps.stop(keep_stream=keep_stream)
 
     async def _reset_session_state(self) -> None:

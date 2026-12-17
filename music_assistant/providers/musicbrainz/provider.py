@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
@@ -33,6 +34,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.media_items.metadata import LifeSpan
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.compare import (
     compare_album_name,
@@ -45,7 +47,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.helpers.uri import canonical_mapping_url
+from music_assistant.helpers.uri import canonical_mapping_url, share_url_provider
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.metadata_provider import MetadataProvider
 
@@ -53,6 +55,8 @@ from .api_client import AggregateMissError, MusicBrainzAPIClient, url_relation_i
 from .constants import (
     DISCOGRAPHY_MAX_PAGES,
     DISCOGRAPHY_PRIMARY_TYPES,
+    DISCOGRAPHY_RELEASE_GROUP_STATUS,
+    DISCOGRAPHY_RELEASE_MAX_PAGES,
     LUCENE_SPECIAL,
     MAX_BARCODE_DETAIL_FETCHES,
     MAX_NAME_SEARCH_DETAIL_FETCHES,
@@ -81,6 +85,7 @@ from .models import (
     MusicBrainzRelation,
     MusicBrainzRelease,
     MusicBrainzReleaseGroup,
+    MusicBrainzReleaseLinks,
     MusicBrainzTag,
     MusicBrainzTrack,
     release_year,
@@ -88,7 +93,7 @@ from .models import (
 from .recommendations import MusicBrainzRecommendationManager
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.media_items import (
@@ -407,7 +412,12 @@ class MusicbrainzProvider(MetadataProvider):
 
     @asynccontextmanager
     async def aggregate_answer(
-        self, kind: MediaType, evidence: AggregateEvidence, *, aggregate_only: bool = False
+        self,
+        kind: MediaType,
+        evidence: AggregateEvidence,
+        *,
+        aggregate_only: bool = False,
+        group_listing: bool = True,
     ) -> AsyncGenerator[None]:
         """
         Answer the MusicBrainz requests within the block from the provider proxy's aggregate.
@@ -421,6 +431,8 @@ class MusicbrainzProvider(MetadataProvider):
         :param evidence: The item's identifiers, see :meth:`aggregate_evidence`.
         :param aggregate_only: Raise AggregateMissError for a request neither the aggregate
             nor MA's own cache answers, instead of asking MusicBrainz.
+        :param group_listing: Whether an album's aggregate includes the first page of its release
+            group's releases.
         """
         if not self.mass.provider_proxy.active:
             if aggregate_only:
@@ -430,7 +442,11 @@ class MusicbrainzProvider(MetadataProvider):
                 yield
             return
         async with self._api_client.aggregate_scope(
-            kind, evidence, self._linked_service_domains(), aggregate_only
+            kind,
+            evidence,
+            self._linked_service_domains(),
+            aggregate_only,
+            group_listing=group_listing,
         ):
             yield
 
@@ -801,6 +817,10 @@ class MusicbrainzProvider(MetadataProvider):
         """
         Get the discography of a MusicBrainz artist: the albums, EPs and singles credited to it.
 
+        Release groups that only hold bootleg or promotional releases are left out, and so are
+        the ones typed as anything but a compilation, soundtrack or live release (a remix,
+        demo or mixtape, for instance).
+
         :param artist_mbid: MusicBrainz artist id.
         :return: The artist's release groups, the most recently released first and undated
             ones last. A catalog-sized discography is cut off after a thousand groups.
@@ -812,6 +832,7 @@ class MusicbrainzProvider(MetadataProvider):
                 artist=artist_mbid,
                 limit=str(RELEASE_GROUP_BROWSE_LIMIT),
                 offset=str(page * RELEASE_GROUP_BROWSE_LIMIT),
+                **{"release-group-status": DISCOGRAPHY_RELEASE_GROUP_STATUS},
             )
             if not result or not (listing := result.get("release-groups")):
                 break
@@ -824,7 +845,10 @@ class MusicbrainzProvider(MetadataProvider):
                         "Skipping malformed release group %s: %s", entry.get("id"), err
                     )
                     continue
-                if release_group.primary_type in DISCOGRAPHY_PRIMARY_TYPES:
+                if release_group.primary_type in DISCOGRAPHY_PRIMARY_TYPES and all(
+                    secondary_type in SECONDARY_TYPE_MAPPING
+                    for secondary_type in release_group.secondary_types or []
+                ):
                     release_groups.append(release_group)
             offset = result.get("release-group-offset", page * RELEASE_GROUP_BROWSE_LIMIT)
             if offset + len(listing) >= result.get("release-group-count", 0):
@@ -832,6 +856,55 @@ class MusicbrainzProvider(MetadataProvider):
         # a date sorts after the empty string, so undated groups end up last
         release_groups.sort(key=lambda group: group.first_release_date or "", reverse=True)
         return release_groups
+
+    @use_cache(86400 * 7)  # a discography picks up new releases within a week
+    async def browse_release_links_by_artist(
+        self, artist_mbid: str
+    ) -> list[MusicBrainzReleaseLinks]:
+        """
+        Get the official releases credited to a MusicBrainz artist that link to a music service.
+
+        Results are cached for 7 days.
+
+        :param artist_mbid: MusicBrainz artist id.
+        :return: Those releases with their links. Of a much released artist, only the first
+            hundred releases added to MusicBrainz and the most recently added ones are browsed,
+            a thousand in all.
+        """
+
+        def request_page(page: int) -> Awaitable[Any]:
+            # each page is used once, to build the cached result
+            return self._api_client.fetch_data(
+                "release",
+                artist=artist_mbid,
+                status="official",
+                inc="url-rels+media+release-groups",
+                limit=str(RELEASE_GROUP_BROWSE_LIMIT),
+                offset=str(page * RELEASE_GROUP_BROWSE_LIMIT),
+            )
+
+        result = await request_page(0)
+        if not result or not (first_page := result.get("releases")):
+            return []
+        page_count = math.ceil(result.get("release-count", 0) / RELEASE_GROUP_BROWSE_LIMIT)
+        # MusicBrainz lists the releases in the order they were added; past the cap the most
+        # recent ones are browsed, as they carry most of the links to the streaming services
+        later_pages = range(max(1, page_count - DISCOGRAPHY_RELEASE_MAX_PAGES + 1), page_count)
+        listing: list[dict[str, Any]] = list(first_page)
+        for page_result in await asyncio.gather(*(request_page(page) for page in later_pages)):
+            listing.extend((page_result or {}).get("releases") or [])
+        linked: list[MusicBrainzReleaseLinks] = []
+        for entry in listing:
+            # a much released artist has a thousand releases to parse
+            await asyncio.sleep(0)
+            try:
+                release = MusicBrainzBarcodeRelease.from_raw(entry)
+            except (MissingField, InvalidFieldValue) as err:
+                self.logger.debug("Skipping malformed release %s: %s", entry.get("id"), err)
+                continue
+            if (links := release_links(release)).urls:
+                linked.append(links)
+        return linked
 
     async def get_releasegroup_details(self, releasegroup_id: str) -> MusicBrainzReleaseGroup:
         """Get ReleaseGroup details by providing a MusicBrainz ReleaseGroup id."""
@@ -1257,10 +1330,15 @@ class MusicbrainzProvider(MetadataProvider):
         # regional variants of one product share its barcode; the official worldwide
         # digital one is the edition the streaming services carry
         candidates.sort(key=_edition_rank)
+        # a release group holds the editions of one album, so a barcode found in only one
+        # names the album and needs just its title or one of its artists to confirm it,
+        # while a barcode shared by different albums needs the title and first artist
+        one_album = len({candidate.release_group.id for candidate in candidates}) == 1
+        matches = _shares_title_or_artist if one_album else release_matches_album
         for candidate in candidates[:MAX_BARCODE_DETAIL_FETCHES]:
             with suppress(InvalidDataError):
                 release = await self.get_release_details(candidate.id)
-                if release_matches_album(release, album):
+                if matches(release, album):
                     return release
         return None
 
@@ -1459,6 +1537,26 @@ def relation_urls(relations: Iterable[MusicBrainzRelation] | None) -> list[str]:
     return urls
 
 
+def release_links(release: MusicBrainzBarcodeRelease) -> MusicBrainzReleaseLinks:
+    """
+    Return a release's links to albums on the music services, with what ranks its edition.
+
+    :param release: The release as a barcode search or a release browse lists it.
+    """
+    return MusicBrainzReleaseLinks(
+        id=release.id,
+        release_group_id=release.release_group.id,
+        digital=is_digital_release(release),
+        country=release.country,
+        date=release.date,
+        urls=[
+            url
+            for url in relation_urls(release.relations)
+            if share_url_provider(url, MediaType.ALBUM)
+        ],
+    )
+
+
 def artist_type_and_life_span(
     details: MusicBrainzArtist,
 ) -> tuple[ArtistEntityType | None, LifeSpan | None]:
@@ -1579,6 +1677,16 @@ def _matching_artist_credit(
                 if compare_strings(alias.name, artist_name, strict):
                     return artist_credit.artist
     return None
+
+
+def _shares_title_or_artist(release: MusicBrainzRelease, album: Album) -> bool:
+    """Return whether a release has the album's title or credits any of its artists."""
+    if compare_album_name(release.title, album.name):
+        return True
+    return any(
+        _matching_artist_credit(release.artist_credit or [], artist.name)
+        for artist in album.artists
+    )
 
 
 def _artist_names_match(mb_artist: MusicBrainzArtist, artist_name: str) -> bool:

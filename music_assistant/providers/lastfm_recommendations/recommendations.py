@@ -470,6 +470,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(similar_artists[:TARGET_ITEM_COUNT]),
                     subtitle=f"Based on your top {len(top_artists)} artists",
                     icon="mdi-account-music-outline",
+                    enabled_by_default=True,
                 )
 
         top_tracks = self._rank_seed_tracks(recent_plays)[:TOP_TRACKS_LIMIT]
@@ -487,6 +488,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(similar_tracks[:TARGET_ITEM_COUNT]),
                     subtitle=f"Based on your top {len(top_tracks)} tracks",
                     icon="mdi-music-note-outline",
+                    enabled_by_default=True,
                 )
 
     async def _get_global_recommendations(self) -> AsyncIterator[RecommendationFolder]:
@@ -512,6 +514,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(top_artists),
                     subtitle="Most popular artists worldwide",
                     icon="mdi-chart-line",
+                    enabled_by_default=True,
                 )
 
         top_tracks_raw = await self.api.get_chart_top_tracks(limit=RESOLUTION_BUFFER_SMALL)
@@ -531,6 +534,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(top_tracks),
                     subtitle="Most popular tracks worldwide",
                     icon="mdi-chart-box",
+                    enabled_by_default=True,
                 )
 
     async def _get_genre_based_recommendations(self) -> AsyncIterator[RecommendationFolder]:
@@ -585,6 +589,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(genre_artists),
                     subtitle="Top artists in your top genres",
                     icon="mdi-account-music",
+                    enabled_by_default=True,
                 )
 
         genre_albums_raw = await self.api.get_tag_top_albums(
@@ -621,6 +626,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(genre_albums),
                     subtitle="Top albums in your top genres",
                     icon="mdi-album",
+                    enabled_by_default=True,
                 )
 
         genre_tracks_raw = await self.api.get_tag_top_tracks(
@@ -657,6 +663,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(genre_tracks),
                     subtitle="Top tracks in your top genres",
                     icon="mdi-music",
+                    enabled_by_default=True,
                 )
 
     async def _get_top_genres(self) -> list[str]:
@@ -753,6 +760,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(geo_artists),
                     subtitle=f"Most popular artists in {country}",
                     icon="mdi-earth",
+                    enabled_by_default=True,
                 )
 
         geo_tracks_raw = await self.api.get_geo_top_tracks(country, limit=RESOLUTION_BUFFER_SMALL)
@@ -773,6 +781,7 @@ class LastFMRecommendationManager:
                     items=UniqueList(geo_tracks),
                     subtitle=f"Most popular tracks in {country}",
                     icon="mdi-earth",
+                    enabled_by_default=True,
                 )
 
     async def _get_recent_play_seeds(self) -> list[_SeedTrack]:

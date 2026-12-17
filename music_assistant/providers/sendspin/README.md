@@ -220,11 +220,18 @@ player through a stall of its network. A source that hands its audio over just-i
 little faster than it plays, and on a queue that crossfades the streams controller holds the
 end of such a track back for the fade out of what that source delivered beyond what the
 session read of it. So on such a queue, for a track from such a source the session starts with
-a send-ahead of 5 seconds (or more when its players need more) for the first 5 minutes it
-streams that track, which then grows evenly to the 30 seconds over the next 10 minutes. The
-source gets ahead of the session, and the first track changes fade the way they do on a player
-that reads at play time. On a queue that does not crossfade, the session sends 30 seconds
-ahead of every source.
+a send-ahead of 5 seconds for the first 5 minutes it streams that track, which then grows
+evenly to the 30 seconds over the next 10 minutes. The source gets ahead of the session, and
+the first track changes fade the way they do on a player that reads at play time. On a queue
+that does not crossfade, the session sends 30 seconds ahead of every source.
+
+The push stream schedules new audio at least the lead its players need ahead of now (the
+longest required lead time or minimum buffer of a member, such as a bridge that starts its
+device), and moves the play timeline of every player on when audio comes later than that. All
+players then play a gap, in sync. So the send-ahead of a just-in-time source is always at
+least 2 seconds more than that lead: the source may stall that long, as it does at the cold
+start of its next track, without a gap. A move of the play timeline after the start of a
+stream is logged as a warning, at most once a minute.
 
 ## Announcements
 
@@ -346,7 +353,9 @@ External players are registered programmatically via `server_api.register_extern
 3. The Sendspin provider creates a `SendspinPlayer` for this client, with the id of the bridged protocol as its underlying protocol
 4. That Sendspin protocol is a derived audio protocol: it attaches to the player of the protocol it rides on, also while that protocol is away (through the player its record names), and is an available output only while that protocol is attached
 
-A client whose record says it rides on another protocol is that bridge again when it connects before its bridge is set up, as the Sendspin Cast receiver app does after a restart: it is no browser player of its own then, although it reports as one.
+A client whose record says it rides on another protocol is that bridge again when it connects before its bridge is set up, as the Sendspin Cast receiver app before sendspin-js 6 did after a restart: it is no browser player of its own then, although it reports as one.
+
+The Sendspin Cast receiver app on sendspin-js 6 connects encrypted under its own key, which it creates on each launch, and cannot take the bridge client id. The Chromecast bridge asks the app for that key and its pairing token after each launch and when it finds the app running, and hands both to `bind_bridge_receiver`. It takes over an app it finds running only when the app reports the key stored for it, so an app another server launched is left alone until this server launches its own. The provider binds the key to the bridge client in aiosendspin (`bind_external_player_key`), so the app's connections are that client, and pairs the app with its token as soon as it connects (`BridgeReceiverAutoPairer`), so it plays with "Allow older Sendspin devices and apps" off. The pairing record stays under the key, which the provider stores with the output (`bridge_receiver_key`): a new key drops the record of the one before, also after a restart, and the record goes when the bridge is removed for good. The bridge reports the app ready only once its connection is paired.
 
 The bridge managers (`SendspinBridgeManagerBase` in `bridge_manager.py`, subclassed by the AirPlay, squeezelite and Chromecast bridges) keep a bridge for the protocol that carries the Sendspin output of its player, for as long as that protocol is attached and the output is switched on. The interface they offer the bridged providers takes the protocol id of the bridged protocol.
 
@@ -354,7 +363,7 @@ A player has one Sendspin output, however many of its protocols can be bridged: 
 
 A device has one output also while its protocols sit on two players: a bridge gets no output of its own while another player has the client id it would register under, in either form of the MAC address of the device, as a stored output or as the client of its bridge. It takes the id once that player lets go of it, such as when that player is removed for good. A player removed while none of its protocols is loaded (its device away since the start) wakes nobody: the other player takes the id at its next evaluation, such as when one of its protocols reconnects. Two players that each have an output of the device stored keep both; whichever bridge registers first has the device while it holds the client, and the other waits for it. Unlinking the protocol that carries the output from its player moves the record along, as every protocol riding on it moves.
 
-Which protocol carries the output is decided in one place (`select_carrier`): the first in `BRIDGE_ORDER` (squeezelite, AirPlay, Chromecast) that holds it. A protocol the user has switched on holds the output when its manager says it qualifies while it is attached, and when it is the stored carrier while it is away or its provider still loads. So a speaker that is merely off keeps its place, while a protocol the user switched off, or whose provider is disabled, lets the next one take the output over. A protocol that never carried the output holds no place while it is away, because whether it qualifies is only known with its device there.
+Which protocol carries the output is decided in one place (`select_carrier`): the one that holds it with the best (lowest) `bridge_priority`, which each `SendspinBridgeManagerBase` subclass declares (squeezelite 10, AirPlay 20, Chromecast 30, 100 when a manager declares none). A protocol whose provider still loads comes first, as its priority is only known once its provider is loaded. A protocol the user has switched on holds the output when its manager says it qualifies while it is attached, and when it is the stored carrier while it is away or its provider still loads. So a speaker that is merely off keeps its place, while a protocol the user switched off, or whose provider is disabled, lets the next one take the output over. A protocol that never carried the output holds no place while it is away, because whether it qualifies is only known with its device there.
 
 A hand-over never removes or creates the record. Under a lock per player, one step without a suspension lets the record follow its carrier (the carrier it names, the static delay of that carrier and what Chromecast asks for, below); then the bridge of the carrier before stops and the bridge of the new one registers under the same client id. The static delay is kept per carrier: the delay set for the carrier before is put aside in the record (`sendspin_bridge_static_delays`, by protocol id), and the one set while the new carrier had the output before comes back; without one, the default of the new bridge applies.
 
@@ -475,7 +484,8 @@ their channels in order.
   group also while the set is alone in it. The switch of a speaker in its set moves the whole
   set, and in the group of another player the set follows that player as a member.
 - One volume: a level set on the set goes to every speaker, and a level a speaker reports itself
-  goes to the others. A speaker that reports back a level the set sent changes nothing.
+  goes to the others. A speaker that reports back a level the set sent changes nothing. A speaker
+  reports its volume and mute together, so the one it repeats unchanged changes nothing either.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it
   (`players/remove_multi_channel_speaker`, by its number), as long as the speakers make up a
   layout: a subwoofer goes into a stereo pair and out again. Adding takes the speaker as combining

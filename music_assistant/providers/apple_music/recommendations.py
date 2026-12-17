@@ -156,6 +156,7 @@ class AppleMusicRecommendationManager:
                     item_id=_slugify_title(title),
                     provider=self.provider.instance_id,
                     name=title,
+                    enabled_by_default=len(folders) < _DEFAULT_ENABLED_SECTIONS,
                 )
             folders[title].items.append(playlist)
         return list(folders.values())

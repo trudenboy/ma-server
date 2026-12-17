@@ -52,7 +52,9 @@ from .constants import (
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
+    AIRPLAY_VOLUME_DB_PER_POINT,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
+    AIRPLAY_VOLUME_MUTE,
     BASE_PLAYER_FEATURES,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_AIRPLAY_PROTOCOL,
@@ -112,7 +114,7 @@ if TYPE_CHECKING:
     from .stream import AirPlayStream
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
-_DOCKER_SUBNET = ipaddress.ip_network("172.16.0.0/12")
+_DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
 
 
 class AirPlayPlayer(PlayerProtocol):
@@ -1015,7 +1017,10 @@ class AirPlayPlayer(PlayerProtocol):
                     for endpoint in child_player_to_add.endpoints:
                         if endpoint not in stream_session.sync_clients:
                             await stream_session.add_client(endpoint)
-                elif active_output not in (None, "native", self.protocol_id):
+                            if endpoint not in stream_session.sync_clients:
+                                # a set plays on all of its speakers or not at all
+                                break
+                elif active_output not in (None, OUTPUT_PROTOCOL_NATIVE, self.protocol_id):
                     # Members can only be attached to this player's own stream session, which
                     # does not exist while it renders through one of its output protocols.
                     self.logger.warning(
@@ -1470,17 +1475,6 @@ class AirPlayPlayer(PlayerProtocol):
             if endpoint.stream and endpoint.stream.running:
                 await endpoint.stream.send_cli_command(command)
 
-    def _control_routes_to_self(self, control: str) -> bool:
-        """Return True if the given (resolved) control of the player routes to this protocol."""
-        if (player := self.player) is None:
-            return False
-        if (control_protocol := player.get_control_protocol(control)) is None:
-            return False
-        if control_protocol is self:
-            return True
-        # bridge protocols riding on this one (e.g. Sendspin-over-AirPlay) forward to us
-        return control_protocol.underlying_protocol_id == self.protocol_id
-
     def _sync_bridge_volume(self) -> None:
         """Hand the volume and mute this protocol reports to its Sendspin bridge, if any."""
         cast("AirPlayProvider", self.provider).bridge_manager.sync_volume(self.protocol_id)
@@ -1509,6 +1503,14 @@ class AirPlayPlayer(PlayerProtocol):
         Adapted from pyatv.protocols.airplay.utils.get_pairing_requirement.
         """
         return bool(self._get_flags() & (LEGACY_PAIRING_BIT | PIN_REQUIRED))
+
+    def _announces_password(self) -> bool:
+        """Return if the device itself announces password protection."""
+        if self._get_flags() & PASSWORD_BIT:
+            return True
+        if raop_info := self.raop_discovery_info:
+            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
+        return False
 
     def _get_credentials_key(self, protocol: StreamingProtocol) -> str:
         """Get the config key for credentials for given protocol."""
@@ -1595,9 +1597,12 @@ class AirPlayPlayer(PlayerProtocol):
         :param collected: The values collected so far; updated in place.
         :return: Whether the device password was collected as part of the pairing.
         """
-        pin_pairing = self._requires_pin_pairing()
         # a password only replaces PIN pairing on the native AirPlay 2 flow
         password_pairing = self.password_required and self.protocol == StreamingProtocol.AIRPLAY2
+        # a Mac that requires a password also announces PIN pairing, but pairs with its password
+        pin_pairing = self._requires_pin_pairing() and not (
+            password_pairing and self._announces_password()
+        )
         if not (pin_pairing or password_pairing):
             for cred_key in (CONF_AIRPLAY_CREDENTIALS, CONF_RAOP_CREDENTIALS):
                 if self.get_setup_value(cred_key) is not None:
@@ -1925,6 +1930,9 @@ class AirPlayPlayer(PlayerProtocol):
                 if heal_session is not None:
                     for endpoint in self.endpoints:
                         await heal_session.add_client(endpoint)
+                        if endpoint not in heal_session.sync_clients:
+                            # a set plays on all of its speakers or not at all
+                            break
                 else:
                     # Join through the target's own set_members: both ends are
                     # players of this provider, so the join never needs the

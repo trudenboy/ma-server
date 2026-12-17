@@ -734,7 +734,9 @@ def test_queue_change_only_reaches_the_speakers_playing_it() -> None:
     assert provider._pending_refresh_tasks == {_refresh_task_id("playing")}
 
 
-def _error_report(report_type: str = "update", report_id: str = "report-1") -> dict[str, object]:
+def _error_report(
+    report_type: str = "update", report_id: str = "report-1", played_ms: int = 4848
+) -> dict[str, object]:
     """
     Build the report a speaker sends when it gives up on an item.
 
@@ -748,7 +750,7 @@ def _error_report(report_type: str = "update", report_id: str = "report-1") -> d
         "id": "track0@3",
         "type": report_type,
         "positionMillisAtSegmentStart": 0,
-        "durationPlayedMillis": 4848,
+        "durationPlayedMillis": played_ms,
         "timeSincePlaybackMillis": 215,
     }
 

@@ -317,11 +317,37 @@ def sort_tracks(tracks: list[_SortableT], sort_by: str) -> list[_SortableT]:
     return list(tracks)
 
 
+def get_playback_speed(queue_item: QueueItem | None) -> float:
+    """Return the playback_speed of a queue item (1.0 if unset or no item)."""
+    if queue_item is None:
+        return 1.0
+    return float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+
+
 def get_current_playback_speed(queue: PlayerQueue) -> float:
     """Return the playback_speed of the queue's current item (1.0 if unset)."""
-    if queue.current_item is None:
-        return 1.0
-    return float(queue.current_item.extra_attributes.get("playback_speed") or 1.0)
+    return get_playback_speed(queue.current_item)
+
+
+def is_running_low(queue: PlayerQueue) -> bool:
+    """Return True when the queue has few items left from its current item onward."""
+    return (
+        queue.current_index is not None and (queue.items - queue.current_index) < RUNNING_LOW_ITEMS
+    )
+
+
+def first_autoplay_index(items: list[QueueItem], start: int) -> int:
+    """
+    Return the index of the first item Autoplay added, from the given index on.
+
+    :param items: The queue's items.
+    :param start: The first index to look at.
+    :return: That index, or the number of items when no such item follows.
+    """
+    return next(
+        (index for index in range(start, len(items)) if items[index].added_by_autoplay),
+        len(items),
+    )
 
 
 def committed_index(queue: PlayerQueue) -> int | None:

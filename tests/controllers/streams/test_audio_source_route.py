@@ -49,8 +49,10 @@ class _SessionStore(AudioSourceMixin):
     """Real session bookkeeping for the mocked player controller."""
 
     def __init__(self) -> None:
-        self._source_sessions: dict[str, AudioSourceSession] = {}
         self.mass = MagicMock()
+        # the sessions reach this stand-in as the players controller
+        self.mass.players = self
+        self.audio_sources = AudioSourceSessions(self.mass)
         self.logger = MagicMock()
         self.updated_players: list[str] = []
 
@@ -700,7 +702,7 @@ async def test_a_session_already_superseded_is_not_released() -> None:
 
     async def supersede_session(*_args: Any) -> None:
         # another selection landed on the player while this request was setting up
-        store._source_sessions[OWNER_ID] = _session()
+        store.audio_sources._source_sessions[OWNER_ID] = _session()
 
     provider.on_source_selected = AsyncMock(side_effect=supersede_session)
 
@@ -827,7 +829,7 @@ async def test_the_pcm_claim_evicts_the_other_player() -> None:
     session = _session()
     session.streamdetails = MagicMock()
     ctrl, _provider, _player, store = _controller(session)
-    store._source_sessions["old_player"] = _session("old_player")
+    store.audio_sources._source_sessions["old_player"] = _session("old_player")
     ctrl.audio = MagicMock()
 
     async def chunks() -> AsyncGenerator[bytes]:
@@ -837,7 +839,7 @@ async def test_the_pcm_claim_evicts_the_other_player() -> None:
     stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
 
     assert await anext(stream) == b"first"
-    assert store.get_audio_source_session("old_player") is None
+    assert store.audio_sources.get("old_player") is None
     assert store.updated_players == ["old_player"]
 
     with pytest.raises(StopAsyncIteration):

@@ -126,6 +126,7 @@ class FFMpeg(AsyncProcess):
         pass_fds: tuple[int, ...] = (),
         verify_ssl: bool = True,
         log_line_handler: Callable[[str], bool] | None = None,
+        buffer_stdin: bool = True,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -180,6 +181,7 @@ class FFMpeg(AsyncProcess):
             stdout=stdout,
             stderr=True,
             pass_fds=pass_fds,
+            buffer_stdin=buffer_stdin,
         )
         self.logger = LOGGER
 
