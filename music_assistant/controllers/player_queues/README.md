@@ -56,7 +56,8 @@ and the targets for playback, and coordinates with several sibling controllers:
   controller drives the player (stop/pause/play/enqueue-next, grouping/ungrouping, active-queue
   lookup) and serializes transport via the player's playback lock. Inbound, the player controller
   calls the queue controller's register/update/elapsed-time/detach/remove hooks, which is how the
-  queue reconciles itself against real player state. The `queue_id` is the `player_id`.
+  queue reconciles itself against real player state. Between the two, ids go through the
+  binding (see Invariants).
 - **Streams Controller (`mass.streams`)** — resolves a `QueueItem`'s stream details when loading
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
@@ -93,10 +94,12 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 
 ## Invariants
 
-- **`queue_id == player_id`.** A `PlayerQueue`'s id is always the id of the player that owns it
-  (a leaf player, a group player, or a sync leader). Every per-queue record on the controller
-  and the cache entries are keyed by this shared id, so provider and transport commands keyed on
-  `queue_id` target the correct player.
+- **Ids cross through the binding.** A `PlayerQueue` belongs to one player (a leaf player, a
+  group player, or a sync leader). Wherever code goes from a queue to its player or back, it maps
+  the id with `queue_id_for(player_id)` or `player_id_for(queue_id)`, so provider and transport
+  commands for a queue target the correct player. The binding returns the id it is given: a
+  queue has its player's id, and every per-queue record on the controller and the cache entries
+  are keyed by that id.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
@@ -490,12 +493,15 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once all of its tracks are on the queue, or
-  once a loaded service the queue's user may play it from no longer finds it (or that user may
-  play it from none); when its fetch fails (its service throttled, unreachable or not loaded) it
-  stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  endless source. Once all of its tracks are on the queue, a finite item added once leaves the
+  sources, while one added more than once starts over, its songs returning after the duplicate
+  gap. A finite item also leaves the sources when it has no tracks (an emptied playlist), or once
+  a loaded service the queue's user may play it from no longer finds it (or that user may play it
+  from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
+  is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
-  (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
+  (`retired_source_items`) and a snapshot or transfer takes them along with its sources. Adding a
+  used-up item again meanwhile counts as adding it more than once.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -616,7 +622,9 @@ music sources the queue's stream may use. A list of such tracks then costs a loo
 track that is reached, never one per track of the list for a single play request. Until it is
 looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`) and seeds no similar-tracks refill; saving the queue as a playlist
-looks it up then.
+looks it up then. A track found by its recording id is stored outside the library under that id
+(see the music controller README), so the queue plays that database row, and a later play of the
+same recording loads it without a lookup.
 
 A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
 region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
@@ -748,7 +756,8 @@ player_queues/
 ├── smart_shuffle.py # SmartShuffle: recency-aware, well-spaced ordering of the upcoming items
 ├── smart_fade_ordering.py # stored-analysis-only local transition ordering shared by queue modes
 ├── managed_pool.py # ManagedPool: bounded dynamic-source pool, topped up + recency-gated, with
-│                   #   finite sources materialized to play through once
+│                   #   finite sources materialized to play through once (or over again when
+│                   #   added more than once)
 ├── media_resolver.py # MediaResolver: resolves source media items (artist/album/genre/playlist/
 │                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, chooses
 │                   #   the source of an album, plus the successor (next episode/book) of an item that
