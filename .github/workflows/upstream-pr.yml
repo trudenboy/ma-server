@@ -20,6 +20,7 @@ on:
           - dlna_receiver
           - fastmcp_server
           - filesystem_yandex_disk
+          - telegram
       version:
         description: "Provider release version (e.g. 1.2.0)"
         required: true
@@ -83,6 +84,7 @@ jobs:
             dlna_receiver) PROVIDER_REPO="trudenboy/ma-provider-dlna-receiver"; PROVIDER_PATH="provider/"; DISPLAY_NAME="DLNA Receiver"; UPSTREAM_SHIP_VERSION="true" ;;
             fastmcp_server) PROVIDER_REPO="trudenboy/ma-provider-mcp"; PROVIDER_PATH="provider/"; DISPLAY_NAME="FastMCP Server"; UPSTREAM_SHIP_VERSION="true" ;;
             filesystem_yandex_disk) PROVIDER_REPO="trudenboy/ma-provider-yandex-disk"; PROVIDER_PATH="provider/"; DISPLAY_NAME="Yandex Disk"; UPSTREAM_SHIP_VERSION="false" ;;
+            telegram) PROVIDER_REPO="trudenboy/ma-provider-telegram"; PROVIDER_PATH="provider/"; DISPLAY_NAME="Telegram"; UPSTREAM_SHIP_VERSION="true" ;;
             *) echo "Unknown domain: ${{ inputs.domain }}"; exit 1 ;;
           esac
           echo "PROVIDER_REPO=$PROVIDER_REPO" >> $GITHUB_ENV
