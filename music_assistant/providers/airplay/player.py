@@ -50,6 +50,7 @@ from .constants import (
     AIRPLAY_HIRES_FORMATS,
     AIRPLAY_HIRES_SAMPLE_RATES,
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
+    AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
     AIRPLAY_VOLUME_DB_PER_POINT,
@@ -115,6 +116,20 @@ if TYPE_CHECKING:
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
 _DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
+
+
+def _native_start_volume_db(domain: str, level: int) -> float:
+    """
+    Return the AirPlay volume (dB) a session starts at for a native level.
+
+    :param domain: Domain of the provider of the native start protocol, a key of
+        AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.
+    :param level: The native level, 0 to 100.
+    """
+    if level <= 0:
+        return AIRPLAY_VOLUME_MUTE
+    points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[domain]
+    return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
 
 class AirPlayPlayer(PlayerProtocol):

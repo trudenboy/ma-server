@@ -394,6 +394,17 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def reads_wav_header(self) -> bool:
+        """
+        Return if the player reads the header of a WAV stream.
+
+        Set this to False for a player that is told the PCM format over its own protocol and
+        plays the header of a WAV stream as audio. Such a player gets uncompressed audio as
+        raw PCM without a header instead, in the format the Content-Type of the stream states.
+        """
+        return True
+
+    @property
     def shows_stream_titles(self) -> bool:
         """
         Return if the player shows the titles sent inside the stream of a radio station.
@@ -1469,6 +1480,17 @@ class PlayerProtocol(ABC):
         if the 'needs_poll' property is True.
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
+
+    async def refresh_volume(self) -> None:  # noqa: B027
+        """
+        Read the level and mute of the device afresh, before another protocol acts on them.
+
+        Called right before an AirPlay session of the same device starts at the level of this
+        protocol, so a protocol that only learns a change made on the device itself (with its
+        remote or its app) at its next poll can read it first. A device that does not answer
+        keeps the level this protocol holds; that is handled here, nothing is raised. The
+        default keeps the level as it is.
+        """
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """

@@ -147,7 +147,7 @@ AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
 # an echo that arrives after the next level was already sent would otherwise be
 # read as the user turning the knob and written straight back to the device.
 AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
-# Providers of the native protocol of devices that can set a level of their own when an
+# Providers of the own protocol of devices that can set a level of their own when an
 # AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
 # 100%). While that native protocol owns the volume, a session to such a device starts
 # at its native level. Only devices whose AirPlay scale is their native scale are

@@ -22,6 +22,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
+from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
@@ -79,8 +80,8 @@ def test_squeezelite_plays_live_sources_as_wav_by_default(device_type: str) -> N
 @pytest.mark.parametrize(
     ("device_type", "expected"),
     [
-        ("squeezeplay", PlaybackQuality.LOSSLESS_UNCOMPRESSED),
-        ("squeezeesp32", PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        ("squeezeplay", PlaybackQuality.LOSSLESS_COMPRESSED),
+        ("squeezeesp32", PlaybackQuality.LOSSLESS_COMPRESSED),
         ("boom", PlaybackQuality.COMPRESSED),
         # Squeezebox Radio, Touch and Controller
         ("controller", PlaybackQuality.COMPRESSED),
@@ -90,7 +91,7 @@ def test_squeezelite_plays_live_sources_as_wav_by_default(device_type: str) -> N
 def test_the_default_playback_quality_follows_the_firmware_of_the_player(
     device_type: str, expected: PlaybackQuality
 ) -> None:
-    """A player on Logitech firmware defaults to MP3, any other player to WAV."""
+    """A player on Logitech firmware defaults to MP3, any other player to FLAC."""
     player = _player_of(device_type, ["flc", "pcm", "mp3"])
 
     assert player.default_playback_quality is expected
@@ -159,6 +160,41 @@ async def test_wav_goes_out_to_a_player_on_logitech_firmware_in_16_bit_at_44_1_k
     )
 
     assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+    assert output_format.content_type == ContentType.PCM_S16LE
+
+
+@pytest.mark.parametrize("device_type", ["squeezeplay", "squeezeesp32", "boom", "squeezebox2"])
+def test_a_slimproto_player_does_not_read_a_wav_header(device_type: str) -> None:
+    """Slimproto tells every player the PCM format, so it plays a WAV header as audio."""
+    player = _player_of(device_type, ["flc", "pcm", "mp3"])
+
+    assert player.reads_wav_header is False
+
+
+@pytest.mark.parametrize(
+    "media_type", [MediaType.TRACK, MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM]
+)
+async def test_wav_goes_out_to_squeezelite_as_raw_pcm_in_the_format_slimproto_announces(
+    media_type: MediaType,
+) -> None:
+    """A 24 bit stream has no header to play as audio, and its Content-Type tells the player 24 bit."""
+    player = _player_of("squeezeplay", ["flc", "pcm", "mp3"])
+    mass = MagicMock()
+    mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default=None: default
+
+    output_format = await StreamsAudio(mass).get_output_format(
+        "wav", player, 48000, 24, media_type, source_bit_depth=24
+    )
+
+    assert output_format.content_type == ContentType.PCM_S24LE
+    assert (output_format.sample_rate, output_format.bit_depth, output_format.channels) == (
+        48000,
+        24,
+        2,
+    )
+    # the codc the player is sent from the Content-Type of the response
+    codc = SlimClient._parse_codc(MagicMock(), get_mime_type(output_format.output_format_str))
+    assert codc == b"p" + PCM_SAMPLE_SIZE[24] + PCM_SAMPLE_RATE[48000] + b"21"
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:

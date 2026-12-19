@@ -3407,8 +3407,8 @@ class SendspinPlayer(SendspinBasePlayer):
                     artist_image_data = await self.mass.metadata.get_thumbnail(
                         artist_artwork_url, provider="builtin"
                     )
-                except MediaNotFoundError:
-                    # artwork file was removed from disk; clear rather than crash the send
+                except MediaNotFoundError, ValueError:
+                    # artwork file is gone or can't be decoded; clear rather than crash the send
                     artist_image_data = None
                 if isinstance(artist_image_data, bytes):
                     artist_image = await self._decode_artwork(artist_image_data)
@@ -3433,7 +3433,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
         try:
             return await asyncio.to_thread(_open)
-        except OSError as err:
+        except (OSError, ValueError) as err:
             self.logger.debug("Skipping undecodable artwork: %s", err)
             return None
 

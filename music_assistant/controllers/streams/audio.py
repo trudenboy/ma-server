@@ -1356,16 +1356,27 @@ class StreamsAudio:
         if not isinstance(streamdetails.path, list):
             raise InvalidDataError("Multi-file streamdetails requires a list of MultiPartPath")
         parts, seek_position = get_parts_from_position(streamdetails.path, seek_position)
+        # ffmpeg seeks in the first part as it opens it when its duration shows it holds the
+        # position; otherwise ffmpeg reads the parts up to the position and drops that audio
+        first_part_duration = parts[0].duration
+        inpoint = (
+            seek_position if first_part_duration and seek_position < first_part_duration else 0
+        )
         files_list, pass_fds = await self.open_local_files(
             streamdetails, [part.path for part in parts]
         )
 
         # concat input files
         temp_file = f"/tmp/{shortuuid.random(20)}.txt"  # noqa: S108
+        concat_args = ["-safe", "0", "-f", "concat", "-i", temp_file]
+        if seek_position > inpoint:
+            concat_args += ["-ss", str(seek_position)]
         try:
             async with aiofiles.open(temp_file, "w") as f:
                 await f.write(
-                    build_concat_filelist(files_list, verify_ssl=streamdetails.verify_ssl)
+                    build_concat_filelist(
+                        files_list, verify_ssl=streamdetails.verify_ssl, inpoint=inpoint
+                    )
                 )
             async for chunk in get_ffmpeg_stream(
                 audio_input=temp_file,
@@ -1376,16 +1387,7 @@ class StreamsAudio:
                     bit_depth=streamdetails.audio_format.bit_depth,
                     channels=streamdetails.audio_format.channels,
                 ),
-                extra_input_args=[
-                    "-safe",
-                    "0",
-                    "-f",
-                    "concat",
-                    "-i",
-                    temp_file,
-                    "-ss",
-                    str(seek_position),
-                ],
+                extra_input_args=concat_args,
                 pass_fds=pass_fds,
             ):
                 yield chunk
@@ -1763,6 +1765,9 @@ class StreamsAudio:
     ) -> AudioFormat:
         """
         Parse (player specific) output format details for given format string.
+
+        WAV goes out as raw PCM to a player that does not read its header (see
+        `PlayerProtocol.reads_wav_header`).
 
         :param output_format_str: The codec the player asked for.
         :param player: The player the audio is encoded for.
@@ -2197,7 +2202,7 @@ class StreamsAudio:
                             )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
-                    # tracks and sound effects are finite files that fill and close immediately;
+                    # tracks and sound effects are files that fill their buffer right away;
                     # live sources (radio, audio_source) open an upstream connection that would
                     # sit idle and likely time out before the player actually consumes it.
                     # For a realtime source the fill-complete signal usually prepares the next
