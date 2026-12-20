@@ -14,7 +14,7 @@ import secrets
 import time
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import shortuuid
 from music_assistant_models.auth import Scope
@@ -313,9 +313,6 @@ class PlayerQueuesController(
 
     # removes the listener for saved player configs, set while the controller runs
     _unsub_player_config_updated: Callable[[], None] | None = None
-    # whether a player whose queue has no id of its own gets one at its registration; while
-    # off, the queue of such a player keeps the player's id and nothing is stored about it
-    _mint_queue_ids: ClassVar[bool] = False
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
@@ -323,8 +320,8 @@ class PlayerQueuesController(
         # server-side per-queue records, keyed by queue_id; each bundles the wire PlayerQueue with
         # its items, dynamic-source items and runtime-only state (see PlayerQueueData)
         self._queue_data: dict[str, PlayerQueueData] = {}
-        # the id of the queue of each player whose queue has an id of its own, and the reverse;
-        # stored in the config (CONF_PLAYER_QUEUE_IDS)
+        # the id of the queue of each player, and the reverse, from its registration or from the
+        # stored links (CONF_PLAYER_QUEUE_IDS)
         self._queue_id_by_player: dict[str, str] = {}
         self._player_by_queue_id: dict[str, str] = {}
         # the links dropped while the server runs, so late events and removal steps still find
@@ -503,8 +500,9 @@ class PlayerQueuesController(
 
         A group player has a queue of its own; a sync child or group member gets its own
         queue here, not the queue it hears (use PlayerController.get_active_queue for that).
-        A player whose queue has no id of its own, and an id that is not a player, are
-        returned as they are. A legacy id of a player is not resolved: it is no player.
+        An id that is not a player, and the id of a player whose queue has no id yet (it gets
+        one when the player registers), are returned as they are. A legacy id of a player is
+        not resolved: it is no player.
         The queue of a player that was removed keeps its id until the server stops.
 
         :param player_id: The exact id of the player.
@@ -518,8 +516,8 @@ class PlayerQueuesController(
         Return the id of the player that a queue belongs to.
 
         An id that is not a queue, such as the player id a live source uses as its source id,
-        is returned as it is, and so is the id of a queue that has its player's id. The queue
-        of a player that was removed keeps its player until the server stops.
+        is returned as it is. The queue of a player that was removed keeps its player until the
+        server stops.
 
         :param queue_id: The id of the queue.
         """
@@ -540,8 +538,6 @@ class PlayerQueuesController(
             return queue_id
         # a player that registers again is done with the queue it had before it was removed
         self._retired_queue_id_by_player.pop(player_id, None)
-        if not self._mint_queue_ids:
-            return player_id
         queue_id = derived_queue_id(player_id)
         if player_id not in self._stored_player_configs() and self._is_free_queue_id(
             queue_id, player_id
@@ -1019,8 +1015,11 @@ class PlayerQueuesController(
             such as a light or a screen.
         """
         self._check_player_permission(queue_id)
-        if not self.get(queue_id):
+        if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
+        # the request plays on the queue's player, with the queue that player holds after the
+        # waits below
+        player_id = self.player_id_for(queue.queue_id)
         # a request with a sort that is not offered is rejected before anything is played
         sort_field, sort_direction = await _resolve_play_sort(
             media, sort_field, sort_direction, sort_by
@@ -1037,23 +1036,23 @@ class PlayerQueuesController(
         ) is not None:
             # selecting a source takes the player out of its group, so a player that plays no
             # audio is refused first
-            self._check_plays_audio(self.player_id_for(queue_id))
-            await self.mass.players.select_source(self.player_id_for(queue_id), source_uri)
+            self._check_plays_audio(player_id)
+            await self.mass.players.select_source(player_id, source_uri)
             return
-        queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
+        # the player whose queue the request goes to: the player itself or the owner of its group
+        player_id, option = await self._get_play_media_target(player_id, media, option, radio_mode)
         # a player that plays no audio is refused before its queue is loaded or it is taken
         # out of its group
-        self._check_plays_audio(self.player_id_for(queue_id))
+        self._check_plays_audio(player_id)
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (
                 option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
-                and (player := self.mass.players.get_player(self.player_id_for(queue_id)))
-                is not None
+                and (player := self.mass.players.get_player(player_id)) is not None
             ):
                 # media that starts to play takes the place of a step (next, previous) that has
                 # not played yet
-                self._drop_pending_step(queue_id)
+                self._drop_pending_step(self.queue_id_for(player_id))
                 # powered on before the play action takes its locks, and so are the switched-off
                 # members of a group; media that is only enqueued leaves the player switched off
                 if (
@@ -1062,17 +1061,17 @@ class PlayerQueuesController(
                         player.type == PlayerType.GROUP
                         and self.mass.players._members_to_power_on(player)
                     )
-                ) and not await self._only_enqueues_by_default(queue_id, media, option, radio_mode):
-                    showing.enter_context(self._show_play_action(queue_id))
+                ) and not await self._only_enqueues_by_default(
+                    player_id, media, option, radio_mode
+                ):
+                    showing.enter_context(self._show_play_action(self.queue_id_for(player_id)))
                     if player.offline_by_power_control:
-                        await self.mass.players._power_on_switched_off_player(
-                            self.player_id_for(queue_id)
-                        )
+                        await self.mass.players._power_on_switched_off_player(player_id)
                     else:
                         await self.mass.players._power_on_members(player)
             # Lock is acquired by the @handle_play_action decorator on the internal handler
             await self._handle_play_media(
-                queue_id,
+                self.queue_id_for(player_id),
                 media,
                 option,
                 radio_mode,
@@ -1743,11 +1742,13 @@ class PlayerQueuesController(
     # Interaction with the players controller
 
     async def on_player_register(self, player: Player) -> None:
-        """Register PlayerQueue for given player/queue id."""
+        """
+        Register PlayerQueue for given player/queue id.
+
+        The player must have its queue id already (see ensure_queue_id).
+        """
         queue_id = self.queue_id_for(player.player_id)
-        saved_under = queue_id
-        if queue_id != player.player_id:
-            saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
+        saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
         queue_data: PlayerQueueData | None = None
         # try to restore previous state
         try:
@@ -1762,9 +1763,7 @@ class PlayerQueuesController(
                     category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
                     default=[],
                 )
-                queue_data = PlayerQueueData.from_cache(
-                    prev_state, prev_items, None if queue_id == player.player_id else queue_id
-                )
+                queue_data = PlayerQueueData.from_cache(prev_state, prev_items, queue_id)
         except Exception as err:  # noqa: BLE001 - a broken saved queue must not block the player
             self.logger.warning(
                 "Failed to restore the queue(items) for %s - %s",
@@ -2780,34 +2779,34 @@ class PlayerQueuesController(
 
     async def _get_play_media_target(
         self,
-        queue_id: str,
+        player_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
         option: QueueOption | None,
         radio_mode: bool,
     ) -> tuple[str, QueueOption | None]:
         """
-        Return the queue a play request naming the given queue is handled on, and its option.
+        Return the player whose queue handles a play request for the given player, and its option.
 
         A player that is synced to another player or captured by a group plays the queue of
         that owner. Media added to what it plays goes to that queue, and so does new content,
         unless the player's play_media_overrides_group setting takes it out of the group to
         play the content on its own queue.
 
-        :param queue_id: The queue the play request names.
+        :param player_id: The player the play request is for.
         :param media: The media of the play request.
         :param option: The enqueue option of the play request, None for the default.
         :param radio_mode: The deprecated radio mode of the play request.
-        :return: The queue id and the enqueue option to load the media with. A request
+        :return: The player id and the enqueue option to load the media with. A request
             without an option that goes to the owner's queue gets the default the media
             implies for that queue, otherwise the option is returned as given.
         :raises InsufficientPermissions: When the request goes to the owner's queue and the
             current user lacks access to the owner.
         """
-        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is None:
-            return queue_id, option
+        if (player := self.mass.players.get_player(player_id)) is None:
+            return player_id, option
         owner = self.mass.players.get_playback_owner(player)
         if owner is player or self.get(self.queue_id_for(owner.player_id)) is None:
-            return queue_id, option
+            return player_id, option
         requested_option = option
         if option is None and radio_mode:
             # the loader plays a radio mode request as a radio playlist
@@ -2816,14 +2815,9 @@ class PlayerQueuesController(
             )
         if (
             option is None
-            and (
-                option := await self._get_default_play_option(
-                    media, self.queue_id_for(owner.player_id)
-                )
-            )
-            is None
+            and (option := await self._get_default_play_option(media, owner.player_id)) is None
         ):
-            return queue_id, option
+            return player_id, option
         if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
             self.mass.config.get_player_value(
                 player.player_id,
@@ -2832,25 +2826,25 @@ class PlayerQueuesController(
             )
         ):
             # the loader settles a default against the player's own queue, which plays it
-            return queue_id, requested_option
+            return player_id, requested_option
         self._check_player_permission(self.queue_id_for(owner.player_id))
         self.logger.info(
             "Player %s is synced or grouped, its play request goes to the queue of %s",
             player.name,
             owner.name,
         )
-        return self.queue_id_for(owner.player_id), option
+        return owner.player_id, option
 
     async def _get_default_play_option(
         self,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
-        queue_id: str,
+        player_id: str,
     ) -> QueueOption | None:
         """
         Return the enqueue option a play request that names none loads its media with.
 
         :param media: The media of the play request.
-        :param queue_id: The queue that plays the request.
+        :param player_id: The player whose queue plays the request.
         :return: The default option of the first entry the request plays, None when it
             plays none.
         """
@@ -2859,7 +2853,9 @@ class PlayerQueuesController(
             # an entry the loader skips does not decide the option
             with suppress(MusicAssistantError):
                 media_item = await self._resolve_play_media_entry(entry, user)
-                return self._default_enqueue_option(media_item.media_type, queue_id)
+                return self._default_enqueue_option(
+                    media_item.media_type, self.queue_id_for(player_id)
+                )
         return None
 
     @handle_play_action(switched_off=SwitchedOffAction.RUN)
@@ -3257,6 +3253,7 @@ class PlayerQueuesController(
         queue.elapsed_time = 0
         queue.elapsed_time_last_updated = time.time()
         queue.index_in_buffer = None
+        queue.resume_pos = 0
         self.mass.create_task(self._cleanup_queue_audio_data(queue_id))
         self.update_items(queue_id, [])
         # last, as the stop above can have halted the playback of the items that just went
@@ -3824,7 +3821,7 @@ class PlayerQueuesController(
 
     async def _only_enqueues_by_default(
         self,
-        queue_id: str,
+        player_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
         option: QueueOption | None,
         radio_mode: bool,
@@ -3832,7 +3829,7 @@ class PlayerQueuesController(
         """
         Return whether a request without an option only adds its media, as the user's default says.
 
-        :param queue_id: The queue that plays the request.
+        :param player_id: The player whose queue plays the request.
         :param media: The media of the play request.
         :param option: The enqueue option of the play request.
         :param radio_mode: The deprecated radio mode of the play request.
@@ -3843,10 +3840,10 @@ class PlayerQueuesController(
             return False
         default: QueueOption | None
         if radio_mode:
-            default = self._default_enqueue_option(MediaType.PLAYLIST, queue_id)
+            default = self._default_enqueue_option(MediaType.PLAYLIST, self.queue_id_for(player_id))
         else:
             async with play_request_deadline(self.translation_owner):
-                default = await self._get_default_play_option(media, queue_id)
+                default = await self._get_default_play_option(media, player_id)
         return default in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
 
     def _resolve_queue_id(self, queue_id: str) -> str:

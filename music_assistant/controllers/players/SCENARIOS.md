@@ -1028,6 +1028,17 @@ multi-channel player, also while its device is away, and it is stored as one.
 - End-to-end: **no**: the lab has no settings of an older version.
 - Proven by: `test_lifecycle.py::test_a_player_stored_as_a_stereo_pair_is_a_multi_channel_player`
 
+### RESTART-10 · After an upgrade each player finds its own queue and queue settings
+
+The Kitchen and Bedroom speakers each had a queue on an older version: its items, the item that
+played, its repeat mode and its queue settings. After the upgrade each player has all of that
+again once it registers, and nothing of one player's queue goes to the other.
+
+- End-to-end: **no**: the lab has no settings of an older version.
+- Proven by:
+  - `tests/controllers/player_queues/test_queue_ids.py::test_the_saved_queue_and_settings_of_a_player_move_to_its_queue_id`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_after_an_upgrade_each_player_finds_its_own_saved_queue_and_settings`
+
 ## Removing and disabling
 
 What goes when the user removes a provider, removes a player or disables one. Clients are told
@@ -1285,11 +1296,15 @@ disconnects: the player stays shown and exposed, also after a restart, and is st
 
 The user switches on an AI radio DJ for the queue of a browser player that has not played yet.
 The browser disconnects: the player stays, unavailable, and is not removed. When the browser
-connects again the queue still has its DJ. Switching the DJ off again does not undo that.
+connects again the queue still has its DJ. Switching the DJ off again does not undo that. A
+browser that connects again after an upgrade keeps the DJ it had, also when the AI radio started
+before it connected.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player and the AI
   radio plugin.
-- Proven by: `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_keeps_a_browser_player_whose_client_disconnects`
+- Proven by:
+  - `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_keeps_a_browser_player_whose_client_disconnects`
+  - `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_stored_under_the_id_of_a_player_moves_to_its_queue_when_that_registers`
 
 ### WEB-12 · A browser player that played stays listed, unavailable, while its browser is away
 
@@ -1324,7 +1339,7 @@ stay: when the browser connects again, its queue has Smart Shuffle on.
 
 An older version stored a browser player the user never changed, and the queue it played. After
 the upgrade it is no player and the settings do not list it, but its queue is still saved. When
-the browser connects, its player has that queue under the same id, and when the browser
+the browser connects, it is a player under the same id, with that queue, and when the browser
 disconnects again, the player stays, unavailable.
 
 - End-to-end: **no**: the lab has no settings of an older version.
@@ -2897,6 +2912,22 @@ and the server no longer holds it for a queue that a command halted.
 - End-to-end: **no**: a client sees no difference; the test reads the server's own record of the
   queue.
 - Proven by: `test_stopped_queue.py::test_a_queue_whose_content_went_is_not_one_a_command_halted`
+
+### PAUSE-25 · A track added to an emptied queue plays from its start
+
+A speaker with a pause of its own is 5 s into a track of its queue: it plays, is paused or is
+stopped. The queue is cleared, or moved to the Hall speaker without playing it there. A track is
+added to the empty queue and played: it plays from its start, not from 5 s. The same goes when
+the speaker takes a second to stop after the clear and reports its place in the cleared stream
+meanwhile, when another command holds the speaker for a second as the queue is cleared, and for
+an empty queue that a restart brings back with the position of a track it no longer holds.
+
+- End-to-end: **possible with** a check of the lab that clears a queue 5 s into a track, adds a
+  track to it and plays it.
+- Proven by:
+  - `test_stopped_queue.py::test_a_track_added_to_an_emptied_queue_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_a_queue_cleared_while_it_played_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_an_empty_queue_that_kept_a_position_plays_from_its_start`
 
 ### PAUSE-13 · A queue that played out on a speaker that stays busy keeps its place
 
