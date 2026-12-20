@@ -67,6 +67,7 @@ class FakeMusicCastDevice:
             group_client_list=[],
             group_server_zone="main",
             group_update_lock=asyncio.Lock(),
+            capabilities=[],
         )
 
     @staticmethod
@@ -83,6 +84,7 @@ class FakeMusicCastDevice:
             sound_program=None,
             sound_program_list=[],
             capabilities=[],
+            signal_info=None,
         )
 
     async def fetch(self) -> None:
