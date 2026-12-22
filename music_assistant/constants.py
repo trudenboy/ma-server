@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 134
+API_SCHEMA_VERSION: Final[int] = 135
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -146,6 +146,8 @@ CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
+CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
+CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -174,6 +176,8 @@ DSP_IRS_DIRNAME: Final[str] = "dsp_irs"
 # impulse response ids are lowercased shortuuids, so plain lowercase alphanumerics;
 # validating against this keeps a caller-supplied id from escaping the storage dir
 DSP_IR_ID_RE: Final = re.compile(r"^[a-z0-9]+$")
+# global cache key telling whether the ffmpeg in use has libsoxr
+CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
