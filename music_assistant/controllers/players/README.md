@@ -876,6 +876,11 @@ reports what its source plays to it. The controller starts and ends a session as
 releases the source, and passes the transport commands for it to the provider that owns it; the
 queue keeps its items and goes inactive meanwhile.
 
+When an announcement replaces a live source, the player stops its output but keeps the selection.
+A provider that can pause upstream and resume on selection can implement `pause_for_announcement`.
+After the clip, if the selection is still current, `resume_after_announcement` can handle the
+resume or leave it to the controller to reselect the source. A native clip skips these steps.
+
 #### A Fake Pause
 
 A source that pauses upstream ends its stream: its provider has the player silenced
@@ -992,6 +997,20 @@ itself off, taken by an external source), the group dissolves and the leader sto
 group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
+A playing queue reaches the new leader in one of two ways. When the new leader can lead the
+session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
+queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
+and the new leader takes the other members over. That needs a protocol that hands its session over
+(`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
+station or live source on a protocol that is handed no next item), a session that holds exactly the
+members that stay, each on the session's protocol and able to play on it, a new leader that can play
+that stream as it is (on a protocol without `MULTI_DEVICE_DSP`: no DSP of its own and the same
+output channels) and no overlay on the leader's queue or the new leader's. The check and the steps
+run under the playback locks of the leader and of every member that stays. When the step-out fails,
+the queue stays with the leader; when the take-over fails, it stays with the new leader. Either way
+both queues follow what their players report from then on. In every other case the leader stops and
+the new leader starts the queue again where it was, with a short gap.
+
 ## Locking
 
 Player commands are serialized per player and purpose with `get_player_lock` ([locks.py](locks.py)):
@@ -1107,6 +1126,9 @@ Group changes nobody issued as a command:
   free (`get_player_lock_if_free`), then the leader's, then each member's only when it is free. It
   holds them while it adds the members. A busy group is left as it is and a busy member is left
   out; the leader's next report tries again.
+- A provider whose player lost the stream of the session it leads calls
+  `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
+  player's `on_session_leader_lost` runs inside it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.
