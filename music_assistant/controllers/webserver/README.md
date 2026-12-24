@@ -167,6 +167,13 @@ Manages individual WebSocket connections:
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
 - PKCE S256 verification of client code verifiers
 
+**Audio websocket handshake ([helpers/ws_handshake.py](helpers/ws_handshake.py)):**
+- Login of the websocket routes a client streams audio to, live announcements and the
+  microphone of a room correction session, which are not part of the websocket API
+- Ingress connections are signed in from the HA headers, others send an `auth` message with
+  their token first, and the user needs the scope the route asks for
+- Reads the first messages with a timeout, and closes a rejected connection with the reason
+
 ## Authentication System
 
 ### First-Time Setup Flow
@@ -262,9 +269,14 @@ over Remote Access.
 
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
-- Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
+- Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`). The
+  Supervisor leaves out the username for an HA account that has none, as one that signs in to
+  Home Assistant only through another auth provider (OpenID Connect, command_line)
 - Users are linked by username or created on first access, with the same refusals as the OAuth
   flow (step 5 above); a refused request is not signed in
+- An HA account without a username is never linked by name: once Home Assistant confirms the
+  user id, it gets a user of its own named after that id (with the HA display name), as on the
+  Home Assistant login, and is refused if a user of that name already exists
 - A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
@@ -721,7 +733,8 @@ webserver/
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
-│   └── ssl.py                          # SSL certificate helpers
+│   ├── ssl.py                          # SSL certificate helpers
+│   └── ws_handshake.py                 # Login of the websocket routes that take audio
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation

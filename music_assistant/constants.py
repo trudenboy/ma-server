@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 135
+API_SCHEMA_VERSION: Final[int] = 136
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -1167,5 +1167,8 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     # external, used by hass_players
     "external",
 }
+
+# object_id of the PROVIDER_EVENT that sends the blind block of a room correction session
+ROOM_CORRECTION_BLIND_EVENT_ID: Final[str] = "room_correction/blind"
 
 COLLECTION_ITEM_ID_SEPARATOR = "___"

@@ -135,11 +135,11 @@ Supporting modules in `helpers/`:
 ### Buffer Modes
 
 - **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
-- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
+- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A new reader first gets the last seconds the reader before it took, as many as the station buffers before it starts: that player drops what its first request read, so its second one would start without a reserve otherwise. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
 
 ### Filling and Reading
 
-Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
+Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. A radio station needs two: one that sends no burst at its start fills one chunk per second, so a player that starts on a single chunk runs dry before the next one is in. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
 
 Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
 
@@ -163,9 +163,10 @@ Once its source is opened, a buffer also knows the length of the item: `source_d
 A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
 on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
 slot the new track needs, so the single-item route cancels it once the player asks for another track
-and no open request still streams the old one. A track whose buffer still holds its audio from the start
-(`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request for it cancels nothing: a new
-leader of a group asks again for the track that plays now after the old leader fetched the next one.
+and no open request still streams the old one. A track whose buffer still holds its audio from
+where its stream starts (`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request
+for it cancels nothing: a new leader of a group asks again for the track that plays now after the old
+leader fetched the next one.
 
 - **Users**: a buffer keeps track of its users (`BufferUser`). `get_buffer()` lists whoever only waits for the first audio, `get_raw_stream()` every open read stream (a speaker's request, a direct PCM consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track), and `get_queue_item_stream()` holds one user from the moment it takes the buffer until it ends, so the wait for a source slot and the time before its first read count as well.
 - **Claims**: a stream also claims the queue item it decided to play (`ItemClaims`). The claim is on the item, so it holds whichever buffer the item has or gets, also before the stream has it and when someone else creates it: the item stream for its whole life, the flow stream from the moment it selects a track. The route that serves a single item to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the request ends, so a queue change while the response is set up leaves the track the speaker asked for alone. Every stream takes its own claim away when it ends. A claim counts for the playback session its stream is part of, and no longer once the queue the item is on plays in another session or in none.
@@ -296,7 +297,7 @@ A live source skips the buffer and the steps up to the encode: `get_audio_source
 
 The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`.
 
-In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: the ids of two things, also when a queue plays on its own player. A stream is asked for under the id of a protocol (or a player), and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A leader that asks for the streams of its group's queue under the player of the group, as a Sonos speaker does, has them rendered by whoever leads the group at that moment.
+In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: two roles, also when one queue id fills both. A stream is asked for under the id of a protocol, a player or a queue, and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A queue's id stands for the own protocol of the queue's player, whichever output the player has selected. A Sonos speaker names the queue's id in the items of a cloud load of its own queue or of a group's queue, so those of a group's queue follow a change of its leader; a stream over its stream url names the speaker.
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start by one rule, which `resolve_stream_url` and `get_stream` both apply. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A radio station or a live source never plays in flow mode.
 
@@ -342,7 +343,7 @@ The routes keep a few records of the requests they serve, each for the playback 
 
 `QueueStreamRequests` (`queue_stream_requests.py`) keeps these records, apart from what the first request settled for an item, which `ItemDelivery` keeps.
 
-A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. When it asked for none and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
+A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. The player protocol can prevent a restart by returning `False` from `can_restart_lost_stream()`. The default allows it. HEOS refreshes its current source and allows a restart only when it reports local music, which includes Music Assistant's URL stream. If the check fails, the queue does not restart. When the player asked for no stream and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
 
 - A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
@@ -551,7 +552,7 @@ A provider declares the media types it is offered in `media_types` (tracks only 
 
 The nightly background scan only reads tracks of the local filesystem providers (`FILESYSTEM_PROVIDER_DOMAINS` in `music_assistant/constants.py`). On a streaming service it would pull whole tracks that nobody listens to, which the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) rules out: a track of a streaming service is only analysed from the audio its play fetches anyway. This limit is deliberate and must stay.
 
-A scan run stops when its time budget is spent, so a large library takes several nights. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
+A scan run stops when its time budget is spent, so a large library takes several nights. A multi-channel file is decoded to the stereo mix a stereo player plays, so the scan measures what a play of the track measures. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
 
 A live source (`MediaType.AUDIO_SOURCE`) has no buffer. `get_audio_source_stream()` hands its audio to `AudioAnalysisController.start_source_analysis()`, which offers it only to providers that declared `AUDIO_SOURCE`, and only when the source allows it (`AudioSource.allow_audio_analysis`, set by the plugin for a live input such as a line-in, unless the user disabled it in the settings of that input; off for what a streaming service delivers to a receiver). With no such provider nothing is started and the stream copies no audio. The session runs in realtime while the stream does and the source its session holds allows it (a plugin whose setting changes hands the session the rebuilt source with `AudioSourceSessions.refresh()`): audio is fed in one-second blocks without ever waiting, dropped beyond `LIVE_SOURCE_BACKLOG_SECONDS` while a provider falls behind, and a failure of the analysis switches it off for the rest of the stream instead of failing the stream. One worker owns the session from the providers' start to the end of the stream, and releases all of it at whatever stage it ends. Nothing of it is stored: no result, no failure, no place in the background scan.
 
@@ -560,7 +561,7 @@ A radio station has one session, shared by every buffer that plays it: a later b
 A provider can report what plays in a live source or on a radio station with `AudioAnalysisProvider.report_stream_metadata()`, which `AudioAnalysisController.show_stream_metadata()` hands to the session. It returns whether the report is accepted; on False the provider stops recognising for that session. Reported metadata is display only and never stored. A recogniser returns quickly from `process_pcm_chunk` and recognises in a throttled task of its own (one sample every 30 to 60 seconds).
 
 - **Live source**: it is shown on the source's session (`AudioSourceSessions.show_analysis_metadata()`) while the owning plugin has reported nothing itself (`AudioSourceSession.stream_metadata_reported`), and only for the stream the analysis follows. It is withdrawn when the session ends or the reporting provider leaves it.
-- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork and the ICY title Music Assistant relays all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
+- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork, the ICY title Music Assistant relays and the lookup of the currently playing track (such as for the favorite button) all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
@@ -718,17 +719,36 @@ audio stream:
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
-restart. Any other stream runs in one process as before, and a DSP change restarts it.
+restart. Any other stream runs in one process as before, and a DSP change restarts it. The
+player's room correction runs in that process too, ahead of the filters, and a change of what
+it plays counts as a DSP change. A room correction session can replace it in memory by a
+version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
+signal (`set_dsp_bypass`). The DSP details name the profile that plays, and none for a preview.
+Their state is that of the player's DSP, so it is disabled while a correction plays with the DSP off.
+An output whose audio either one changes is never reported bit perfect.
+
+A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
+only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
+the output plan puts a limiter right after the correction while the player's DSP is off, built
+as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
+on it adds none, the chain after the correction is the user's own. Every version of a preview
+follows the same rule, also the one without correction. The limiter of volume normalization
+sits ahead of the correction and follows its own rule: it stays while the player's DSP is off,
+so such a stream can have both.
 
 Which stream gets the stage:
 
 - A stream that starts within 5 minutes of the last time a user saved the player's DSP
-  (`config/players/dsp/save` or `config/players/dsp/apply_preset`). So the first save restarts
-  playback once, the stream that replaces it gets the stage, and later saves are seamless.
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`) or set its room correction
+  (`room_correction/set`). So the first save restarts playback once, the stream that replaces it
+  gets the stage, and later saves are seamless.
 - It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A stream that starts while a room correction session holds the player's DSP live
+  (`hold_dsp_live`): from its start or its last command until it is saved, ends or closes as
+  idle. A hold counts as those 5 minutes do, for a Sendspin session too.
 - A stream whose output plan plays the player's loudness (see
   [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
   DSP plays no loudness, so its stream gets no stage for it.
@@ -803,8 +823,9 @@ How restarts for a DSP change behave:
 When a changed DSP config is heard:
 
 - The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
-  player: after a save, and after a removed preset or impulse response changed the config of
-  the player. Its data is the seconds (float) from the event until the listener hears the
+  player: after a save, after a removed preset or impulse response changed the config of the
+  player, and after a change of the room correction it plays, which publishes the unchanged
+  config again. Its data is the seconds (float) from the event until the listener hears the
   stored config. A config that a newer one replaced before its event was sent gets none, and
   so does the config of a player that was removed.
 - A client shows a change as pending from its own save, or from the

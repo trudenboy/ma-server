@@ -18,7 +18,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Itera
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 from weakref import WeakValueDictionary
 
 import aiofiles
@@ -40,6 +40,7 @@ from music_assistant_models.dsp import (
     HighLowPassMode,
     HighLowPassSlope,
     LoudnessFilter,
+    SafetyLimiterFilter,
 )
 from music_assistant_models.enums import (
     ContentType,
@@ -185,7 +186,13 @@ from music_assistant.helpers.audio import (
     store_measured_duration,
 )
 from music_assistant.helpers.compare import compare_item_ids
-from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    RoomCorrectionPreview,
+    filter_to_ffmpeg_params,
+    has_subwoofer,
+    room_correction_params,
+)
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
@@ -229,6 +236,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+    from music_assistant.controllers.room_correction.models import StoredProfile
     from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
     from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
     from music_assistant.mass import MusicAssistant
@@ -1024,8 +1032,12 @@ class StreamsAudio:
         self._source_selection = SourceSelection(mass, self.logger)
         # the streams that follow a changed DSP config while they play
         self._live_dsp_handlers: set[Callable[[str, bool], Awaitable[LiveDspAnswer | None]]] = set()
+        # per handler, whether its stream plays a DSP config through a stage that takes changes
+        self._live_dsp_stages: dict[Any, Callable[[str], bool]] = {}
         # the event loop time of a player's last DSP save, by DSP config id
         self._dsp_saved_at: dict[str, float] = {}
+        # who keeps a player's DSP live until they let go, by DSP config id
+        self._dsp_live_holds: dict[str, set[object]] = {}
         # the queue session and its items (None for a flow stream) that stream without a live
         # DSP stage, by DSP config id
         self._streams_without_stage: dict[str, tuple[str, str, set[str | None]]] = {}
@@ -1037,6 +1049,10 @@ class StreamsAudio:
         # the queue session that read a DSP config last and when its first output plan did,
         # by DSP config id
         self._dsp_read_at: dict[str, tuple[str, float]] = {}
+        # the players that stream without their DSP and their room correction, by DSP config id
+        self._dsp_bypassed: set[str] = set()
+        # the room correction that plays in place of a player's stored one, by DSP config id
+        self._room_correction_previews: dict[str, RoomCorrectionPreview] = {}
         self.dsp_loudness = PlayerDspLoudness(mass)
 
     def setup(self) -> None:
@@ -1063,6 +1079,48 @@ class StreamsAudio:
         :param dsp_config_id: The player whose DSP config a user saved.
         """
         self._dsp_saved_at[dsp_config_id] = self.mass.loop.time()
+
+    def hold_dsp_live(self, dsp_config_id: str) -> Callable[[], None]:
+        """
+        Let the streams of a player that start from now on follow DSP changes, until released.
+
+        :param dsp_config_id: The player whose DSP is about to change again and again.
+        :return: Call it to release the hold.
+        """
+        hold = object()
+        self._dsp_live_holds.setdefault(dsp_config_id, set()).add(hold)
+        return partial(self._release_dsp_live, dsp_config_id, hold)
+
+    def set_dsp_bypass(self, dsp_config_id: str, bypassed: bool) -> None:
+        """
+        Stream a player without its DSP and its room correction, until switched back.
+
+        Nothing is stored, and only a stream that starts while it is set plays that way.
+
+        :param dsp_config_id: The player whose DSP config it is.
+        :param bypassed: Leave the DSP and the room correction out.
+        """
+        if bypassed:
+            self._dsp_bypassed.add(dsp_config_id)
+        else:
+            self._dsp_bypassed.discard(dsp_config_id)
+
+    def set_room_correction_preview(
+        self, dsp_config_id: str, preview: RoomCorrectionPreview | None
+    ) -> None:
+        """
+        Stream a player with a room correction in place of its stored one, until cleared.
+
+        Nothing is stored. A stream that plays takes it with the next DSP change of the player,
+        as `mass.config.follow_dsp_change` applies one.
+
+        :param dsp_config_id: The player whose DSP config it is.
+        :param preview: The room correction to play, None to play the stored one again.
+        """
+        if preview is None:
+            self._room_correction_previews.pop(dsp_config_id, None)
+        else:
+            self._room_correction_previews[dsp_config_id] = preview
 
     def get_live_dsp_stream(
         self,
@@ -1128,7 +1186,9 @@ class StreamsAudio:
         return stream, rest
 
     def is_dsp_live(self, dsp_config_id: str | None) -> bool:
-        """Return whether a user saved a player's DSP config so recently that more may follow."""
+        """Return whether a player's DSP is held live or was saved so recently that more may follow."""
+        if dsp_config_id in self._dsp_live_holds:
+            return True
         if dsp_config_id is None or (saved_at := self._dsp_saved_at.get(dsp_config_id)) is None:
             return False
         return self.mass.loop.time() - saved_at < DSP_LIVE_AFTER_SAVE_SECONDS
@@ -1166,7 +1226,7 @@ class StreamsAudio:
         if (
             not answers
             or not all(answer.taken for answer in answers)
-            or self._plays_without_stage(dsp_config_id)
+            or self.plays_without_stage(dsp_config_id)
         ):
             return None
         return min(
@@ -1175,7 +1235,9 @@ class StreamsAudio:
         )
 
     def add_live_dsp_handler(
-        self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]
+        self,
+        handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]],
+        plays: Callable[[str], bool] | None = None,
     ) -> Callable[[], None]:
         """
         Let a stream follow DSP changes while it plays, until the returned callback is called.
@@ -1183,9 +1245,40 @@ class StreamsAudio:
         :param handler: Called with the player whose DSP config changed and whether the change
             may be heard late, as `hand_over_dsp` names it. Returns the stream's answer, None
             when the stream does not play that config.
+        :param plays: Tells whether the stream plays a DSP config and takes a change of it
+            while it plays, for `has_live_dsp_stage`.
         """
         self._live_dsp_handlers.add(handler)
-        return partial(self._live_dsp_handlers.discard, handler)
+        if plays is not None:
+            self._live_dsp_stages[handler] = plays
+        return partial(self._remove_live_dsp_handler, handler)
+
+    def has_live_dsp_stage(self, dsp_config_id: str) -> bool:
+        """Return whether the streams that play a player's DSP take a change of it as they play."""
+        return any(
+            plays(dsp_config_id) for plays in self._live_dsp_stages.values()
+        ) and not self.plays_without_stage(dsp_config_id)
+
+    def plays_without_stage(self, dsp_config_id: str) -> bool:
+        """Return whether a player plays a queue stream that started without the live DSP stage."""
+        if (streams := self._streams_without_stage.get(dsp_config_id)) is None:
+            return False
+        queue_id, session_id, queue_item_ids = streams
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if queue_data is None or queue_data.session_id != session_id:
+            return False
+        # the next item may already stream, ahead of its turn
+        queue = queue_data.queue
+        return None in queue_item_ids or any(
+            item is not None and item.queue_item_id in queue_item_ids
+            for item in (queue.current_item, queue.next_item)
+        )
+
+    def player_dsp_active(self, dsp_config_id: str) -> bool:
+        """Return whether a player's DSP is switched on or its room correction plays."""
+        return self._get_dsp_config(dsp_config_id).enabled or self._room_correction_plays(
+            dsp_config_id
+        )
 
     def dsp_read_since(self, dsp_config_id: str, moment: float) -> bool:
         """Return whether a stream started on a player's DSP config after a moment."""
@@ -1517,14 +1610,29 @@ class StreamsAudio:
         if player:
             dsp_config_id = self.resolve_player_dsp_config_id(player)
             dsp = self._resolve_player_dsp_config(player)
-            configured_dsp = self.mass.config.get_player_dsp_config(dsp_config_id)
-            if configured_dsp.enabled and not dsp.enabled and is_grouping_preventing_dsp(player):
-                dsp_state = DSPState.DISABLED_BY_UNSUPPORTED_GROUP
-            else:
-                dsp_state = DSPState.ENABLED if dsp.enabled else DSPState.DISABLED
         else:
             dsp_config_id = protocol_id
-            dsp = self.mass.config.get_player_dsp_config(protocol_id)
+            dsp = self._get_dsp_config(protocol_id)
+        room_correction: StoredProfile | None = None
+        splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
+        # the subwoofer plays the deep notes itself, also in a set that splits the bass itself
+        virtual_bass = not splits_bass and not (
+            player and player.player and has_subwoofer(player.player.state.channel_layout)
+        )
+        correction = self._room_correction_filters(
+            dsp_config_id, player, input_format, virtual_bass=virtual_bass
+        )
+        if correction is not None:
+            filter_params.extend(correction[0])
+            room_correction = correction[1]
+        if (
+            player
+            and not dsp.enabled
+            and is_grouping_preventing_dsp(player)
+            and self.player_dsp_active(dsp_config_id)
+        ):
+            dsp_state = DSPState.DISABLED_BY_UNSUPPORTED_GROUP
+        else:
             dsp_state = DSPState.ENABLED if dsp.enabled else DSPState.DISABLED
 
         enabled_filters = [dsp_filter for dsp_filter in dsp.filters if dsp_filter.enabled]
@@ -1532,6 +1640,11 @@ class StreamsAudio:
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
         loudness_bass: float | None = None
+        if correction and not dsp.enabled:
+            # a correction pushes loud audio over full scale, and no filter of the user follows it
+            limiter = SafetyLimiterFilter(enabled=True)
+            filter_params.extend(filter_to_ffmpeg_params(limiter, input_format, ir_dir="", irs={}))
+            effective_filters.append(limiter)
         if dsp.enabled:
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             irs = {record["ir_id"]: record for record in self.mass.config.get_dsp_irs()}
@@ -1608,7 +1721,6 @@ class StreamsAudio:
                 filter_params.append(f"pan=mono|c0={channel_mix}")
             else:
                 filter_params.append(f"pan=stereo|c0={channel_mix}|c1={channel_mix}")
-        splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
         if splits_bass:
             filter_params.extend(
                 self._get_crossover_params(
@@ -1623,6 +1735,7 @@ class StreamsAudio:
                 filters=effective_filters,
                 preset_id=dsp.preset_id,
                 loudness_bass_db=loudness_bass,
+                room_correction_name=room_correction.name if room_correction else None,
             ),
             # together the speakers of a multi-channel player play every channel, so of a
             # speaker only the mono sum is reported
@@ -1636,11 +1749,15 @@ class StreamsAudio:
             output_details=output_details,
             # the crossover is no filter of the user, so it is not listed with those. It
             # counts for every speaker of the player, also for one it leaves as it is
-            alters_audio=splits_bass
-            and any(
-                self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
-                for subwoofer in (True, False)
-            ),
+            alters_audio=(
+                splits_bass
+                and any(
+                    self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
+                    for subwoofer in (True, False)
+                )
+            )
+            # a preview has no profile name to tell it by
+            or bool(correction and correction[0]),
             input_format=input_format,
             handoff_format=handoff_format,
             dsp_config_id=dsp_config_id,
@@ -5789,7 +5906,7 @@ class StreamsAudio:
         :param player: The protocol that renders the audio to resolve DSP config for.
         """
         dsp_player_id = self.resolve_player_dsp_config_id(player)
-        dsp = self.mass.config.get_player_dsp_config(dsp_player_id)
+        dsp = self._get_dsp_config(dsp_player_id)
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
@@ -5882,6 +5999,85 @@ class StreamsAudio:
         fmt.bit_rate = get_bit_rate(fmt)
         return fmt
 
+    def _room_correction_plays(
+        self, dsp_config_id: str, player: PlayerProtocol | None = None
+    ) -> bool:
+        """
+        Return whether a player plays its room correction or a preview in its place.
+
+        :param dsp_config_id: The player whose room correction it is.
+        :param player: The protocol that streams, a group without per-player DSP pauses it.
+        """
+        if dsp_config_id in self._dsp_bypassed:
+            return False
+        if (
+            dsp_config_id not in self._room_correction_previews
+            and self.mass.room_correction.playing_profile(dsp_config_id) is None
+        ):
+            return False
+        return player is None or not is_grouping_preventing_dsp(player)
+
+    def _room_correction_filters(
+        self,
+        dsp_config_id: str,
+        player: PlayerProtocol | None,
+        input_format: AudioFormat,
+        *,
+        virtual_bass: bool,
+    ) -> tuple[list[str | ComplexFilter], StoredProfile | None] | None:
+        """
+        Return the filter params of the room correction a stream plays, None when it plays none.
+
+        :param dsp_config_id: The player whose room correction it is.
+        :param player: The protocol that streams.
+        :param input_format: The PCM format entering the player's DSP.
+        :param virtual_bass: False to leave out the virtual bass of the correction.
+        :return: The params and the stored profile they play, which is None for a preview.
+        """
+        if not self._room_correction_plays(dsp_config_id, player):
+            return None
+        if (preview := self._room_correction_previews.get(dsp_config_id)) is not None:
+            if preview.stereo_only and input_format.channels != 2:
+                return None
+            stage = preview.stage
+            if stage is not None and not virtual_bass:
+                stage = replace(stage, virtual_bass=None)
+            params = room_correction_params(stage, input_format) if stage else []
+            # a correction the stream cannot carry stays out with its gain
+            if stage is not None and not params:
+                return None
+            if preview.gain_db:
+                params.append(f"volume={preview.gain_db}dB")
+            return params, None
+        profile = self.mass.room_correction.playing_profile(dsp_config_id)
+        assert profile is not None
+        stage = self.mass.room_correction.correction_stage(profile)
+        if not virtual_bass:
+            stage = replace(stage, virtual_bass=None)
+        params = room_correction_params(stage, input_format)
+        return (params, profile) if params else None
+
+    def _remove_live_dsp_handler(
+        self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]
+    ) -> None:
+        """Stop asking a stream that has ended to follow DSP changes."""
+        self._live_dsp_handlers.discard(handler)
+        self._live_dsp_stages.pop(handler, None)
+
+    def _release_dsp_live(self, dsp_config_id: str, hold: object) -> None:
+        """Let go of a hold that keeps a player's DSP live."""
+        holds = self._dsp_live_holds.get(dsp_config_id, set())
+        holds.discard(hold)
+        if not holds:
+            self._dsp_live_holds.pop(dsp_config_id, None)
+
+    def _get_dsp_config(self, dsp_config_id: str) -> DSPConfig:
+        """Return the DSP config a player streams with: its stored one, off while bypassed."""
+        dsp = self.mass.config.get_player_dsp_config(dsp_config_id)
+        if dsp_config_id in self._dsp_bypassed:
+            dsp.enabled = False
+        return dsp
+
     def _note_stream_stage(
         self, dsp_config_id: str, playing: tuple[str, str, str | None], has_stage: bool
     ) -> None:
@@ -5905,21 +6101,6 @@ class StreamsAudio:
             streams[2].discard(queue_item_id)
         else:
             streams[2].add(queue_item_id)
-
-    def _plays_without_stage(self, dsp_config_id: str) -> bool:
-        """Return whether a player plays a queue stream that started without the live DSP stage."""
-        if (streams := self._streams_without_stage.get(dsp_config_id)) is None:
-            return False
-        queue_id, session_id, queue_item_ids = streams
-        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
-        if queue_data is None or queue_data.session_id != session_id:
-            return False
-        # the next item may already stream, ahead of its turn
-        queue = queue_data.queue
-        return None in queue_item_ids or any(
-            item is not None and item.queue_item_id in queue_item_ids
-            for item in (queue.current_item, queue.next_item)
-        )
 
     def _dsp_lost_normalization_limiting(self, dsp_config_id: str) -> bool:
         """Return whether a player's item left its normalization limiting to a DSP that stopped."""
@@ -6003,7 +6184,9 @@ class StreamsAudio:
         async def _hand_over(changed_id: str, heard_late: bool) -> LiveDspAnswer | None:
             return await _follow_plan(heard_late) if changed_id == dsp_config_id else None
 
-        remove_handler = self.add_live_dsp_handler(_hand_over)
+        remove_handler = self.add_live_dsp_handler(
+            _hand_over, lambda played_id: played_id == dsp_config_id
+        )
         try:
             try:
                 await handover.start()
@@ -6095,7 +6278,11 @@ class StreamsAudio:
             or overlay_active
             or streamdetails.volume_normalization_mode
             not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
-            or any(self._resolve_player_dsp_config(player).enabled for player in players)
+            or any(
+                self._resolve_player_dsp_config(player).enabled
+                or self._room_correction_plays(self.resolve_player_dsp_config_id(player), player)
+                for player in players
+            )
             # a stream that can get the live DSP stage needs float while the DSP is live
             or (
                 dsp_stage
