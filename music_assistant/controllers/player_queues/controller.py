@@ -170,6 +170,10 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
 
+# how many items after the current one are tried for the next playable item; loading and
+# looking up the next item share it, so a lookup always finds the item a load settled on
+_NEXT_ITEM_LOOKAHEAD: Final = 10
+
 # the listing whose order an album or playlist plays in
 _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
     MediaType.ALBUM: ListingType.ALBUM_TRACKS,
@@ -334,7 +338,7 @@ class PlayerQueuesController(
         self._unsaved_queue_ids: set[str] = set()
         # one move of a player's stored queue to its queue id at a time, by player id
         self._adoption_locks: dict[str, asyncio.Lock] = {}
-        # the queues whose players hand them over while they play (see changing_hands)
+        # the queues that follow no report of any player for now (see changing_hands)
         self._queues_changing_hands: set[str] = set()
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
@@ -1765,9 +1769,11 @@ class PlayerQueuesController(
         """
         Let queues follow no report of any player while their players hand them over.
 
-        At the end of the block each queue follows the player it belongs to then.
+        Also for a player that plays something else than its queue meanwhile, such as a room
+        correction test signal. At the end of the block, or once it starts playback of its own,
+        each queue follows the player it belongs to then.
 
-        :param queue_ids: The queues that change players.
+        :param queue_ids: The queues that change players, or whose player plays something else.
         """
         self._queues_changing_hands.update(queue_ids)
         try:
@@ -2137,8 +2143,8 @@ class PlayerQueuesController(
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
-                # we only allow 10 retries to prevent infinite loops
+            if idx >= _NEXT_ITEM_LOOKAHEAD:
+                # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
                 # a repeat plays the item over from the start, not from where it was left off
@@ -2586,7 +2592,7 @@ class PlayerQueuesController(
         else:
             index = cur_index
         # At this point index is guaranteed to be int
-        for skip in range(5):
+        for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
@@ -3758,6 +3764,8 @@ class PlayerQueuesController(
         # always update session id when we start a new playback session
         session_id = shortuuid.random(length=8)
         queue_data.session_id = queue_data.started_session_id = session_id
+        # what its player plays from here is its own
+        self._queues_changing_hands.discard(queue_id)
         self.release_unneeded_audio(queue_id)
         # a stream slot that is kept for the queue on a provider it does not go on with
         # from here, as after a replace, is free to everyone again

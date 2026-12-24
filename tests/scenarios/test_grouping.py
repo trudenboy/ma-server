@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiosonos.exceptions import CommandTimeout
@@ -945,6 +945,16 @@ async def _dsp_on_office(session: _Session) -> None:
     await _fetch_the_flow_stream(scenario, scenario.protocol("sonos_kitchen"), session.kitchen_id)
 
 
+async def _room_correction_on_office(session: _Session) -> None:
+    """Let Office play its room correction, with its DSP off."""
+    room_correction = session.scenario.mass.room_correction
+    session.monkeypatch.setattr(
+        room_correction,
+        "playing_profile",
+        lambda player_id: MagicMock() if player_id == session.office_id else None,
+    )
+
+
 async def _office_plays_left(session: _Session) -> None:
     """Let Office play only the left channel."""
     session.scenario.mass.config.set_protocol_value("sonos_office", CONF_OUTPUT_CHANNELS, "left")
@@ -1064,6 +1074,26 @@ type Flip = Callable[[_Session], Awaitable[None]]
             id="dsp-on-the-last-member",
         ),
         pytest.param(
+            _room_correction_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="room-correction",
+        ),
+        pytest.param(
+            _room_correction_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office",),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="room-correction-on-the-last-member",
+        ),
+        pytest.param(
             _office_plays_left,
             "music",
             PlaybackMethod.CONTINUOUS,
@@ -1105,8 +1135,9 @@ async def test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_i
     played. That is the case while the queue is paused, just stopped, or steps to its next
     track; when the speakers take their next item ahead of time or play track by
     track; when the protocol keeps no session for another leader; when the session still feeds
-    a member that dropped off; when Office plays with DSP or other output channels than
-    Kitchen on a protocol without multi-device DSP; and when either queue mixes in an overlay.
+    a member that dropped off; when Office plays with DSP, room correction or other output
+    channels than Kitchen on a protocol without multi-device DSP; and when either queue mixes in
+    an overlay.
 
     :param flip: What makes the session one Office can not simply lead on, None when the
         playback method does.
@@ -2679,6 +2710,48 @@ async def test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_pass
     await scenario.advance(30)
 
     assert _state(scenario, _player_id(scenario, office)).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("before", ["never played", "stopped"])
+@pytest.mark.parametrize("audible", [True, False])
+async def test_an_input_selected_on_an_idle_sync_group_plays_on_its_members(
+    scenario: Scenario, before: str, audible: bool
+) -> None:
+    """
+    A sync group that plays nothing offers the inputs of its leader, and plays the selected one.
+
+    Kitchen would lead, so the TV input in the source menu of the group is Kitchen's. Selecting
+    it groups Office with Kitchen and switches Kitchen to its TV. The group stays together while
+    the TV plays, and lets go of its members when the input stays silent.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    group_id = await _sync_group(scenario, kitchen_id, office_id)
+    if before == "stopped":
+        await scenario.play(group_id)
+        await _stop(scenario, group_id)
+    kitchen.commands.clear()
+
+    menu = _state(scenario, group_id).source_list
+    assert [(x.id, x.owner_player_id) for x in menu if x.is_input] == [("tv", kitchen_id)]
+    await scenario.mass.players.select_source(group_id, "tv")
+    if audible:
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(1)
+
+    assert kitchen.commands == [
+        ("set_members", ["sonos_office"], None),
+        ("select_source", "tv"),
+    ]
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    await scenario.advance(30)
+    assert _state(scenario, office_id).synced_to == (kitchen_id if audible else None)
+    assert (_state(scenario, group_id).active_source == "tv") is audible
     await _stop(scenario, group_id)
 
 
