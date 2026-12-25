@@ -17,6 +17,78 @@ _PCM_FORMAT = AudioFormat(
 )
 
 
+def _write_tone(path: Path) -> None:
+    """Write a 1 second stereo sine tone wav to the given path."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ac",
+            "2",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_template", "opens"),
+    [
+        ("{tone}", True),
+        ("file://{tone}", False),
+        ("file:{tone}", False),
+        ("concat:{tone}|{tone}", False),
+    ],
+    ids=["local-path", "file-url", "file-url-without-host", "concat-protocol"],
+)
+def test_url_input_does_not_open_local_files(
+    tmp_path: Path, input_template: str, opens: bool
+) -> None:
+    """Only a plain local path opens a local file: a URL input stays on the network."""
+    tone = tmp_path / "tone.wav"
+    _write_tone(tone)
+    wav_format = AudioFormat(content_type=ContentType.WAV)
+    args = get_ffmpeg_args(
+        wav_format,
+        _PCM_FORMAT,
+        [],
+        input_path=input_template.format(tone=tone),
+        output_path=str(tmp_path / "out.wav"),
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert (result.returncode == 0) is opens, result.stderr
+
+
+def test_concat_demuxer_plays_local_parts(tmp_path: Path) -> None:
+    """A list of parts plays through the concat demuxer without the concat protocol."""
+    parts = [tmp_path / "part1.wav", tmp_path / "part2.wav"]
+    for part in parts:
+        _write_tone(part)
+    filelist = tmp_path / "parts.txt"
+    filelist.write_text(build_concat_filelist([str(part) for part in parts]))
+    out = tmp_path / "out.wav"
+    args = get_ffmpeg_args(
+        AudioFormat(content_type=ContentType.WAV),
+        _PCM_FORMAT,
+        [],
+        input_path=str(filelist),
+        output_path=str(out),
+        extra_input_args=["-safe", "0", "-f", "concat", "-i", str(filelist)],
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert result.returncode == 0, result.stderr
+    # both parts of one second each made it into the output
+    assert out.stat().st_size > 1.9 * _BYTES_PER_SECOND
+
+
 # -- _log_reader_task (decode-error flood guard) --
 
 

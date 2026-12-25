@@ -60,6 +60,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player import PlayerMedia, PlayerSource
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,

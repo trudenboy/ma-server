@@ -2708,6 +2708,17 @@ class SendspinPlayer(SendspinBasePlayer):
         super().ride_on(underlying_protocol_id)
         hand_static_delay_over(self.mass, self.protocol_id, underlying_protocol_id)
 
+    def rejoins_group(self, group_id: str) -> bool:
+        """
+        Return whether this protocol brings itself back to a group player it fell out of.
+
+        :param group_id: Id of the group player.
+        """
+        underlying_id = self.underlying_protocol_id
+        return underlying_id is not None and bridge_returns_to_group(
+            self.mass, underlying_id, group_id
+        )
+
     async def on_attach(self, player: Player) -> None:
         """Follow the client, from the volume, mute and controls it declares now."""
         await super().on_attach(player)

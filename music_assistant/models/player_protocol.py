@@ -1415,6 +1415,15 @@ class PlayerProtocol(ABC):
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
         )
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Scope provider preparation across auto-power and the ensuing source selection.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        yield
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the player.
@@ -1480,6 +1489,10 @@ class PlayerProtocol(ABC):
         if the 'needs_poll' property is True.
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
+
+    async def can_restart_lost_stream(self) -> bool:
+        """Check for a source change at the device before recovering a lost stream."""
+        return True
 
     async def refresh_volume(self) -> None:  # noqa: B027
         """

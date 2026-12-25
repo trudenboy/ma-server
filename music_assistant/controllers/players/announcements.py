@@ -101,6 +101,7 @@ class _RestorePoint:
     media_name: str | None
     # whether playback is resumed after the clip
     restore_playback: bool
+    source_session_id: str | None = None
     # filled while the players are unmuted and the temporary volume is applied: the
     # previous volume level per player id and the ids of the players that were muted
     volumes: dict[str, int] = field(default_factory=dict)
@@ -1060,6 +1061,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             else []
         )
         prev_source = player.active_source
+        session = self.audio_sources.get(player.player_id)
         prev_media = player.current_media
         prev_media_name = prev_media.title or prev_media.uri if prev_media else None
         # An announcement is transient: a player that is still busy with an earlier
@@ -1082,6 +1084,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             lending_group=lending_group,
             members=prev_members,
             source=prev_source,
+            source_session_id=session.playback_session_id if session else None,
             media=prev_media,
             media_name=prev_media_name,
             restore_playback=restore_playback,
@@ -1149,6 +1152,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             if active_queue := self.get_active_queue(player):
                 await self.mass.player_queues._handle_stop(active_queue.queue_id)
             else:
+                if restore_point.restore_playback and restore_point.source_session_id:
+                    await self._pause_source_for_announcement(player)
                 await self._handle_cmd_stop(player.player_id)
             # wait for the player to stop
             await self._wait_for_playback_state(player, PlaybackState.IDLE, 10, 0.4)
@@ -1274,8 +1279,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
                         player.player_id, player_ids_to_add=restore_point.members
                     )
                 if restore_point.restore_playback:
-                    # player was playing something before the announcement - try to resume
-                    # that here
+                    if restore_point.source_session_id:
+                        await self._restore_live_source(player, restore_point.source_session_id)
+                        return
                     await self._handle_cmd_resume(
                         player.player_id, restore_point.source, restore_point.media
                     )
@@ -1288,6 +1294,32 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 player.name,
                 err,
             )
+
+    async def _pause_source_for_announcement(self, player: Player) -> None:
+        """Give a live source a chance to pause before its output stops."""
+        if not (active := self._get_active_audio_source(player)):
+            return
+        source, provider = active
+        if source.can_play_pause:
+            try:
+                await provider.pause_for_announcement(source.item_id, player.player_id)
+            except Exception as err:  # noqa: BLE001 - the clip must still play
+                self.logger.warning("Could not pause %s: %s", source.name, err)
+
+    async def _restore_live_source(self, player: Player, source_session_id: str) -> None:
+        """Restore only the live source selection interrupted by this announcement."""
+        session = self.audio_sources.get(player.player_id)
+        if not session or session.playback_session_id != source_session_id:
+            return
+        if not (active := self._get_active_audio_source(player)):
+            return
+        source, provider = active
+        if await provider.resume_after_announcement(source.item_id, player.player_id):
+            # Until the provider reselects the source, Stop has no stream to close.
+            if session.playback_session_id == source_session_id:
+                session.paused = True
+            return
+        await self.select_source(player.player_id, session.active_source)
 
     async def _unmute_and_set_announcement_volume(
         self,

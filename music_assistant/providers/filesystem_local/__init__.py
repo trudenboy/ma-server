@@ -12,7 +12,7 @@ import posixpath
 import secrets
 import stat
 import urllib.parse
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -682,15 +682,19 @@ class LocalFileSystemProvider(MusicProvider):
             if folder_names_reread_due:
                 self._reread_paths |= await self._files_without_album_or_artist()
         file_checksums: dict[str, str] = {}
+        unavailable_mappings: dict[str, Mapping[str, Any]] = {}
         # NOTE: we always run a scan of the entire library, as we need to detect changes
         # we ignore any given mediatype(s) and just scan all supported files
         query = (
-            f"SELECT provider_item_id, details FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"SELECT media_type, item_id, provider_item_id, details, available "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
             f"WHERE provider_instance = '{self.instance_id}' "
             f"AND media_type in ('track', 'playlist', 'audiobook', 'podcast')"
         )
         for db_row in await self.mass.music.database.get_rows_from_query(query, limit=0):
             file_checksums[db_row["provider_item_id"]] = str(db_row["details"])
+            if not db_row["available"]:
+                unavailable_mappings[db_row["provider_item_id"]] = db_row
         # provider_mappings stores synthetic per-track ids for CUE sheets, not the
         # CUE path, so collect every track checksum per path for the scan classifier
         cue_file_checksums: dict[str, set[str]] = {}
@@ -800,6 +804,7 @@ class LocalFileSystemProvider(MusicProvider):
                     cur_filenames,
                     folder_signatures,
                 )
+            await self._mark_found_mappings_available(unavailable_mappings, cur_filenames)
             # register synthetic track IDs for unchanged CUE files so the
             # deletion pass does not treat them as removed
             for cue_item in unchanged_cue_items:
@@ -812,8 +817,16 @@ class LocalFileSystemProvider(MusicProvider):
                     continue
                 if is_multi_file_cue(cue_sheet):
                     continue
-                for cue_track in cue_sheet.tracks:
-                    cur_filenames.add(make_cue_track_id(cue_item.relative_path, cue_track.number))
+                cue_track_ids = {
+                    make_cue_track_id(cue_item.relative_path, cue_track.number)
+                    for cue_track in cue_sheet.tracks
+                }
+                cur_filenames.update(cue_track_ids)
+                # a CUE sheet can outlive its audio file, its tracks can't play then
+                if not cue_track_ids.isdisjoint(unavailable_mappings) and (
+                    await self._cue.find_audio_file(cue_item, cue_sheet)
+                ):
+                    await self._mark_found_mappings_available(unavailable_mappings, cue_track_ids)
             total_items = len(items_to_process)
             self.logger.info(
                 "Found %d changed/new items to process for %s",
@@ -1448,7 +1461,11 @@ class LocalFileSystemProvider(MusicProvider):
             if media_type == MediaType.SOUND_EFFECT:
                 return await self._get_stream_details_for_sound_effect(item_id)
             return await self._get_stream_details_for_track(item_id)
-        except FileNotFoundError:
+        except FileNotFoundError as err:
+            # the empty folder of a share or drive that is gone; asking also mounts a share again
+            if not await self._storage_reachable():
+                msg = f"Storage of {self.base_path} is not available"
+                raise ProviderUnavailableError(msg) from err
             self.logger.warning(
                 "File not found for media item %s",
                 item_id,
@@ -2957,6 +2974,17 @@ class LocalFileSystemProvider(MusicProvider):
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id
             )
+            if prior is not None:
+                # the overwrite replaces all mappings of this source, so carry along the other
+                # files of the track (a copy of its album in another folder) while this file
+                # still names that track
+                others = {
+                    x
+                    for x in prior.provider_mappings
+                    if x.provider_instance == self.instance_id and x.item_id != track.item_id
+                }
+                if others and compare_track(replace(prior, provider_mappings=others), track):
+                    track.provider_mappings.update(others)
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
             if prior is not None:
                 await self._drop_stale_album_links(track, prior)
@@ -3011,6 +3039,27 @@ class LocalFileSystemProvider(MusicProvider):
                 "%s no longer names album %s, unlinking it", track.item_id, linked_album.name
             )
             await self.mass.music.tracks.remove_album_link(prior.item_id, linked_album.item_id)
+
+    async def _mark_found_mappings_available(
+        self, unavailable_mappings: Mapping[str, Mapping[str, Any]], found: set[str]
+    ) -> None:
+        """
+        Mark the unavailable library items whose unchanged file is found available again.
+
+        :param unavailable_mappings: The unavailable provider mappings by provider item id.
+        :param found: The ids/paths whose file is found.
+        """
+        for item_id in unavailable_mappings.keys() & found:
+            mapping = unavailable_mappings[item_id]
+            # the item may be removed from the library while the sync runs
+            with contextlib.suppress(MediaNotFoundError):
+                await self.mass.music.update_provider_mapping(
+                    MediaType(mapping["media_type"]),
+                    mapping["item_id"],
+                    self.instance_id,
+                    item_id,
+                    available=True,
+                )
 
     async def _process_orphaned_albums_and_artists(self) -> None:
         """Process deletion of orphaned albums and artists."""
@@ -5125,6 +5174,10 @@ class LocalFileSystemProvider(MusicProvider):
                         with os.fdopen(temp_fd, "w", encoding="utf-8") as _file:
                             if old_fd >= 0:
                                 _copy_file_security(old_fd, _file.fileno())
+                                # an SMB server refuses to rename over a file that is still open,
+                                # and the Linux CIFS client then deletes the old playlist
+                                probe_fd, old_fd = old_fd, -1
+                                os.close(probe_fd)
                             _file.write(data)
                         os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     except BaseException:

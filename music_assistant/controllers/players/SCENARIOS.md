@@ -1895,6 +1895,20 @@ as a WiiM does, still plays Downstairs, so Office is taken back.
   - `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
   - `test_grouping.py::test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source`
 
+### GROUP-90 · A sync group that plays nothing plays the input the user selects
+
+Downstairs, a sync group of the soundbars Kitchen and Office, has not played yet or was stopped.
+Its source menu offers the inputs of Kitchen, which would lead it. The user selects the TV input:
+Office joins Kitchen, and Kitchen switches to its TV. Downstairs stays together while the TV plays,
+and lets its members go when the input stays silent.
+
+While Kitchen is switched off at a plug, the menu offers the inputs of Office instead.
+
+- End-to-end: **possible with** two speakers of one kind that have an input to select.
+- Proven by:
+  - `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+  - `test_group_power_on.py::test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on`
+
 ### GROUP-48 · A sync group is not led by a member that can group with none of the others
 
 Downstairs is a sync group of Garden, Kitchen and Office, in that order, and Garden shares no
@@ -2130,6 +2144,26 @@ command waits, and the source plays on all three once Den has started up.
 - Proven by:
   - `test_group_power_on.py::test_a_selection_of_a_queue_switches_no_member_on`
   - `test_group_power_on.py::test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group`
+
+### GROUP-91 · An input that is selected on a group stays that of the member that offered it
+
+Kitchen comes before Office in the idle sync group Downstairs, and is switched off at its plug. So
+the source menu of Downstairs offers the TV input of Office. A user who may use Office and not
+Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
+up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too. That
+also holds when the user selects the queue of Downstairs, or the input again, while Kitchen starts
+up. When the user takes Office out of Downstairs meanwhile, the command is refused.
+
+A client can also name an input of Kitchen, which the menu does not offer while Kitchen is off. Once
+Kitchen has started up it leads Downstairs and plays that input, but not for a user who may not use
+Kitchen: the command is refused.
+
+- End-to-end: **possible with** a power control the lab can switch, and two speakers of one kind
+  that have an input to select.
+- Proven by:
+  - `test_group_power_on.py::test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it`
+  - `test_group_power_on.py::test_an_input_is_refused_when_its_member_is_taken_out_meanwhile`
+  - `test_group_power_on.py::test_an_input_that_a_power_on_brings_needs_access_to_its_member`
 
 ### GROUP-57 · A start tells the protocols of a member that its power is back
 
@@ -2841,6 +2875,22 @@ and the server no longer holds it for a queue that a command halted.
 - End-to-end: **no**: a client sees no difference; the test reads the server's own record of the
   queue.
 - Proven by: `test_stopped_queue.py::test_a_queue_whose_content_went_is_not_one_a_command_halted`
+
+### PAUSE-25 · A track added to an emptied queue plays from its start
+
+A speaker with a pause of its own is 5 s into a track of its queue: it plays, is paused or is
+stopped. The queue is cleared, or moved to the Hall speaker without playing it there. A track is
+added to the empty queue and played: it plays from its start, not from 5 s. The same goes when
+the speaker takes a second to stop after the clear and reports its place in the cleared stream
+meanwhile, when another command holds the speaker for a second as the queue is cleared, and for
+an empty queue that a restart brings back with the position of a track it no longer holds.
+
+- End-to-end: **possible with** a check of the lab that clears a queue 5 s into a track, adds a
+  track to it and plays it.
+- Proven by:
+  - `test_stopped_queue.py::test_a_track_added_to_an_emptied_queue_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_a_queue_cleared_while_it_played_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_an_empty_queue_that_kept_a_position_plays_from_its_start`
 
 ### PAUSE-13 · A queue that played out on a speaker that stays busy keeps its place
 

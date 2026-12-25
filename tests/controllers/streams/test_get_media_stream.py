@@ -38,7 +38,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.file_stream import declared_frames
 from music_assistant.controllers.streams.inband_titles import (
     apply_heard_inband_title,
     record_inband_title,
