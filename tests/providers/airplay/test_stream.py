@@ -49,6 +49,12 @@ from tests.common import use_queue_id_binding
 
 START_UNIX_MS = 1_750_000_000_000
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
+# status lines of a native stream to a receiver that lists ALAC and AAC
+ROUTE_NATIVE = "[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=0"
+CAPABILITIES = (
+    "[STATUS] capabilities requested={requested} realtime_formats=0x440000 realtime_known=1 "
+    "buffered_formats=0x440000 buffered_known=1 aac_formats={aac_formats}"
+)
 
 
 def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> MagicMock:
@@ -559,6 +565,126 @@ def test_parse_route_status_records_the_buffered_route(line: str, buffered: bool
     assert stream.buffered_route is buffered
 
 
+@pytest.mark.parametrize("codec", [ContentType.ALAC, ContentType.AAC])
+async def test_cli_args_ask_for_aac_only(codec: ContentType) -> None:
+    """The binary is asked for AAC when the player is to be sent it, and for nothing otherwise."""
+    player = _make_player()
+    player.stream_codec = codec
+
+    args = await _build_args(player)
+
+    if codec == ContentType.AAC:
+        assert _arg_value(args, "--codec") == "aac"
+    else:
+        assert "--codec" not in args
+
+
+def test_an_aac_stream_runs_on_the_buffered_route(caplog: pytest.LogCaptureFixture) -> None:
+    """A stream the binary sends as AAC is buffered and named so, also after another route line."""
+    player = _make_player()
+    player.stream_codec = ContentType.AAC
+    stream = AirPlayStream(player)
+    stream.session = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        stream._parse_route_status(ROUTE_NATIVE)
+        assert caplog.text == ""
+        stream._parse_capabilities_status(
+            CAPABILITIES.format(requested="0x400000", aac_formats="0x400000")
+        )
+
+    assert stream.output_codec == ContentType.AAC
+    assert stream.buffered_route is True
+    assert stream.active_route == "AirPlay 2 (buffered, PTP, AAC)"
+    assert "Streaming to Player A via AirPlay 2 (buffered, PTP, AAC)" in caplog.text
+    stream.session.publish_output_plan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("route", "capabilities", "expected_route"),
+    [
+        (
+            ROUTE_NATIVE,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            "AirPlay 2 (native, PTP)",
+        ),
+        # the compatibility flow, which reports no formats at all
+        (
+            "[STATUS] route protocol=airplay2 flow=raop-compat timing=ntp buffered=0",
+            "[STATUS] capabilities requested=0x0 realtime_formats=0x0 realtime_known=0 "
+            "buffered_formats=0x0 buffered_known=0 aac_formats=0x0",
+            "AirPlay 2 (raop-compat, NTP)",
+        ),
+    ],
+    ids=["native", "compat"],
+)
+def test_a_receiver_that_is_not_sent_aac_gets_alac(
+    route: str, capabilities: str, expected_route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stream the binary sends as ALAC although AAC was asked for reads as the ALAC it is."""
+    player = _make_player()
+    player.stream_codec = ContentType.AAC
+    stream = AirPlayStream(player)
+    stream.session = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        stream._parse_route_status(route)
+        stream._parse_capabilities_status(capabilities)
+
+    assert stream.output_codec == ContentType.ALAC
+    assert stream.buffered_route is False
+    assert f"Streaming to Player A via {expected_route}" in caplog.text
+    # the playback details were published for AAC, before the receiver was connected
+    stream.session.publish_output_plan.assert_called_once_with(player, stream, stream.session.media)
+
+
+@pytest.mark.parametrize(
+    ("known", "line", "streaming_mode", "expected"),
+    [
+        (
+            None,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x400000"),
+            STREAMING_MODE_AUTO,
+            True,
+        ),
+        # listed for the buffered stream, but the binary knows it does not play it
+        (
+            True,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            STREAMING_MODE_AUTO,
+            False,
+        ),
+        # NTP timing the user forced takes no AAC, whatever the receiver takes
+        (
+            True,
+            CAPABILITIES.format(requested="0x40000", aac_formats="0x0"),
+            STREAMING_MODE_AP2_NTP,
+            True,
+        ),
+        # the compatibility flow reports nothing about the receiver
+        (
+            True,
+            "[STATUS] capabilities requested=0x0 realtime_formats=0x0 realtime_known=0 "
+            "buffered_formats=0x0 buffered_known=0 aac_formats=0x0",
+            STREAMING_MODE_AUTO,
+            True,
+        ),
+    ],
+    ids=["learned", "corrected", "ntp", "compat"],
+)
+def test_the_binary_tells_whether_a_receiver_can_be_sent_aac(
+    known: bool | None, line: str, streaming_mode: str, expected: bool
+) -> None:
+    """A native stream of either codec corrects what discovery told about AAC."""
+    player = _make_player()
+    player.streaming_mode = streaming_mode
+    player.aac_supported = known
+
+    AirPlayStream(player)._parse_capabilities_status(line)
+
+    assert player.aac_supported is expected
+
+
 def test_ntp_fallback_clears_the_buffered_route() -> None:
     """A buffered request that ends up on NTP timing streams realtime."""
     stream = AirPlayStream(_make_player())
@@ -764,6 +890,7 @@ async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with()
     ):
         args = await stream._build_cli_args()
     assert _arg_value(args, "--latency") == "2500"
+    assert stream.queue_depth_ms == 2500
     stream._parse_route_status("[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=1")
     stream._parse_latency_status(
         "[STATUS] latency lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0"
@@ -5838,6 +5965,24 @@ def test_content_cut_after_a_new_anchor_is_not_reconciled() -> None:
     )
 
     assert stream._start_position == 30.0
+
+
+def test_a_moved_position_counts_from_the_start_of_the_stream_itself() -> None:
+    """A member that joined later reports what it plays, and tells it to the receiver."""
+    player = _make_player()
+    player.corrected_elapsed_time = 42.0
+    stream = AirPlayStream(player)
+    # it joined 30 s into the source, and played 12 s since
+    stream._start_position = 30.0
+    stream._start_ack = (START_UNIX_MS, START_UNIX_MS + 5)
+
+    with patch.object(stream, "announce_position_at") as announce:
+        stream.move_position(100.5)
+
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 142.5
+    announce.assert_called_once_with(START_UNIX_MS + 5)
+    stream._update_elapsed(13.0)
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 143.5
 
 
 def test_content_cut_status_line_tolerates_malformed_line() -> None:
