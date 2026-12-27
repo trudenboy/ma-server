@@ -540,8 +540,9 @@ of it the same short time (the lead) after it came:
   adjustment has play earlier needs its audio that much sooner. The lead follows the members of
   the moment.
 - **The source is opened late**: when the audio it gives is heard a lead later, so nothing of it
-  waits for the start. The start waits for its first audio, so a source that refuses or fails
-  fails the start. A source that can run ahead gets no head start
+  waits for the start. The start waits until the server hands over the first of it, so a source
+  that refuses or fails before that fails the start. For most sources that is no proof of audio:
+  the server inserts silence while they have none. A source that can run ahead gets no head start
   (`keeps_live_source_reserve`), as that would add to the delay for good.
 - **The reserve is kept.** What is fed but not heard yet covers a source that stalls. A clock of
   the source that is slightly off and a small loss of audio are steered out with
@@ -670,6 +671,11 @@ When `device-prevent-playback=1` is received:
 - User switched the device to another input source
 - Device is powered off
 - Streaming session removes the player from the active session
+
+It only counts once playback on the stream has started. A Denon AVR-X2700H and a Sonos Port also
+send it, with a `0` right behind it, while a session is set up: the Port when it still holds the
+session it lost the network on. A source that is chosen on the device in that short time is
+therefore not noticed.
 
 ## External CLI Binaries
 

@@ -410,8 +410,14 @@ class AuthResult:
     access_token: str | None = None
     # the one-time code its client completes a redirect sign-in with (auth/exchange)
     authorization_code: str | None = None
-    # where the client returns to; on a failure only when the client is told the reason there
+    # where the client returns to
     return_url: str | None = None
+    # whether the client completes a redirect sign-in with a one-time code; such a client is
+    # told at its return_url why the sign-in failed
+    uses_one_time_code: bool = False
+    # whether a redirect sign-in was started on the sign-in page of the server, where a failed
+    # one leads back to
+    from_sign_in_page: bool = False
     # the sign-in method id of the provider that completed a redirect sign-in
     provider_id: str | None = None
     # what a redirect sign-in was for; only a login signs a user in
@@ -505,6 +511,10 @@ class BuiltinLoginProvider(LoginProvider):
         """
         super().__init__(mass, provider_id, config)
         self._rate_limiter = LoginRateLimiter()
+        # Counts wrong current passwords by user id, as users can change their own username
+        self._password_change_rate_limiter = LoginRateLimiter(subject="user_id")
+        # Stops concurrent changes from passing the rate limit check before failures land
+        self._password_change_lock = asyncio.Lock()
         # Bounds concurrent password hashing, so a flood of logins cannot saturate the CPU
         self._hash_semaphore = asyncio.Semaphore(2)
 
@@ -610,6 +620,7 @@ class BuiltinLoginProvider(LoginProvider):
         # Hash password using user_id for enhanced security
         password_hash = await self._hash_password(password, user.user_id)
         await self.auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, password_hash)
+        user.has_password = True
 
         return user
 
@@ -620,21 +631,39 @@ class BuiltinLoginProvider(LoginProvider):
         :param user: The user.
         :param old_password: Current password for verification.
         :param new_password: The new password.
+        :return: False when the current password is wrong.
+        :raises RateLimited: If a wrong current password was given too many times.
         """
-        # Verify old password first using user_id
-        old_password_hash = await self._hash_password(old_password, user.user_id)
-        existing_user = await self.auth_manager.get_user_by_provider_link(
-            AuthProviderType.BUILTIN, old_password_hash
-        )
+        async with self._password_change_lock:
+            allowed, remaining_delay = await self._password_change_rate_limiter.check_rate_limit(
+                user.user_id
+            )
+            if not allowed:
+                self.logger.warning(
+                    "Password change throttled for user '%s'. %d seconds remaining.",
+                    user.username,
+                    remaining_delay,
+                )
+                raise RateLimited(
+                    f"Too many failed attempts. Please try again in {remaining_delay} seconds."
+                )
 
-        if not existing_user or existing_user.user_id != user.user_id:
-            return False
+            # Verify old password first using user_id
+            old_password_hash = await self._hash_password(old_password, user.user_id)
+            existing_user = await self.auth_manager.get_user_by_provider_link(
+                AuthProviderType.BUILTIN, old_password_hash
+            )
 
-        # Update password link with new hash using user_id
-        new_password_hash = await self._hash_password(new_password, user.user_id)
-        await self.auth_manager.update_provider_link(
-            user, AuthProviderType.BUILTIN, new_password_hash
-        )
+            if not existing_user or existing_user.user_id != user.user_id:
+                await self._password_change_rate_limiter.record_failed_attempt(user.user_id)
+                return False
+            await self._password_change_rate_limiter.clear_attempts(user.user_id)
+
+            # Update password link with new hash using user_id
+            new_password_hash = await self._hash_password(new_password, user.user_id)
+            await self.auth_manager.update_provider_link(
+                user, AuthProviderType.BUILTIN, new_password_hash
+            )
 
         return True
 
