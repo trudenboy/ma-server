@@ -3944,5 +3944,19 @@
   "provider.ytmusic.manifest.description": "Stream songs and podcasts from YouTube Music.",
   "provider.ytmusic.media.recommendations.mixed_for_you.name": "Mixed for you",
   "provider.ytmusic.setup_flow.user.description": "YouTube Music has no sign-in for other apps, so you copy a cookie from your browser. You need YouTube Music Premium. The [documentation](https://www.music-assistant.io/music-providers/youtube-music/) shows these steps with pictures.\n\n1. Install the **YT Music PO Token Generator** (in Home Assistant it is an app) and start it. YouTube Music does not play without it.\n\n2. Open [music.youtube.com](https://music.youtube.com) in a private browser window and sign in.\n\n3. Open the developer tools of your browser, choose the **Network** tab and enter `/browse` in the filter.\n\n4. Open one of your playlists. Select the request that appears and copy the value of **Cookie** under **Request Headers**.\n\n5. Close the private window without signing out, and paste the cookie below.",
-  "provider.ytmusic.setup_flow.user.title": "Connect YouTube Music with a cookie"
+  "provider.ytmusic.setup_flow.user.title": "Connect YouTube Music with a cookie",
+  "provider.zvuk_music.config_entries.quality.description": "Select preferred audio quality.",
+  "provider.zvuk_music.config_entries.quality.label": "Audio quality",
+  "provider.zvuk_music.config_entries.quality.options.high": "High (320 kbps)",
+  "provider.zvuk_music.config_entries.quality.options.lossless": "Lossless (FLAC)",
+  "provider.zvuk_music.config_entries.token.description": "Enter your Zvuk Music X-Auth-Token. See the documentation for how to obtain it.",
+  "provider.zvuk_music.config_entries.token.label": "Zvuk Music Token",
+  "provider.zvuk_music.errors.login_failed": "Could not sign in to Zvuk Music with this token. See the documentation for how to obtain a fresh X-Auth-Token.",
+  "provider.zvuk_music.manifest.description": "Stream music from Zvuk Music service.",
+  "provider.zvuk_music.media.folder.editorial.name": "Collections",
+  "provider.zvuk_music.media.folder.made_for_you.name": "Made for you",
+  "provider.zvuk_music.media.recommendations.editorial.name": "Collections",
+  "provider.zvuk_music.media.recommendations.editorial.subtitle": "Editorial playlists from Zvuk by genre",
+  "provider.zvuk_music.setup_flow.user.description": "Music Assistant needs your personal Zvuk X-Auth-Token to reach your account and library.",
+  "provider.zvuk_music.setup_flow.user.title": "Connect to Zvuk"
 }
