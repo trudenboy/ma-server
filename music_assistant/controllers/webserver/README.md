@@ -103,9 +103,10 @@ is a household member: it always holds the read scopes of a guest plus player an
 control, and the scopes its granted scopes are of no use without. The scopes that reach
 into accounts, the private things of other members or the server itself (`users.manage`,
 `users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
-`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
-when its role, or the scopes of its custom role, change, so its clients reconnect with the
-new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
+`system.manage`) stay with the builtin admin role. The live sessions of a user, and the
+Sendspin connections forwarded for it, are closed when its role, or the scopes of its custom
+role, change, so its clients reconnect with the new scopes. The last enabled admin can not
+lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -175,6 +176,11 @@ Manages individual WebSocket connections:
   a user, lists and unlinks those of a user, and finds, links or creates the user of a sign-in. It
   works on the users and the database of the authentication manager, which keeps the schema and
   the rules for usernames, email addresses and roles
+
+**Sign-in policy ([sign_in_policy.py](sign_in_policy.py)):**
+- `SignInPolicyManager`, which the authentication manager holds as `policy`: the two settings of
+  the sign-in policy, the rule for switching passwords off and what is in force right now (see
+  [The Sign-in Policy](#the-sign-in-policy))
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
@@ -279,7 +285,7 @@ app with its query kept: the web app has its own sign-in page and reads a join c
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
    question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
-   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   the configured base URL and External URL, `my.home-assistant.io` and the app URLs (see
    `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
@@ -425,11 +431,13 @@ password: its rows in `user_identities` and its Home Assistant links in one shap
 them. Users do both for themselves; for another user listing needs the `users.read` scope and
 unlinking the `users.manage` scope.
 
-- Users can not unlink their own last way in: with no password and no other identity left, the
-  unlink is refused (`last_sign_in_method`). An identity or a Home Assistant account whose auth
-  provider is not loaded does not count as another one; in the Home Assistant add-on a Home
-  Assistant account always counts. An administrator can unlink the last one of another user.
-  The password itself is never unlinked this way
+- Users can not unlink their own last way in: with no other identity left and no password, or
+  one that [the sign-in policy](#the-sign-in-policy) switches off, the unlink is refused
+  (`last_sign_in_method`). The stored setting counts, also while it is not in force and
+  passwords work for every user. An identity or a Home Assistant account whose auth provider is
+  not loaded does not count as another one; in the Home Assistant add-on a Home Assistant
+  account always counts. An administrator can unlink the last one of another user. The password
+  itself is never unlinked this way
 - `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
   of another user, the password (`builtin`) included. It refuses the own account
   (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
@@ -462,6 +470,39 @@ carries to the callback:
   the remote app: to the address a sign-in over the same connection returns to when it does not
   ask for the app; over Ingress, which offers no redirect sign-in, to the one of a direct
   connection
+
+### The Sign-in Policy
+
+An administrator sets two things for the whole server:
+
+- **Password sign-in** (`password_login_enabled`, on by default): when it is off, only
+  administrators sign in with a password. The sign-in of any other user is refused with
+  `password_login_disabled`, after its password was verified
+- **The sign-in method that opens by itself** (`auto_launch_provider_id`, none by default): the
+  login page of a client starts it right away, where it can start that method; the server's own
+  `/login` page does not. It is the id a client starts the sign-in with, of a loaded auth
+  provider that signs in through the browser; choosing any other is refused
+  (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded:
+  `auth/policy` still returns it and a save can pass it unchanged, and the login page gets none
+  meanwhile
+
+Password sign-in can be switched off while at least one enabled administrator has a linked
+identity or Home Assistant account at an auth provider that is loaded, available and signs in
+through the browser. Otherwise that is refused (`policy_no_admin_identity`).
+
+The same rule decides what is in force. While password sign-in is switched off and the rule does
+not hold, because the provider is gone or the administrator was disabled or unlinked, passwords
+work for every user, and the log says so once. As soon as the rule holds again, they no longer do.
+The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
+also work during a start until the auth providers have loaded.
+
+The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
+and Ingress work as always, and a password can still be set and changed.
+
+`auth/policy` returns the stored policy and whether passwords can be switched off (`users.read`
+scope), `auth/policy/update` sets both values (`users.manage` scope), and a login page gets the
+sign-in methods with what is in force from `auth/signin_methods`, without a sign-in. The settings
+are two rows in the `settings` table; without them the defaults hold.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -757,6 +798,12 @@ webserver binds the player to the API connections of the same browser or app:
 The binding follows the connection a player came in over, so a client that connects to the
 Sendspin server directly is bound to nothing.
 
+A connection forwarded over `/sendspin` is also on record with the user it signed in as, and
+with its access token when it has one. It is closed together with the API connections of that
+user or token, after which the player reconnects and is forwarded with the access its user has
+then. Over remote access the record holds neither: a session ends together with its API
+connection, and its Sendspin connection with it.
+
 ## Security Considerations
 
 ### Authentication
@@ -765,7 +812,9 @@ Sendspin server directly is bound to nothing.
   few public commands marked `authenticated=False` (such as `auth/login`)
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
-- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords
+- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords.
+  A password sign-in counts as failed from the moment it starts until it succeeds, so attempts
+  that arrive at the same time share one limit
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them
@@ -835,7 +884,8 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    `AuthenticationFailed` and handles a sign-in with the purpose `link` itself
 5. The provider is not registered anywhere: the authentication manager works with every loaded
    auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
-   asks it to start or complete a sign-in, so the user gets its reason
+   asks it to start or complete a sign-in, so the user gets its reason. `auth/signin_methods`
+   lists it with that reason
 
 An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
 depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
@@ -962,6 +1012,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
 ├── api_docs.py                         # API documentation generator

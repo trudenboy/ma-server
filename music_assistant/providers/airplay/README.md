@@ -631,7 +631,7 @@ Handled in `_handle_dacp_request()` in [provider.py](provider.py):
 | `/ctrl-int/1/volumeup` | Increase volume |
 | `/ctrl-int/1/volumedown` | Decrease volume |
 | `/ctrl-int/1/shuffle_songs` | Toggle shuffle |
-| `dmcp.device-volume=X` | Volume changed at the device |
+| `dmcp.device-volume=X` | Volume changed at the device, or muted there (`-144`) |
 | `device-prevent-playback=1` | Device switched to another source or powered off |
 | `device-prevent-playback=0` | Device ready for playback again |
 
@@ -1031,6 +1031,8 @@ Sendspin schedules the first chunk of a stream as far ahead of now as the lead t
 
 - **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, the floor for a joiner without a readiness projection: the lead is reported before any projection exists. So the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
 - **Warm restart** (a seek or next on a connected CLI, or the resume after a pause): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
+
+Beside that lead the bridge reports the least it has to be ahead for the rest of the stream (`BRIDGE_MIN_BUFFER_MS`, `_BridgeTransport.min_buffer_ms`), which is all Sendspin keeps to on a live source, so the whole group hears a line-in or a radio station that much later. It is what a native stream gives a live source on a buffered route, and more for a deeper `buffer_depth` or a negative sync offset.
 
 A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.
 

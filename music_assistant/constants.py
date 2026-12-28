@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 144
+API_SCHEMA_VERSION: Final[int] = 145
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -304,6 +304,7 @@ CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
 CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
 # default. "global" resolves to the queue-controller value (like the log_level "GLOBAL" pattern);
@@ -841,6 +842,12 @@ CONF_ENTRY_MANUAL_DISCOVERY_IPS = ConfigEntry(
     default_value=[],
     required=False,
     multi_value=True,
+)
+
+CONF_ENTRY_TAKE_OVER_PLAYBACK = ConfigEntry(
+    key=CONF_TAKE_OVER_PLAYBACK,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
 )
 
 CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(

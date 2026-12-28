@@ -138,7 +138,9 @@ from .constants import (
     CONF_PAIRING_PIN,
     CONF_PAIRING_TOKEN,
     CONF_SENDSPIN_STATIC_DELAY,
+    CONF_SMOOTH_TRANSITIONS,
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_INPUT_ACTION,
     CONF_SOURCE_INPUT_DECLINED,
     CONF_SOURCE_NAME,
@@ -154,6 +156,9 @@ from .constants import (
     PAIR_METHOD_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_AUTOSTART_OFF,
+    SOURCE_DELAY_HIGH,
+    SOURCE_DELAY_LOW,
+    SOURCE_DELAY_NORMAL,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
     TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
@@ -203,6 +208,14 @@ _OUTPUT_DELAY_COMMANDS = frozenset({PlayerCommand.SET_OUTPUT_DELAY, PlayerComman
 # A crossfade is mixed at one sample rate before it reaches a Sendspin client.
 _CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.to_dict(), "hidden": True}
+)
+
+# A group follows the setting of the player whose session plays for it.
+CONF_ENTRY_SMOOTH_TRANSITIONS = ConfigEntry(
+    key=CONF_SMOOTH_TRANSITIONS,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=True,
+    required=False,
 )
 
 # Player types that can render a line-in, so groups and pairs stay selectable.
@@ -627,6 +640,17 @@ class SendspinBasePlayer(PlayerProtocol):
                         default_value=DEFAULT_SOURCE_NAME,
                     )
                 )
+            entries.append(
+                ConfigEntry(
+                    key=CONF_SOURCE_DELAY,
+                    type=ConfigEntryType.STRING,
+                    options=[
+                        ConfigValueOption(delay)
+                        for delay in (SOURCE_DELAY_LOW, SOURCE_DELAY_NORMAL, SOURCE_DELAY_HIGH)
+                    ],
+                    default_value=SOURCE_DELAY_NORMAL,
+                )
+            )
             entries.append(
                 ConfigEntry(
                     key=CONF_ALLOW_AUDIO_ANALYSIS,
@@ -1492,8 +1516,6 @@ class SendspinPlayer(SendspinBasePlayer):
     # The queue the metadata last published was held for at the position of an announcement.
     _published_held_queue_id: str | None = None
     playback_session: SendspinPlaybackSession
-    # set once the format a client asks for could not be read from its player role
-    _requested_format_unreadable: ClassVar[bool] = False
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
     # the static delay a native client and its config last agreed on, None until it reported one
     _agreed_static_delay: int | None = None
@@ -1745,8 +1767,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Silence the player while what it plays is paused, ready for a play_media to play on.
 
-        The group stream ends as on a stop, while bridged players keep the connection to
-        their device for the resume.
+        The audio fades out first, where the players of the group can take that. The group
+        stream then ends as on a stop, while bridged players keep the connection to their
+        device for the resume.
         """
         self.logger.debug("Received HOLD command on player %s", self.display_name)
         await self._stop_playback(hold=True)
@@ -1850,7 +1873,10 @@ class SendspinPlayer(SendspinBasePlayer):
         if queue.current_item is not None and queue.current_item.duration:
             # the position can run past the reported duration, which a seek refuses
             position = min(position, int(queue.current_item.duration))
-        self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
+        # a task keeps the context it is created in: restarted by the server itself, so it
+        # takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
 
     def layout_channel_count(self) -> int | None:
         """
@@ -2411,6 +2437,7 @@ class SendspinPlayer(SendspinBasePlayer):
             quality_entry.hidden = isinstance(player_role, BridgePlayerRole)
             entries.append(quality_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
+        entries.append(CONF_ENTRY_SMOOTH_TRANSITIONS)
 
         if self.supports_static_delay:
             entries.append(
@@ -2714,7 +2741,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         End the group stream and the playback session.
 
-        :param hold: The stop stands in for a pause: bridges are told to hold instead of stop.
+        :param hold: The stop stands in for a pause: the audio fades out first, and bridges
+            are told to hold instead of stop.
         """
         # A new item scheduled for its first audio is not shown yet: the group stop below
         # freezes what is in effect (the previous item) and drops the scheduled one.
@@ -2739,6 +2767,12 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._last_beat_anchor_us = None
                 if (visualizer_role := self._visualizer_role) is not None:
                     visualizer_role.clear_beat_schedule()
+        if hold:
+            generation = self._play_generation
+            await self.playback_session.fade_out()
+            if generation != self._play_generation:
+                # the player moved to another group during the fade, which the stop would end
+                return
         # group.stop() snapshots the live position, which it can only do while the push
         # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
         # goes in finally so a failing group stop can't strand the session, and nothing
@@ -3097,17 +3131,7 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         if not isinstance(player_role, PlayerV1Role):
             return None
-        # the player role keeps this format to itself
-        try:
-            return player_role._client_format
-        except AttributeError:
-            if not SendspinPlayer._requested_format_unreadable:
-                SendspinPlayer._requested_format_unreadable = True
-                self.logger.warning(
-                    "Cannot read the format Sendspin clients ask for, the sample rate of "
-                    "a group's next session is predicted from their first choice"
-                )
-            return None
+        return player_role.client_format
 
     def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
         """
