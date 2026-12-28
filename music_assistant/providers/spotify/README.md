@@ -194,13 +194,24 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   all. A request that finds the engine gone (a resume after a pause, a seek the engine
   would not take, a normalization switch that changed) gets a fresh run, which seeks the
   same way before any audio is released.
+- **An episode plays from where it was asked to**: Spotify keeps a resume point for podcast
+  episodes and audiobook chapters, and the engine starts them there by itself. A run asked
+  for the start of one waits for the engine's first `playing` report, with the audio held in
+  the cushion. At the start of the item that audio is kept, so nothing is lost and no seek
+  is needed; further in, or with no report within 5 s (`_START_POSITION_TIMEOUT_S`), it is
+  dropped and the engine is sought to 0. A `buffering` report does not count: the engine can
+  report 0 while it loads and then play from further in. That also makes it look as if it took
+  a seek it dropped, so a run that had no report yet checks once more after the seek. Tracks
+  have no resume point and skip all this.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. A start on *another player* while a run plays is refused at once with
   `ProviderStreamHeldError`, naming the player that holds Spotify: the run delivers at
-  playback pace, so nothing would free the slot within the wait budget anyway. The slot
+  playback pace, so nothing would free the slot within the wait budget anyway. With the
+  account's take-over setting on, a start for a user stops that player instead (see the
+  stream slots in `controllers/player_queues/README.md`). The slot
   frees the moment an item's audio has *fully arrived* — the buffer's fill closes the
   provider stream at EOF, which tears the run down, and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
@@ -246,6 +257,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   clock restarts after any gap instead of making it up, since catching up would mean
   exactly that unpaced burst. What is read and dropped (see below) is paced too, without
   the burst, which is left to the audio after it.
+- **The FIFO's capacity adds to that burst**: PulseAudio fills an empty FIFO as fast as it
+  can, so what it holds is asked of the engine on top of the burst at every start and
+  seek. Linux sizes a pipe in memory pages, which on a host with 16 KB pages (e.g. a
+  Raspberry Pi 5) is four times as much and more than the engine delivers in time: the
+  shortfall ends up as silence in the audio. `PipeSink` therefore sets one capacity for
+  every host, 64 KB or about 0.2s.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

@@ -173,6 +173,17 @@ class PlaybackQuirk(Enum):
     REQUIRES_ZERO_WAV_DATA_SIZE = "requires_zero_wav_data_size"
     """The player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
 
+    REQUIRES_CONTENT_RANGE = "requires_content_range"
+    """
+    The player needs a stream it asks for as a part of a file to be answered as one.
+
+    Set this for a player that asks for a live source or a radio station with a Range
+    request that names both ends, and that only plays when the answer is that part of a
+    file with a length. Such a request for the first bytes of the stream is answered with
+    those bytes of a stream of its own, which declares a size and ends there. Every other
+    request is answered as for any player.
+    """
+
 
 # the deprecated properties of a protocol that a quirk stands for
 _DEPRECATED_QUIRK_PROPERTIES = {
@@ -570,6 +581,16 @@ class PlayerProtocol(ABC):
 
         Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
         generic setting when it gives no sample rates setting of its own.
+        """
+        return False
+
+    @property
+    def needs_short_hls_segments(self) -> bool:
+        """
+        Return whether the player needs short segments in an HLS stream with a length.
+
+        Set this for a player that can not hold two segments of 10 seconds of FLAC: it gets
+        segments of 2 seconds. A live HLS stream has short segments for every player.
         """
         return False
 
