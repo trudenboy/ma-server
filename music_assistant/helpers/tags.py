@@ -1750,7 +1750,9 @@ def get_apev2_image(input_file: str) -> bytes | None:
 
 
 async def get_embedded_image(
-    input_file: str, opener: Callable[[str, int], int] | None = None
+    input_file: str,
+    opener: Callable[[str, int], int] | None = None,
+    verify_ssl: bool = True,
 ) -> bytes | None:
     """
     Return embedded image data.

@@ -76,12 +76,10 @@ from music_assistant.helpers.compare import (
     compare_external_ids,
     compare_strings,
     compare_track,
-    match_ranked_tracks,
 )
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.external_ids import (
     external_item_id,
-    normalize_external_id,
     normalize_external_ids,
 )
 from music_assistant.helpers.json import serialize_to_json
@@ -95,7 +93,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
-    from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
     from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
 
 
@@ -117,7 +114,6 @@ class ArtistsController(MediaControllerBase[Artist]):
         # later in the scan never gets one, and dropped with the object, so the next add asks
         # again (through the MusicBrainz cache)
         self._match_lookups: dict[int, _ArtistLookups] = {}
-        self._listenbrainz = ListenBrainzClient(mass)
         # register (extra) api handlers
         api_base = self.api_base
         self.mass.register_api_command(
@@ -1203,12 +1199,9 @@ class ArtistsController(MediaControllerBase[Artist]):
         Return the top tracks for an in-library artist, aggregated across its providers.
 
         The result combines (and deduplicates, preserving order) the top tracks from the music
-        providers attached to the artist. When those return nothing, the recordings of the
-        artist that are listened to most on ListenBrainz are listed, unless the result is
-        limited to a provider: those the user does not have only when one of the user's music
-        providers can be asked for them. Only without those are the metadata and plugin
-        providers implementing the feature consulted. Empty when no source yields a result,
-        incomplete when a source failed or a provider is not loaded.
+        providers attached to the artist. Only when those return nothing are the metadata and
+        plugin providers implementing the feature consulted. Empty when no provider yields a
+        result, incomplete when a provider failed or is not loaded.
 
         :param item_id: The library item ID of the artist.
         :param provider_filter: Optional provider instance ID, or IDs, to limit the result to.
@@ -1232,8 +1225,6 @@ class ArtistsController(MediaControllerBase[Artist]):
                 mapping.item_id, mapping.provider_instance
             ),
             lambda prov: prov.get_artist_toptracks(ref_item),
-            # ListenBrainz is none of the providers a filter names
-            None if provider_filter else lambda: self._most_listened_tracks(ref_item),
         )
         # interleave the providers' rankings by position (zip), deduplicating with the compare
         # helper (which also matches on version/duration)

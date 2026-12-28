@@ -49,7 +49,6 @@ from .streaming import AppleMusicStreamingManager
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-    from music_assistant_models.background_task import TaskSchedule
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
@@ -304,11 +303,16 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     # Library generators
     # ------------------------------------------------------------------
 
-    def get_default_library_sync_schedule(self, media_type: MediaType) -> TaskSchedule:
-        """Return the default recurring schedule for library sync tasks of this provider."""
-        schedule = super().get_default_library_sync_schedule(media_type)
-        schedule.every = LIBRARY_SYNC_INTERVAL_HOURS
-        return schedule
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        """
+        if media_type == MediaType.PLAYLIST:
+            # costs about as much as a marker, and a marker would miss playlist content changes
+            return None
+        return await self.library_manager.get_sync_marker(media_type)
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve library artists from the provider."""

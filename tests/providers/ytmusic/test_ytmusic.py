@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest

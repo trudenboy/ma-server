@@ -175,9 +175,14 @@ have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
 Before that, the device is asked for its `_raop._tcp` record at its own address
 (`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
-multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
-answers keeps its player, and its answer brings the record back to the mDNS browser. While
-multicast stays lost, this repeats each time the record runs out again, about every 19 minutes.
+multicast between the server and the device gets lost, as happens over Wi-Fi, and a device that
+restarts its network says goodbye but is back within a few seconds. A device that answers, or
+announces itself again, within 5 seconds keeps its player and its stream, and its answer brings
+the record back to the mDNS browser. While multicast stays lost, this repeats each time the record
+runs out again, about every 19 minutes. Each device is waited for by itself
+(`confirm_mdns_service_removed()`), so several that leave together do not hold each other up. A
+device that has a `_raop._tcp` record on the network by then is not removed: it came back, or it
+goes by a new name.
 
 ### Device Address
 
@@ -570,6 +575,11 @@ When `device-prevent-playback=1` is received:
 - User switched the device to another input source
 - Device is powered off
 - Streaming session removes the player from the active session
+
+It only counts once playback on the stream has started. A Denon AVR-X2700H and a Sonos Port also
+send it, with a `0` right behind it, while a session is set up: the Port when it still holds the
+session it lost the network on. A source that is chosen on the device in that short time is
+therefore not noticed.
 
 ## External CLI Binaries
 

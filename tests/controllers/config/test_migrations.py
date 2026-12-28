@@ -2091,7 +2091,10 @@ async def test_migrate_turns_smart_fades_off_below_the_recommended_hardware(
 ) -> None:
     """An enabled Smart Fades is switched off on a host below its recommended hardware."""
     check = _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=enabled)}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(enabled=enabled),
+    }
     expected = deepcopy(data["providers"])
     expected["smart_fades"]["enabled"] = False
 
@@ -2112,7 +2115,10 @@ async def test_migrate_keeps_smart_fades_on_the_recommended_hardware(
 ) -> None:
     """Smart Fades stays on when the host meets its recommended hardware."""
     _patch_recommended_hardware(monkeypatch, meets=True)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     expected = deepcopy(data["providers"])
 
     with caplog.at_level(logging.WARNING):
@@ -2128,7 +2134,10 @@ async def test_migrate_keeps_smart_fades_turned_on_again_after_the_migration(
 ) -> None:
     """Smart Fades turned on again by hand after the migration ran stays on."""
     check = _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     smart_fades = data["providers"]["smart_fades"]
 
     await migrate(data)
@@ -2146,7 +2155,10 @@ async def test_migrate_leaves_a_disabled_smart_fades_off(
 ) -> None:
     """A Smart Fades that is off already stays off, without a warning."""
     _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=False)}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(enabled=False),
+    }
     expected = deepcopy(data["providers"])
 
     with caplog.at_level(logging.WARNING):
@@ -2162,7 +2174,10 @@ async def test_migrate_smart_fades_below_recommended_claims_the_marker_without_s
 ) -> None:
     """Without a Smart Fades config only the marker is stored."""
     _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     del data["providers"]["smart_fades"]
     expected = deepcopy(data["providers"])
 

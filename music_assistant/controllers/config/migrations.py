@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     CrossfadeMode,
+    ProviderType,
     TaskScheduleType,
     VolumeNormalizationMode,
 )
@@ -26,6 +27,8 @@ from music_assistant.constants import (
     CONF_ENABLED,
     CONF_HTTP_PROFILE,
     CONF_ICON,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,

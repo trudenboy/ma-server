@@ -15,7 +15,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
@@ -55,6 +55,7 @@ TRACK_B = "spotify:track:bbb"
 CHAPTER_A = "spotify:episode:ch1"
 CHAPTER_B = "spotify:episode:ch2"
 CHAPTER_C = "spotify:episode:ch3"
+EPISODE = "spotify:episode:pod1"
 
 
 def test_trim_drops_an_all_zero_chunk_within_the_bound() -> None:

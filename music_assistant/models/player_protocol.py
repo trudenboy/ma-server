@@ -405,6 +405,11 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+        return False
+
+    @property
     def shows_stream_titles(self) -> bool:
         """
         Return if the player shows the titles sent inside the stream of a radio station.
@@ -480,6 +485,16 @@ class PlayerProtocol(ABC):
 
         Otherwise the user's sample rates setting narrows them: an HTTP based player gets the
         generic setting when it gives no sample rates setting of its own.
+        """
+        return False
+
+    @property
+    def needs_short_hls_segments(self) -> bool:
+        """
+        Return whether the player needs short segments in an HLS stream with a length.
+
+        Set this for a player that can not hold two segments of 10 seconds of FLAC: it gets
+        segments of 2 seconds. A live HLS stream has short segments for every player.
         """
         return False
 
@@ -1741,9 +1756,9 @@ class PlayerProtocol(ABC):
         """
         Return whether this group player plays on without a member while that plays an announcement.
 
-        Asked for a member of a group whose members can not change. When it does, the member
-        stays a member: take_out_for_announcement takes it out of the playback of the group
-        for the announcement, and take_back_after_announcement takes it back afterwards.
+        When it does, a group whose members can not change keeps the member:
+        take_out_for_announcement takes it out of the playback of the group for the
+        announcement, and take_back_after_announcement takes it back afterwards.
 
         :param player_id: Id of the member.
         """
