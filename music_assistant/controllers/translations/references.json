@@ -31,6 +31,7 @@
   "provider.bookorbit.config_entries.verify_ssl.description": "common.config_entries.verify_ssl.description",
   "provider.bookorbit.config_entries.verify_ssl.label": "common.config_entries.verify_ssl.label",
   "provider.deezer.config_entries.arl_token_saved.label": "provider.deezer.config_entries.arl_token.label",
+  "provider.dlna_receiver.config_entries.connected_players.label": "common.config_entries.connected_players.label",
   "provider.emby.config_entries.password.label": "common.config_entries.password.label",
   "provider.emby.config_entries.username.label": "common.config_entries.username.label",
   "provider.feiniu_music.config_entries.password_saved.label": "provider.feiniu_music.config_entries.password.label",
