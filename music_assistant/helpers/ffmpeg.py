@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import deque
@@ -87,6 +88,27 @@ _UPMIX_DELAY_SAMPLES: Final[int] = 2048
 _PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
 
 
+class DolbyDigitalCodec(NamedTuple):
+    """How a stream is encoded in a Dolby Digital codec."""
+
+    # the name of its ffmpeg encoder
+    encoder: str
+    # in kbit/s
+    bit_rate: int
+    frame_samples: int
+
+
+# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has the
+# highest bit rate that a frame of 1536 samples holds.
+DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
+    ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
+}
+# The dialogue level (dialnorm, in dB below full scale) a Dolby Digital stream is marked with. The
+# decoder of a speaker changes the volume to bring that level to -20 dB, so a stream marked at
+# -20 dB plays as loud as the same audio in another codec.
+_DOLBY_DIGITAL_DIALOGUE_LEVEL: Final[int] = -20
+
+
 class _SpeakerLayout(NamedTuple):
     """How audio is brought into a layout of a multi-channel player."""
 
@@ -101,27 +123,34 @@ class _SpeakerLayout(NamedTuple):
     # stream. The filter makes no LFE here, so a layout with one stands for one without
     upmix: str
     upmix_make_up: float
+    # the most channels that join another one in a speaker where 5.1 and where 7.1 audio is
+    # brought into the layout
+    joined: tuple[int, int]
 
 
 # The layouts are named one by one: FFmpeg reads 4.0 and 4.1 as layouts with a back centre.
 _SPEAKER_LAYOUTS: Final[dict[ChannelLayout, _SpeakerLayout]] = {
     ChannelLayout.LAYOUT_3_0: _SpeakerLayout(
-        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
     ),
     ChannelLayout.LAYOUT_3_1: _SpeakerLayout(
-        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
     ),
     ChannelLayout.LAYOUT_4_0: _SpeakerLayout(
-        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
     ),
     ChannelLayout.LAYOUT_4_1: _SpeakerLayout(
-        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
     ),
     ChannelLayout.LAYOUT_5_0: _SpeakerLayout(
-        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB
+        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
     ),
-    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB),
-    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB),
+    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(
+        6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
+    ),
+    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(
+        8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB, (0, 0)
+    ),
 }
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
@@ -188,6 +217,9 @@ class FFMpegStreamInfo:
     bit_depth: int | None = None
     bit_rate: int | None = None
     channels: int | None = None
+    # only ffprobe tells these: the variant of the codec, by its ffmpeg name, and the length
+    profile: str | None = None
+    duration: float | None = None
 
 
 @dataclass(frozen=True)
@@ -571,7 +603,8 @@ async def probe_audio_stream(
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name,sample_rate,channels,sample_fmt,bits_per_raw_sample",
+        "stream=codec_name,profile,sample_rate,channels,sample_fmt,bits_per_raw_sample,"
+        "bit_rate,duration:format=duration",
         "-of",
         "json",
         "-i",
@@ -846,6 +879,47 @@ def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
     return speaker_layout.channels if speaker_layout else None
 
 
+def get_fold_scale(
+    input_channels: int, output_channels: int, layout: ChannelLayout | None = None
+) -> float:
+    """
+    Return the factor every channel is turned down by where FFmpeg folds audio.
+
+    That is the level a front channel keeps in the clip-safe fold to stereo, 5.1 or a smaller
+    layout, and 1 where nothing is folded.
+
+    :param input_channels: Channel count of the audio.
+    :param output_channels: Channel count it is brought into: 2, 6 (5.1) or 8 (7.1).
+    :param layout: The layout of a multi-channel player it is brought into (see
+        `get_ffmpeg_layout_filter`), None for the one `output_channels` names.
+    """
+    if output_channels > 2:
+        speaker_layout = _SPEAKER_LAYOUTS[
+            layout or ChannelLayout(MULTI_CHANNEL_LAYOUTS[output_channels])
+        ]
+        # a mono or stereo source is placed, not folded
+        joined = (
+            speaker_layout.joined[input_channels > _SIDE_PAIR_CHANNELS] if input_channels > 2 else 0
+        )
+    else:
+        # the centre and one channel of each pair behind the front pair; the LFE is dropped
+        joined = max(input_channels - 1, 0) // 2
+    # each channel that joins another one does so at -3 dB
+    return 1 / (1 + math.sqrt(0.5) * joined)
+
+
+def get_stereo_mix_offset(channels: int) -> float:
+    """
+    Return the gain in dB that the fold of audio to its stereo mix gives every channel.
+
+    The loudness of the audio in its own layout plus this offset is taken as the loudness of
+    its stereo mix. It is 0 for mono and stereo.
+
+    :param channels: Channel count of the audio.
+    """
+    return round(20 * math.log10(get_fold_scale(channels, 2)), 2)
+
+
 def get_ffmpeg_layout_filter(
     layout: ChannelLayout, input_channels: int, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
 ) -> str | ComplexFilter | None:
@@ -1032,6 +1106,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "-f",
             "nut",
         ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.UNKNOWN
+    ):
+        # the first audio stream of the source untouched in fragmented MP4, which the segments of
+        # an HLS stream are cut from. The caller gives the length of a fragment. Its tags stay
+        # out, so every copy of a source starts with the same boxes. The timestamps are kept as
+        # for the Dolby Digital encode below
+        output_args = [
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
     elif output_format.content_type == ContentType.AAC:
         output_args += ["-f", "adts", "-c:a", "aac", "-b:a", "256k"]
     elif output_format.content_type == ContentType.MP3:
@@ -1082,6 +1180,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "mp4",
             "-movflags",
             "+frag_keyframe+empty_moov+default_base_moof",
+        ]
+    elif output_format.content_type == ContentType.MP4 and (
+        dolby_digital := DOLBY_DIGITAL_CODECS.get(output_format.codec_type)
+    ):
+        # Dolby Digital in fragmented MP4, which the segments of an HLS stream are cut from. The
+        # caller gives the length of a fragment. The moov box describes the first frame, so it
+        # is written after it (delay_moov). The encoder starts 256 samples ahead of its audio:
+        # make_zero keeps that in the timeline and out of an edit list, as ffmpeg's own HLS
+        # muxer does, which is the form a Sonos soundbar is known to play
+        output_args += [
+            "-c:a",
+            dolby_digital.encoder,
+            "-b:a",
+            f"{dolby_digital.bit_rate}k",
+            "-dialnorm",
+            str(_DOLBY_DIGITAL_DIALOGUE_LEVEL),
+            "-ar",
+            str(output_format.sample_rate),
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
         ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
@@ -1498,12 +1620,18 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
     :param output: The json ffprobe wrote to stdout.
     """
     try:
-        stream = json_loads(output)["streams"][0]
+        probed = json_loads(output)
+        stream = probed["streams"][0]
         codec = ContentType.try_parse(stream["codec_name"])
         info = FFMpegStreamInfo(
             codec=codec,
             sample_rate=int(stream.get("sample_rate") or 0) or None,
             channels=int(stream.get("channels") or 0) or None,
+            bit_rate=int(stream.get("bit_rate") or 0) // 1000 or None,
+            profile=stream.get("profile"),
+            # not every container keeps the length of its streams
+            duration=float(stream.get("duration") or probed.get("format", {}).get("duration") or 0)
+            or None,
         )
         raw_bit_depth = int(stream.get("bits_per_raw_sample") or 0)
     except KeyError, IndexError, TypeError, ValueError:

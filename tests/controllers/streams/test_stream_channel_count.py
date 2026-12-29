@@ -33,6 +33,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.passthrough import PassthroughFiles
 from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
@@ -113,6 +114,7 @@ class _Rig:
             )
         self.audio: Any = object.__new__(StreamsAudio)
         self.audio.mass = self.mass
+        self.audio.passthrough_files = PassthroughFiles(self.audio)
         self.mass.streams = real_streams_controller(self.mass, self.audio, {})
         self._providers: dict[str, MockProvider] = {}
 
