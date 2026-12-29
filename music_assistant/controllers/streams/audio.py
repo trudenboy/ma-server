@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 import weakref
@@ -82,6 +83,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
+    CONF_PASSTHROUGH_FORMATS,
     CONF_STEREO_SOURCES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
@@ -110,9 +112,13 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
+    PROVIDER_LOUDNESS_DOMAIN,
     RelatedLoudness,
     RelatedLoudnessBasis,
+    is_same_loudness,
+    stereo_mix_loudness,
 )
 from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
@@ -161,6 +167,10 @@ from music_assistant.controllers.streams.item_gain import (
     corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
+from music_assistant.controllers.streams.passthrough import (
+    PassthroughFiles,
+    selected_passthrough_formats,
+)
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
@@ -228,6 +238,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
+    get_fold_scale,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -1084,6 +1095,7 @@ class StreamsAudio:
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
         # the gains of the items that play with Automatic normalization on an estimate
         self.item_gains = ItemGains()
+        self.passthrough_files = PassthroughFiles(self)
         # the ids of the stream details of the items played as part of an album that started
         # playing; an id leaves with its stream details
         self._album_items_started: set[int] = set()
@@ -1416,6 +1428,7 @@ class StreamsAudio:
                 excluded_provider_instances,
             )
             queue_item.streamdetails = streamdetails
+            await self._identify_passthrough(queue_item, streamdetails)
             self.mass.streams.audio_analysis.record_related_items(
                 streamdetails, queue_item.media_item
             )
@@ -1457,12 +1470,17 @@ class StreamsAudio:
             connected; once it reports False, no source is opened for it.
         :param user: The party the buffer is for, which uses it from here until it calls
             ``release``. Without one this call only waits for the buffer, which keeps nothing.
-        :return: The buffer, or None when the consumer reported it left or the queue no
-            longer wants audio for the item.
+        :return: The buffer, or None when the consumer reported it left, the queue no longer
+            wants audio for the item, or a call without a user is for an item that is
+            passed through.
         :raises ProviderStreamLimitError: If no source slot becomes available within the budget.
         :raises ProviderStreamHeldError: If another player's playback holds the only slot of the
             source and the item needs a new one, refused without waiting.
         """
+        # the file of such an item goes to the player without being decoded. A user reads the
+        # decoded audio, for a stream that carries the item some other way
+        if user is None and self._passes_through(queue_item):
+            return None
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (buffer_lock := self._audio_buffer_locks.get(lock_key)) is None:
             buffer_lock = asyncio.Lock()
@@ -2027,6 +2045,19 @@ class StreamsAudio:
             player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
         )
 
+    def get_passthrough_format_ids(self, player: PlayerProtocol) -> list[str]:
+        """
+        Return the formats a protocol is set to get passed through, by `PassthroughFormat.format_id`.
+
+        Stored where the output channels of that protocol are (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio.
+        """
+        no_formats: list[str] = []
+        return self._get_rendering_protocol_value(
+            player, player.protocol_id, CONF_PASSTHROUGH_FORMATS, no_formats
+        )
+
     def requested_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
         """
         Return the channel count a player asks for in a codec: 2, 6 (5.1) or 8 (7.1).
@@ -2093,6 +2124,27 @@ class StreamsAudio:
         return self.stream_channel_count(
             protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
         )
+
+    def pulled_level_offset(self, streamdetails: StreamDetails, channels: int) -> float | None:
+        """
+        Return the gain in dB that brings a pulled item to the level its stereo mix plays at.
+
+        For a protocol that pulls a queue item by itself (`StreamsController.get_stream()`) in
+        more than two channels: it plays at the gain of its stereo mix, so a player that plays
+        it unfolded is this much too loud. Ask it once the item gave its first audio.
+
+        :param streamdetails: The stream details of the item.
+        :param channels: The channel count the item is pulled in.
+        :return: None for an item whose gain does not follow from a loudness, which has no
+            level to be brought to.
+        """
+        if streamdetails.volume_normalization_mode not in (
+            VolumeNormalizationMode.DYNAMIC,
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+        ):
+            return None
+        audio_buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        return self._unfolded_level_offset(streamdetails, audio_buffer, channels)
 
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
@@ -2370,6 +2422,7 @@ class StreamsAudio:
         continues_play_from_start: bool = False,
         lead_in: FilterLeadIn | None = None,
         flow_layout: FlowLayout | None = None,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -2402,6 +2455,9 @@ class StreamsAudio:
         :param flow_layout: For an item of a continuous stream that is built in the layout of
             a multi-channel player: the layout the item is brought into, in the channel
             count ``pcm_format`` has.
+        :param pulled: Whether a protocol pulls the item by itself as raw PCM. It then plays at
+            the gain of its stereo mix in every channel count, and the protocol brings the
+            players that play it unfolded to the level of that mix (`pulled_level_offset`).
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -2518,6 +2574,12 @@ class StreamsAudio:
                 seek_position_ms,
                 loudness_estimate,
                 album_loudness,
+                # a pulled item keeps the gain of its stereo mix, see `pulled_level_offset`
+                0.0
+                if pulled
+                else self._unfolded_level_offset(
+                    streamdetails, audio_buffer, pcm_format.channels, flow_layout
+                ),
             )
 
             # handle playback speed
@@ -2901,6 +2963,7 @@ class StreamsAudio:
             exact_seek=exact_buffer_seek,
             consumer_connected=consumer_connected,
             seek_position_ms=start_ms,
+            pulled=pulled,
         )
         try:
             async for chunk in item_stream:
@@ -3114,6 +3177,7 @@ class StreamsAudio:
                             playback_speed=fade_in_playback_speed,
                             session_id=session_id,
                             prepared_buffer=fade_in_audio_buffer,
+                            pulled=pulled,
                         )
                         async with aclosing(fade_in_stream):
                             async for chunk in fade_in_stream:
@@ -4089,11 +4153,14 @@ class StreamsAudio:
         :param sample_rate: PCM sample rate of the outgoing item, when known.
         :param next_sample_rate: PCM sample rate of the incoming item, when known.
         """
+        next_item = next_queue_item or self.mass.player_queues.get_next_item(
+            queue_item.queue_id, queue_item.queue_item_id
+        )
+        if any(item and self._passes_through(item) for item in (queue_item, next_item)):
+            self.logger.debug("Skipping crossfade: an item that is passed through has no mix")
+            return False
         if queue_item.streamdetails and (tail_overlap := queue_item.streamdetails.tail_overlap):
             # a declared overlap plays only into the track it was planned against
-            next_item = next_queue_item or self.mass.player_queues.get_next_item(
-                queue_item.queue_id, queue_item.queue_item_id
-            )
             if (
                 next_item is None
                 or next_item.queue_item_id != tail_overlap.next_queue_item_id
@@ -4132,9 +4199,6 @@ class StreamsAudio:
             self.logger.debug("Skipping crossfade: current item is not a track")
             return False
         # check if the next item is part of the same album
-        next_item = next_queue_item or self.mass.player_queues.get_next_item(
-            queue_item.queue_id, queue_item.queue_item_id
-        )
         if not next_item:
             # there is no next item!
             return False
@@ -4407,6 +4471,7 @@ class StreamsAudio:
         seek_position_ms: int,
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
         album_loudness: asyncio.Task[float | None] | None,
+        level_offset: float,
     ) -> tuple[list[str], GainStage | None, float | None]:
         """
         Prepare the volume normalization of a queue item stream whose buffer is ready.
@@ -4422,6 +4487,8 @@ class StreamsAudio:
             started, with the stream details it was started for.
         :param album_loudness: The lookup of the loudness of the album the item plays as part
             of, if one was started.
+        :param level_offset: The gain in dB the stream plays at on top of a gain that follows
+            from a loudness (see `_unfolded_level_offset`).
         :return: The filter params that apply the gain and its limiter, the gain stage that
             applies the gain instead of a filter, and the gain correction in dB.
         """
@@ -4474,8 +4541,9 @@ class StreamsAudio:
                     item_gain,
                     audio_buffer.pcm_format,
                     partial(self._correct_item_gain, streamdetails, item_gain),
+                    level_offset,
                 )
-            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000) + level_offset, 2)
             if gain_stage is None:
                 filter_params.append(f"volume={gain_correct}dB")
         elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
@@ -4487,10 +4555,11 @@ class StreamsAudio:
                 if streamdetails.target_loudness is not None
                 else 0.0
             )
-            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness_album)
-            elif streamdetails.loudness is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness)
+            loudness, loudness_album = await self._get_stereo_mix_loudness(streamdetails)
+            if streamdetails.prefer_album_loudness and loudness_album is not None:
+                gain_correct = target_loudness - float(loudness_album) + level_offset
+            elif loudness is not None:
+                gain_correct = target_loudness - float(loudness) + level_offset
             else:
                 gain_correct = 0.0
             gain_correct = round(gain_correct, 2)
@@ -4715,11 +4784,12 @@ class StreamsAudio:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if (
             streamdetails.prefer_album_loudness
-            and streamdetails.loudness is not None
             and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
+            and (own_loudness := (await self._get_stereo_mix_loudness(streamdetails))[0])
+            is not None
         ):
             # the item's own value tells more about its album than music outside of it
-            related = RelatedLoudness(streamdetails.loudness, RelatedLoudnessBasis.ALBUM, 1)
+            related = RelatedLoudness(own_loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(
@@ -4754,6 +4824,32 @@ class StreamsAudio:
         except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
             self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
             return None
+
+    async def _get_stereo_mix_loudness(
+        self, streamdetails: StreamDetails
+    ) -> tuple[float | None, float | None]:
+        """Return the loudness of the stereo mix of an item and of its album, in LUFS."""
+        loudness, loudness_album = streamdetails.loudness, streamdetails.loudness_album
+        channels = arriving_audio_format(streamdetails).channels
+        if channels <= 2 or (loudness is None and loudness_album is None):
+            return loudness, loudness_album
+        get_stored = partial(
+            self.mass.streams.audio_analysis.get_audio_analysis,
+            streamdetails.item_id,
+            streamdetails.provider,
+            media_type=streamdetails.media_type,
+        )
+        if (provided := await get_stored(priority=(PROVIDER_LOUDNESS_DOMAIN,))) is None:
+            return loudness, loudness_album
+        # the stream details can also hold a measurement, or an album value that comes from the
+        # tracks: those are of the stereo mix already
+        if is_same_loudness(loudness, provided.loudness_integrated):
+            stored = await get_stored(priority=(LOUDNESS_ANALYSIS_DOMAIN,))
+            measured = stored.loudness_integrated if stored is not None else None
+            loudness = stereo_mix_loudness(loudness, measured, channels)
+        if is_same_loudness(loudness_album, provided.loudness_album):
+            loudness_album = stereo_mix_loudness(loudness_album, None, channels)
+        return loudness, loudness_album
 
     def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
         """Return the configured fixed gain in dB for the media type of a stream."""
@@ -6363,6 +6459,34 @@ class StreamsAudio:
             dsp.enabled = False
         return dsp
 
+    def _unfolded_level_offset(
+        self,
+        streamdetails: StreamDetails,
+        audio_buffer: AudioBuffer | None,
+        stream_channels: int,
+        flow_layout: FlowLayout | None = None,
+    ) -> float:
+        """
+        Return the gain in dB that brings an item to the level its stereo mix plays at.
+
+        :param streamdetails: The stream details of the item.
+        :param audio_buffer: The buffer its audio is read from, None for one that holds the
+            channels of the stream.
+        :param stream_channels: Channel count of the stream.
+        :param flow_layout: The layout of a multi-channel player the stream is built in,
+            None for a stream that is in the layout its channel count names.
+        """
+        source_channels = arriving_audio_format(streamdetails).channels
+        if source_channels <= 2 or stream_channels <= 2:
+            return 0.0
+        # the loudness of an item is that of its stereo mix, whose fold turns every channel
+        # down. The folds on the way to this stream have done a part of that already
+        buffer_channels = audio_buffer.pcm_format.channels if audio_buffer else stream_channels
+        folded = get_fold_scale(source_channels, buffer_channels) * get_fold_scale(
+            buffer_channels, stream_channels, flow_layout.layout if flow_layout else None
+        )
+        return round(20 * math.log10(get_fold_scale(source_channels, 2) / folded), 2)
+
     def _layout_filter(
         self,
         queue_item: QueueItem,
@@ -6605,6 +6729,38 @@ class StreamsAudio:
             stage = replace(stage, virtual_bass=None)
         params = room_correction_params(stage, input_format)
         return (params, profile) if params else None
+
+    def _passes_through(self, queue_item: QueueItem) -> bool:
+        """
+        Return whether an item is passed through to the player of its queue.
+
+        :param queue_item: The queue item.
+        """
+        return self.passthrough_files.get(
+            queue_item.streamdetails
+        ) is not None and self.mass.streams.passes_through(queue_item)
+
+    async def _identify_passthrough(
+        self, queue_item: QueueItem, streamdetails: StreamDetails
+    ) -> None:
+        """
+        Find out whether an item is passed through, on a player that is set to get such files.
+
+        :param queue_item: The queue item.
+        :param streamdetails: The stream details of the item.
+        """
+        if streamdetails.media_type != MediaType.TRACK:
+            return
+        protocol = self._get_next_play_protocol(
+            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        )
+        if protocol is None or not selected_passthrough_formats(self, protocol):
+            return
+        if await self.passthrough_files.identify(streamdetails) is None:
+            return
+        # settled here, before the item before it can start a fade into it
+        if self.mass.streams.passes_through(queue_item, protocol):
+            streamdetails.volume_normalization_mode = VolumeNormalizationMode.DISABLED
 
     def _remove_live_dsp_handler(
         self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]

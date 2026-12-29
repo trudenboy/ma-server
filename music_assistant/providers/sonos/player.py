@@ -121,6 +121,8 @@ from music_assistant.providers.sonos.const import (
     SOURCE_RADIO,
     SOURCE_SPOTIFY,
     SOURCE_TV,
+    SURROUND_SOUNDBAR_MODEL_IDS,
+    SURROUND_SOUNDBAR_MODELS,
     UNSUPPORTED_MODELS_NATIVE_ANNOUNCEMENTS,
     UPCOMING_ITEMS,
     UPNP_PORT,
@@ -424,7 +426,7 @@ class SonosPlayer(PlayerProtocol):
         """Return the codecs a speaker plays, with the sample rates and bit depths of each."""
         hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
         sample_rates = (44100, 48000)
-        return [
+        formats = [
             # a speaker hands on only 16 bits of a WAV to its stereo partner and group members
             PlayableFormat(ContentType.WAV, sample_rates, (16,)),
             # FLAC has no size before it is encoded: a track goes out as an HLS stream, which
@@ -434,6 +436,24 @@ class SonosPlayer(PlayerProtocol):
             ),
             PlayableFormat(ContentType.MP3, sample_rates, (16,)),
         ]
+        if (
+            self._attr_device_info.model in SURROUND_SOUNDBAR_MODELS
+            or self._attr_device_info.model_id in SURROUND_SOUNDBAR_MODEL_IDS
+        ):
+            # The only codec a soundbar plays 5.1 in: it plays the front pair alone of FLAC, and
+            # ALAC silently. Listed behind MP3, which stays the codec of the compressed level.
+            # Each of these models decodes the Dolby Atmos layer this codec can carry.
+            formats.append(
+                PlayableFormat(
+                    ContentType.EAC3,
+                    (48000,),
+                    (16, 24),
+                    (Delivery.HLS,),
+                    channels=(2, 6),
+                    passthrough=True,
+                )
+            )
+        return formats
 
     @property
     def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
@@ -556,6 +576,9 @@ class SonosPlayer(PlayerProtocol):
             or self.discovery_info["device"]["modelDisplayName"]
         )
         self._attr_device_info.model = self.discovery_info["device"]["modelDisplayName"]
+        self._attr_device_info.model_id = cast(
+            "str | None", self.discovery_info["device"].get("model")
+        )
         self._attr_device_info.manufacturer = self._provider.manifest.name
         self._attr_can_group_with = {self._provider.instance_id}
 

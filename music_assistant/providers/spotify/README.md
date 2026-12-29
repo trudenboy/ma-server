@@ -66,6 +66,16 @@ A sync in which items failed stores its marker only when the same items failed i
 before it: an item that failed once is tried again by the next sync, while one that keeps
 failing does not make every sync run in full.
 
+The saved tracks are the account's likes (`library_tracks_are_likes`). On an account of one
+person (with an owner, or in a home with a single person, not counting service users such as the
+Home Assistant system user) the library sync reports every saved track as that person's like,
+and a track that was not in the previous listing was liked in Spotify since the last sync, so
+that like replaces a like removed in Music Assistant or a dislike. With sync back on, a like on a
+track in Music Assistant saves it, and a removed like or a dislike removes it from the saved
+tracks. An account several people share holds none of their likes, so its saved tracks and their
+likes stay apart. The marker of the saved tracks carries a suffix for the likes and the account's
+owner, as they are part of what a track sync imports.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
@@ -102,12 +112,16 @@ The heavy lifting (managed binary install with 90-day build expiry, WebSocket cl
 audio prefs, wire models) is shared infrastructure owned by the Spotify Connect provider
 (`providers/spotify_connect/soloist/`) — do not duplicate it here.
 
-- **Setup**: explicit backend choice → download consent → personal API key (created
-  with a Premium account) → `soloist --pair` against a flow-private data dir, which the
-  provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
+- **Setup**: Soloist step (download consent, with the backend choice on the same step) →
+  personal API key (created with a Premium account) → `soloist --pair` against a
+  flow-private data dir, which the provider adopts into
+  `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
-  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
+  librespot, and a reconfigure preselects that for them. For a new setup and a setup on
+  Soloist the choice is an advanced setting, so librespot is only offered openly to a setup
+  that is on it or to a system Soloist cannot run on. When another Soloist setup on the
+  server has a key to take over (`find_reusable_api_key`), the consent is prefilled and
+  the key step is skipped.
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
