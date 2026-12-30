@@ -41,7 +41,7 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Volume normalization (Automatic, measurement-based, and fixed gain)
 - Smart crossfading between tracks
 - Flow mode for continuous queue playback
-- Audio overlay: a looping sound effect (e.g. rain) mixed into queue playback
+- Audio overlay: a sound effect (e.g. rain) mixed into queue playback
 - Announcement and live source streaming
 - Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
 - Guards of the usage policy: every stream of provider audio to a player paced to about playback speed, a limit on the streams a provider runs at once, and background analysis of local files only (see [Pacing](#pacing) and [Audio Analysis](#audio-analysis))
@@ -243,12 +243,16 @@ A library track often has several copies: a local file, the same track on one or
 1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
 2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
 3. **Own accounts**: the playback user's own music sources before shared ones.
-4. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
-5. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
-6. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+4. **Channels**: a copy whose channels fit the playback target before one that does not. On a target that plays more than two channels that is a copy with more than two, on any other target a copy with at most two. So a lossy 5.1 copy plays before a lossless stereo one on a 5.1 player, and the stereo copy plays on a stereo player even when the 5.1 one is of a better quality. A copy whose channel count its provider does not report counts as stereo.
+5. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
+6. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
+7. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+
+What the target plays is read from the player of the queue at each selection (`StreamsAudio.queue_channel_count()`, see [Multi-channel Streams](#multi-channel-streams)): the most channels a track can play in there, as the stream details that settle the width of one item are not known yet. A group that gets a stereo stream counts as stereo, and a Sendspin group with a 5.1 or 7.1 layout as surround. An album chooses its source when it is queued, so it keeps the copies chosen for the player it was queued on when its queue moves to another one.
 
 **Upgrade pass.** With `upgrade_below_quality` set, a first copy known to be below that tier gives way to every copy of a better tier: first the ones that reach the threshold, in the order above, then the others, the closer to the threshold the sooner.
 
+- A copy whose channels do not fit the playback target is no upgrade while another copy does fit.
 - A copy of unknown format is not taken to be below the threshold, and its format is learned when it streams.
 - It is the only setting that relaxes the pin, local first and the own-account preference; a source the playback user may not use never serves them.
 - Audiobooks and podcast episodes are left out.
@@ -273,7 +277,7 @@ Accounts set to step in when a closer one is busy are ranked apart and follow al
 
 An account can also be busy outside Music Assistant, playing on a phone or in a car. Right before a source opens, its provider is asked for a device the stream must not take the account from (`MusicProvider.playing_elsewhere`), and told whether another candidate can still play the item. A device it names makes the candidate busy, and the error names that device when nothing else can play. When every candidate is busy, the last try goes to the best one that plays elsewhere rather than to a wait for a held slot: told that nothing else is left, its provider may let the stream take the account over, which starts at once.
 
-Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, then quality); see the player queues README.
+Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, the largest share of copies whose channels fit, then quality); see the player queues README.
 
 ## Streaming Pipeline
 
@@ -756,11 +760,13 @@ python -m scripts.smart_fades_replay \
 ## Audio Overlay
 
 The audio overlay is a per-queue feature (configured via `player_queues/overlay`) that mixes a
-looping sound effect — any `sound_effect` media item offered by a provider — into the queue's
+sound effect — any `sound_effect` media item offered by a provider — into the queue's
 audio stream:
 
-- Mixing happens once per queue stream (ffmpeg `amix`, overlay looped via `-stream_loop -1`),
-  so all (synced) players consuming the stream hear the identical mix.
+- The overlay is either a file or URL (`LOCAL_FILE`, `HTTP`), which is looped, or a live stream
+  of the provider (`CUSTOM`), see below.
+- Mixing happens once per queue stream (ffmpeg `amix`), so all (synced) players consuming the
+  stream hear the identical mix.
 - The overlay plays on the flow stream only: it must play continuously across track
   boundaries, which is impossible with per-item stream requests. It can therefore only be
   switched on for a player with the "Continuous stream" playback method. Radio is the
@@ -773,6 +779,21 @@ audio stream:
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
 
+A live overlay can follow what plays. The contract with its provider:
+
+- `get_audio_stream()` is called for every queue stream, with the queue it is mixed into in
+  `streamdetails.queue_id`. Its generator is closed when that stream ends for whatever reason: a
+  stop, a seek, an error in the music.
+- It hands over raw PCM in the format `arriving_audio_format()` gives. An encoded format is
+  refused, because ffmpeg stops, and the music with it, on an input it can not open.
+- It is mixed in from its first sample on, silence included, and is not looped.
+- It is read as fast as the stream is built, which runs ahead of what plays, so the provider
+  must not pace it.
+- It holds a stream slot of its provider while it plays (see [Pacing](#pacing)). Without a free
+  slot the music plays without the overlay.
+- When it ends, fails or hands over nothing for 5 seconds (`LIVE_OVERLAY_TIMEOUT`), the music
+  plays on without it.
+
 ## Multi-channel Streams
 
 A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight channels,
@@ -780,7 +801,8 @@ A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight chann
 stream on a player that takes one, and is folded to stereo on every other player.
 
 **Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
-(`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
+(`queue_item_channel_count()` for a queue item, `queue_channel_count()` for the most any track
+of a queue can get, which the source selection ranks for). It is more than two only when all of this holds:
 
 - the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1.
   For a queue item that is the protocol a play request picks
@@ -858,11 +880,14 @@ left plays stereo until its next start.
 **A protocol that pulls its audio** as raw PCM (`StreamsController.get_stream()`) and converts
 it for each of its players itself picks the channel count of every pull, and says so in
 `PlayerProtocol.pull_channel_count()`: for a source of a given channel count, and without one
-for the most channels it pulls any source in. The core asks it for a width in two places only,
+for the most channels it pulls any source in. The core asks it for a width in three places only,
 where it has to know the width of a pull before the pull is made: `queue_item_channel_count()`,
-so the buffer of an item holds what the pull reads, and the width check ahead of a crossfade in
+so the buffer of an item holds what the pull reads, `queue_channel_count()`, so the source
+selection ranks for what the pull can carry, and the width check ahead of a crossfade in
 a stream that is pulled, so two items are mixed only when both are pulled in the same count and
-play gapless otherwise.
+play gapless otherwise. A sync group answers with what its leader pulls. Before it is formed that
+is what the member that would lead pulls with the others in its group (see the sync group
+provider README), so the first track of a play is chosen and buffered for the group that plays it.
 Sendspin is such a protocol: while a member of a group has a 5.1 or
 7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
 in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see
