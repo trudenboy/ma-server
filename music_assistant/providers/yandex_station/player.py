@@ -33,7 +33,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
-from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from . import protobuf
 from .alice import AliceActivity, AliceTracker, AliceUpdate
@@ -300,9 +300,9 @@ class YandexStationPlayer(PlayerProtocol):
             self._attr_device_info.add_identifier(IdentifierType.UUID, device_id)
 
     @property
-    def default_playback_quirks(self) -> set[PlaybackQuirk]:
-        """Return the quirks of the Station in how it wants its audio delivered."""
-        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+    def requires_content_length(self) -> bool:
+        """Return if the Station needs a Content-Length on a stream that has no length."""
+        return True
 
     async def async_setup(self) -> None:
         """Set up the Glagol WebSocket connection."""
@@ -799,11 +799,9 @@ class YandexStationPlayer(PlayerProtocol):
         if (source := self._voice.start_resume()) is None:
             return
         try:
-            # resumed by the server itself, so it takes no other player's stream
-            with self.mass.players.without_member_power_on():
-                await self.mass.players.cmd_resume(
-                    self.mass.player_queues.player_id_for(self._queue_id), source=source
-                )
+            await self.mass.players.cmd_resume(
+                self.mass.player_queues.player_id_for(self._queue_id), source=source
+            )
         except (PlayerCommandFailed, PlayerUnavailableError) as exc:
             _LOGGER.warning("[%s] Resume after voice command failed: %s", self.protocol_id, exc)
             if (

@@ -46,9 +46,9 @@
     },
     "ym_instance": {
       "label": "Yandex account source",
-      "description": "With the account of a Yandex Music provider you only sign in once, in that provider.",
+      "description": "Borrow the Yandex account of a configured Yandex Music provider (single login, one token family) or use this provider's own credentials. When borrowing, authentication is managed in the linked Yandex Music provider.",
       "options": {
-        "__own__": "Use own credentials"
+        "__own__": "Use own credentials (default)"
       }
     }
   },
