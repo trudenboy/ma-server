@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 150
+API_SCHEMA_VERSION: Final[int] = 151
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -366,6 +366,7 @@ DB_TABLE_GENRES: Final[str] = "genres"
 DB_TABLE_GENRE_MEDIA_ITEM_MAPPING: Final[str] = "genre_media_item_mapping"
 DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION: Final[str] = "genre_media_item_exclusion"
 DB_TABLE_FAVORITES: Final[str] = "favorites"
+DB_TABLE_STATISTICS_HIDDEN_TRACKS: Final[str] = "statistics_hidden_tracks"
 
 # all media item tables, each of which has a search_name column
 # backed by a {table}_fts FTS5 index table
@@ -1136,6 +1137,7 @@ PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {
 ACTIVE_PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {
     # Player features that may be copied from the active output protocol
     *PROTOCOL_FEATURES,
+    PlayerFeature.ACCURATE_TIME,
     PlayerFeature.ENQUEUE,
     PlayerFeature.GAPLESS_PLAYBACK,
     PlayerFeature.MULTI_DEVICE_DSP,

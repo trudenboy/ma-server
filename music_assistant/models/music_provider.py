@@ -742,6 +742,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         """Get full artist details by id."""
         raise NotImplementedError
 
+    async def get_artist_playlists(self, prov_artist_id: str) -> list[Playlist]:
+        """
+        Return the playlists the provider lists for the given artist, capped at 100 items.
+
+        These are playlists made by the artist or playlists that feature the artist, whichever
+        the music service offers.
+        Only called if the provider supports ProviderFeature.ARTIST_PLAYLISTS.
+        """
+        raise NotImplementedError
+
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
         """
         Get a list of albums for the given artist.
